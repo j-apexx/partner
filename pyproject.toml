@@ -1,0 +1,12 @@
+[tool.uv.workspace]
+members = ["protocol", "server", "client_cli"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Tell isort where first-party code lives. Without this, bare imports like `from session
+# import Session` get sorted in with third-party packages.
+src = ["protocol", "server/src", "client_cli/src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

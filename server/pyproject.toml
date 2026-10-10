@@ -1,14 +1,39 @@
 [project]
 name = "server"
 version = "0.1.0"
-description = "Add your description here"
+description = "Meeting-support server: local live transcription over WebSockets"
 readme = "README.md"
-requires-python = ">=3.12"
-dependencies = []
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.32,<1.0",
+    "websockets>=14.0,<18.0",
+    "uvloop>=0.21,<1.0 ; sys_platform != 'win32'",
+    "faster-whisper>=1.1,<2.0",
+    "numpy>=2.0,<3.0",
+    "webrtcvad-wheels>=2.0.14,<3.0",
+    "pydantic-settings>=2.5,<3.0",
+    "meeting-protocol",
+]
 
-[project.scripts]
-server = "server:main"
+[tool.uv]
+# An application, not a library: the code under src/ is run, never installed. Only the
+# dependencies above are. Run it with `uv run python server/src/main.py`.
+package = false
 
-[build-system]
-requires = ["uv_build>=0.12.21,<0.13.0"]
-build-backend = "uv_build"
+[tool.uv.sources]
+meeting-protocol = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.24,<2",
+    "httpx>=0.27,<1",
+    "ruff>=0.7",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+# src/ is not importable by default, since nothing installs it.
+pythonpath = ["src"]

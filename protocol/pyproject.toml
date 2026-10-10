@@ -1,0 +1,15 @@
+[project]
+name = "meeting-protocol"
+version = "0.1.0"
+description = "Wire protocol shared by the meeting-support server and clients"
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+dependencies = []
+
+[tool.uv.build-backend]
+# Flat layout: the module sits directly in the project directory, not under src/.
+module-root = ""
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
