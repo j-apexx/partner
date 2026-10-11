@@ -179,7 +179,7 @@ class OpenAICompatibleAnswerEngine:
         model: str,
         provider: str = "provider",
         temperature: float = 0.3,
-        max_tokens: int = 400,
+        max_tokens: int | None = None,
         connect_timeout_s: float = 5.0,
         stall_timeout_s: float = 10.0,
         retries: int = 1,
@@ -235,10 +235,14 @@ class OpenAICompatibleAnswerEngine:
             ],
             "stream": True,
             "temperature": self._temperature,
-            # `max_tokens` is deprecated in the OpenAI-compatible dialect.
-            "max_completion_tokens": self._max_tokens,
             "top_p": 1,
         }
+        # Only when configured. Omitted, the provider applies the model's own output ceiling,
+        # which beats any number we could guess here: a cap is shared with hidden reasoning, so
+        # a snug one truncates mid-sentence or eats the whole answer. (`max_tokens` is the
+        # deprecated spelling in this dialect; newer endpoints reject it.)
+        if self._max_tokens:
+            body["max_completion_tokens"] = self._max_tokens
         # Only when set: a non-reasoning model rejects the parameter outright.
         if self._reasoning_effort:
             body["reasoning_effort"] = self._reasoning_effort

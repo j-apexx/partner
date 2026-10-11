@@ -182,8 +182,8 @@ async def test_streams_text_in_order():
     body = seen["body"]
     assert body["model"] == "test-model"
     assert body["stream"] is True
-    # The deprecated `max_tokens` spelling is rejected by newer OpenAI-compatible APIs.
-    assert "max_completion_tokens" in body and "max_tokens" not in body
+    # No cap configured, so neither spelling goes out and the model's own ceiling applies.
+    assert "max_completion_tokens" not in body and "max_tokens" not in body
     assert body["messages"][0] == {"role": "system", "content": "be helpful"}
     assert "They: hello" in body["messages"][1]["content"]
 
@@ -338,6 +338,21 @@ async def test_reasoning_effort_is_omitted_when_blank():
     await collect(eng)
     await eng.shutdown()
     assert "reasoning_effort" not in seen["body"]
+
+
+async def test_max_tokens_is_sent_when_configured():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = engine(handler, max_tokens=6000)
+    await collect(eng)
+    await eng.shutdown()
+    # The deprecated `max_tokens` spelling is rejected by newer OpenAI-compatible APIs.
+    assert seen["body"]["max_completion_tokens"] == 6000
+    assert "max_tokens" not in seen["body"]
 
 
 async def test_a_model_rejecting_reasoning_effort_is_retried_without_it():

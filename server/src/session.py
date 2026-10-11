@@ -640,10 +640,10 @@ class Session:
                 )
                 self.warn(
                     "answer_empty",
-                    "the model returned no answer text. A reasoning model can spend the "
-                    "whole MS_ANSWER_MAX_TOKENS budget thinking: set "
-                    "MS_ANSWER_REASONING_EFFORT=low, raise MS_ANSWER_MAX_TOKENS, or pick a "
-                    "different MS_ANSWER_MODEL.",
+                    "the model returned no answer text. A reasoning model can spend a whole "
+                    "answer thinking: set MS_ANSWER_REASONING_EFFORT=low, clear or raise "
+                    "MS_ANSWER_MAX_TOKENS if you have set one, or pick a different "
+                    "MS_ANSWER_MODEL.",
                 )
         except asyncio.CancelledError:
             # A newer ask (or shutdown) took over. `_send`, not `_send_async`: awaiting

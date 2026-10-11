@@ -178,14 +178,19 @@ class Settings(BaseSettings):
     answer_base_url: str = ""
     #: Low but not zero: a steady answer rather than one rigid phrasing.
     answer_temperature: float = 0.3
-    #: A ceiling, not a target: the provider cuts the stream mid-sentence when it is hit, so
-    #: this is the one setting that must never be tight. Hidden reasoning spends from the same
-    #: budget, which is what makes a snug cap fail unpredictably -- measured against
-    #: gemini-3.1-flash-lite at `low` effort, a normal ask spends ~200 tokens on visible text
-    #: and a wordy one ~390, and an ask where the model chose to deliberate got 16 tokens into
-    #: the answer before `finish_reason: length`. Answer length belongs to the prompt
-    #: (see OUTPUT_CONTRACT in answers.py), not here.
-    answer_max_tokens: int = 6000
+    #: Unset, and then `max_completion_tokens` is left out of the request entirely and each
+    #: provider applies the model's own output ceiling -- orders of magnitude above any answer
+    #: we want, so `finish_reason: length` stops being a failure mode at all.
+    #:
+    #: A value here is a ceiling, not a target: the provider cuts the stream mid-sentence when
+    #: it is hit, and hidden reasoning spends from the same budget, which is what made a snug
+    #: cap fail unpredictably -- measured against gemini-3.1-flash-lite at `low` effort, a
+    #: normal ask spends ~200 tokens on visible text and a wordy one ~390, and an ask where the
+    #: model chose to deliberate got 16 tokens into the answer before `finish_reason: length`.
+    #: So set it only to bound spend per ask. Answer length belongs to the prompt (see
+    #: OUTPUT_CONTRACT in answers.py), and how long the model may think to
+    #: `answer_stall_timeout_s` below.
+    answer_max_tokens: int | None = None
     #: Reasoning models think inside the same token budget as the answer, and with a detailed
     #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
     #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
@@ -196,19 +201,19 @@ class Settings(BaseSettings):
     #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
     #: stall detector -- no separate watchdog task needed.
     #:
-    #: Scales with `answer_max_tokens`, because hidden reasoning is silence on the wire: the
-    #: provider sends nothing at all while the model thinks, so this is really "how long the
-    #: model may think before saying anything". Measured generation is ~350 tokens/s, so 25s
-    #: covers the whole 6000-token budget spent deliberating and then some; 10s covered only
-    #: ~3500, which would have turned a thinking-heavy ask into an `answer_stalled` error.
+    #: Hidden reasoning is silence on the wire -- the provider sends nothing at all while the
+    #: model thinks -- so this is really "how long the model may think before saying anything",
+    #: and with `answer_max_tokens` unset it is the *only* bound on that. Measured generation
+    #: is ~350 tokens/s, so 25s covers ~8700 tokens of deliberation; at 10s a thinking-heavy
+    #: ask came back as an `answer_stalled` error instead of an answer.
     answer_stall_timeout_s: float = 25.0
     #: Wall clock for one whole answer, enforced with asyncio.timeout.
     #:
-    #: Also scales with the cap: spending the whole budget at ~350 tokens/s takes ~17s, or
-    #: ~34s from a provider running at half the measured rate. 120s is a backstop against a
-    #: wedged request, not a patience budget -- deltas stream, so the candidate is reading
-    #: text the whole time, and a stream that truly dies goes through the stall timeout above
-    #: long before this.
+    #: A full answer is ~4600 characters (see OUTPUT_CONTRACT in answers.py), which streams in
+    #: well under a minute even from a provider running at half the measured rate. So 120s is a
+    #: backstop against a wedged request, not a patience budget -- deltas stream, so the
+    #: candidate is reading text the whole time, and a stream that truly dies goes through the
+    #: stall timeout above long before this.
     answer_total_timeout_s: float = 120.0
     #: One retry, and only before any token has been emitted. A silent retry mid-answer is
     #: worse than a visible failure.
@@ -260,6 +265,16 @@ class Settings(BaseSettings):
         # connects and the segmenter refuses to build.
         if value not in (10, 20, 30):
             raise ValueError("MS_VAD_FRAME_MS must be 10, 20 or 30 (a webrtcvad constraint)")
+        return value
+
+    @field_validator("answer_max_tokens", mode="before")
+    @classmethod
+    def _blank_is_no_cap(cls, value: object) -> object:
+        # `MS_ANSWER_MAX_TOKENS=` in a .env has to mean "no cap", the way blanking
+        # `MS_ANSWER_REASONING_EFFORT` drops that parameter. Without this, an empty string
+        # fails validation and the server will not start.
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("vad_mode")

@@ -41,6 +41,23 @@ def test_language_auto_means_detect():
     assert Settings(language="de").resolved_language() == "de"
 
 
+def test_no_answer_token_cap_by_default(monkeypatch: pytest.MonkeyPatch):
+    # Unset means the request carries no cap at all, so the model's own output ceiling
+    # applies. `_env_file=None` and the delenv matter: a developer's own .env or exported
+    # variable would otherwise configure the thing this asserts is unconfigured.
+    monkeypatch.delenv("MS_ANSWER_MAX_TOKENS", raising=False)
+    assert Settings(_env_file=None).answer_max_tokens is None
+
+
+def test_blank_answer_token_cap_means_no_cap(monkeypatch: pytest.MonkeyPatch):
+    # `MS_ANSWER_MAX_TOKENS=` in a .env is how an operator clears a cap; an empty string
+    # must not be a startup failure.
+    monkeypatch.setenv("MS_ANSWER_MAX_TOKENS", "")
+    assert Settings(_env_file=None).answer_max_tokens is None
+    monkeypatch.setenv("MS_ANSWER_MAX_TOKENS", "6000")
+    assert Settings(_env_file=None).answer_max_tokens == 6000
+
+
 def test_bad_vad_frame_is_rejected_at_startup():
     # webrtcvad only accepts 10/20/30 ms; failing here beats failing on first connection.
     with pytest.raises(ValidationError):
