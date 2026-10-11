@@ -195,9 +195,9 @@ and you have about two.
 
 ```
 They: so how would you lay out VPCs across three regions?
--- answer --
+-- pre-answer --
 Hub-and-spoke, with a transit gateway per region — the interesting part is egress.
--- full answer --
+-- primary answer --
 I'd go hub-and-spoke, with a transit gateway in each region.
 Each environment gets its own VPC on a non-overlapping slash sixteen.
 All egress goes through one shared inspection VPC, so there's a single set of firewall rules.
@@ -205,8 +205,9 @@ For cross-region I'd peer the transit gateways rather than the VPCs, which keeps
 You: I'd go hub-and-spoke, with a transit gateway in each region
 ```
 
-The first block is the *pre-answer*: two or three sentences from a small fast model, on screen
-in about a second, enough to start talking on. The full answer appears underneath it a few
+Each stage is labelled above its first words, so a glance says which one you are reading. The
+first block is the *pre-answer*: two or three sentences from a small fast model, on screen in
+about a second, enough to start talking on. The primary answer appears underneath it a few
 seconds later and you read straight on. It is dimmer on screen, and it is scaffolding — it
 never tries to be complete, it never promises something the full answer might not deliver, and
 it deliberately lands *unfinished*, so the interviewer hears someone mid-thought rather than
@@ -216,7 +217,7 @@ Some questions do not need a full answer at all, and the fast model decides that
 
 ```
 They: and where are you based?
--- answer --
+-- pre-answer --
 I'm in Berlin, so I overlap with UK hours almost completely.
 -- that's the whole answer --
 ```

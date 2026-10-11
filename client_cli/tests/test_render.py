@@ -3,7 +3,15 @@ from __future__ import annotations
 import io
 
 from meeting_protocol import SOURCE_SPEAKER
-from render import _END_MARKER, _QUICK_STYLE, _STAGE_DIVIDER, PlainRenderer, RichRenderer
+from render import (
+    _ANSWER_LABEL,
+    _END_MARKER,
+    _PRIMARY_LABEL,
+    _QUICK_LABEL,
+    _QUICK_STYLE,
+    PlainRenderer,
+    RichRenderer,
+)
 
 
 class _Recorder:
@@ -140,20 +148,34 @@ def test_rich_shows_the_in_flight_answer_above_the_captions():
 # ---------------------------------------------------------------- two stages
 
 
-def test_rich_marks_the_handoff_to_the_full_answer():
+def test_rich_labels_each_stage_above_its_first_words():
     renderer, console = rich_renderer()
     renderer.answer_start("a1")
     renderer.answer_delta("the bridge\n", "quick")
     renderer.answer_delta("the answer\n", "primary")
     renderer.answer_end("stop")
 
-    assert console.printed.count(_STAGE_DIVIDER) == 1
+    assert console.printed.count(_QUICK_LABEL) == 1
+    assert console.printed.count(_PRIMARY_LABEL) == 1
     order = console.printed.index
-    assert order("the bridge") < order(_STAGE_DIVIDER) < order("the answer")
+    assert order(_QUICK_LABEL) < order("the bridge") < order(_PRIMARY_LABEL) < order("the answer")
     renderer.close()
 
 
-def test_rich_commits_an_unfinished_bridge_line_before_the_divider():
+def test_rich_prints_no_label_before_there_is_anything_to_label():
+    """The keypress opens the live region ("answer: thinking..."), and that is the feedback.
+
+    Printing a heading into scrollback up front would mean naming a stage before knowing
+    which one is about to speak -- and then either lying or relabelling it.
+    """
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    assert console.printed == []
+    assert "thinking..." in renderer._renderable().plain
+    renderer.close()
+
+
+def test_rich_commits_an_unfinished_bridge_line_before_the_next_label():
     """Otherwise the answer's first words glue onto a sentence already being spoken.
 
     The bridge is one paragraph with no trailing newline, so its last line is still sitting
@@ -164,29 +186,34 @@ def test_rich_commits_an_unfinished_bridge_line_before_the_divider():
     renderer.answer_delta("a bridge with no newline", "quick")
     renderer.answer_delta("the answer proper", "primary")
 
-    assert console.printed.index("a bridge with no newline") < console.printed.index(_STAGE_DIVIDER)
+    assert console.printed.index("a bridge with no newline") < console.printed.index(_PRIMARY_LABEL)
     # And the answer did not inherit the bridge's unfinished line.
     assert renderer._answer_tail == "the answer proper"
     renderer.close()
 
 
-def test_rich_does_not_repeat_the_divider_within_a_stage():
+def test_rich_labels_a_stage_once_however_many_deltas_it_takes():
     renderer, console = rich_renderer()
     renderer.answer_start("a1")
     renderer.answer_delta("one\n", "primary")
     renderer.answer_delta("two\n", "primary")
     renderer.answer_end("stop")
-    assert console.printed.count(_STAGE_DIVIDER) == 0
+    assert console.printed.count(_ANSWER_LABEL) == 1
     renderer.close()
 
 
-def test_rich_renders_a_single_stage_answer_exactly_as_before():
-    """A server with the stage off, or an older one, sends no stage at all."""
+def test_rich_calls_a_lone_answer_just_the_answer():
+    """With the stage off, or a bridge that said nothing, there is nothing to tell apart.
+
+    "primary answer" would be jargon for a distinction that is not on the screen.
+    """
     renderer, console = rich_renderer()
     renderer.answer_start("a1")
     renderer.answer_delta("just the answer\n")
     renderer.answer_end("stop")
-    assert _STAGE_DIVIDER not in console.printed
+    assert _ANSWER_LABEL in console.printed
+    assert _PRIMARY_LABEL not in console.printed
+    assert _QUICK_LABEL not in console.printed
     assert "just the answer" in console.printed
     renderer.close()
 
@@ -214,8 +241,20 @@ def test_rich_dims_the_live_bridge_tail_too():
     renderer.close()
 
 
+def test_rich_names_the_stage_in_the_live_region_too():
+    """The unfinished line being typed out should not be ambiguous about who is typing it."""
+    renderer, _ = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("an unfinished bridge", "quick")
+    assert renderer._renderable().plain.startswith("pre-answer: ")
+
+    renderer.answer_delta("the answer", "primary")
+    assert renderer._renderable().plain.startswith("answer: ")
+    renderer.close()
+
+
 def test_rich_resets_the_stage_between_answers():
-    """A stale stage would print a divider into the top of the next answer."""
+    """A stale stage would label the next answer's bridge as a handoff from this one."""
     renderer, console = rich_renderer()
     renderer.answer_start("a1")
     renderer.answer_delta("bridge\n", "quick")
@@ -224,9 +263,11 @@ def test_rich_resets_the_stage_between_answers():
     assert renderer._answer_stage == ""
 
     renderer.answer_start("a2")
-    before = console.printed.count(_STAGE_DIVIDER)
+    before = console.printed.count(_QUICK_LABEL)
     renderer.answer_delta("a fresh bridge\n", "quick")
-    assert console.printed.count(_STAGE_DIVIDER) == before
+    # Labelled again, because it is a new answer -- but as a pre-answer, not as a handoff.
+    assert console.printed.count(_QUICK_LABEL) == before + 1
+    assert console.printed.count(_PRIMARY_LABEL) == 1
     renderer.close()
 
 
@@ -238,7 +279,7 @@ def test_rich_says_the_bridge_was_the_whole_answer():
     renderer.answer_end("stop", quick_only=True)
 
     assert _END_MARKER in console.printed
-    assert _STAGE_DIVIDER not in console.printed
+    assert _PRIMARY_LABEL not in console.printed
     assert not any("answer:" in line for line in console.printed)
     renderer.close()
 
@@ -284,14 +325,25 @@ def test_plain_says_the_bridge_was_the_whole_answer(capsys):
     assert "[that was the whole answer]" in capsys.readouterr().err
 
 
-def test_plain_separates_the_two_stages(capsys):
+def test_plain_labels_and_separates_the_two_stages(capsys):
     renderer = PlainRenderer()
     renderer.answer_start("a1")
     renderer.answer_delta("the bridge", "quick")
     renderer.answer_delta("the answer", "primary")
     renderer.answer_end("stop")
-    # A blank line between them, so a piped answer is not one run-on paragraph.
-    assert "the bridge\n\nthe answer" in capsys.readouterr().err
+    # Labelled in this renderer's own register, and a blank line between them so a piped
+    # answer is two paragraphs rather than one run-on block.
+    assert "[pre-answer]\nthe bridge\n\n[primary answer]\nthe answer" in capsys.readouterr().err
+
+
+def test_plain_calls_a_lone_answer_just_the_answer(capsys):
+    renderer = PlainRenderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("just the answer")
+    renderer.answer_end("stop")
+    err = capsys.readouterr().err
+    assert "[answer]\njust the answer" in err
+    assert "[primary answer]" not in err
 
 
 def real_console_renderer() -> tuple[RichRenderer, io.StringIO]:
