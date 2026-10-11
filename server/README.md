@@ -14,6 +14,7 @@ not exposed.
 ## Endpoints
 
 - `GET /healthz` — `200` once the model is loaded, `503` with `{"status": "loading"}` before.
+  Also reports `captions` and `answers`, which are `null` when those are unavailable.
 - `WS /v1/stream` — the transcription session. See `protocol/README.md` for the frame format.
 
 ## Configuration
@@ -38,6 +39,11 @@ ones worth touching:
 | `MS_MAX_UTTERANCE_MS`      | `7000`  | hard cut, bounds latency during a monologue                 |
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
 | `MS_PENDING_PER_SOURCE`    | `3`     | queued utterances before the oldest is dropped (with a warning) |
+| `MS_ANSWER_PROVIDER`       | `groq`  | `groq` / `openrouter` / `gemini` / `off` — see below        |
+| `MS_GROQ_API_KEY`          | unset   | plain `GROQ_API_KEY` works too; no key means answers are off |
+| `MS_ANSWER_MODEL`          | unset   | empty means the provider's default                          |
+| `MS_ANSWER_MAX_TOKENS`     | `400`   | an answer has to be readable at a glance, not exhaustive    |
+| `MS_ANSWER_STALL_TIMEOUT_S`| `10`    | per-read on the stream, so this is the stall detector       |
 
 `MS_WHISPER_LOCAL_FILES_ONLY=true` and `MS_WHISPER_DOWNLOAD_ROOT=/path` are available for
 air-gapped or pre-seeded deployments.
@@ -53,6 +59,7 @@ All paths below are under `src/`.
 | `transcriber.py`| faster-whisper wrapper and thread pool                                  |
 | `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
 | `captions.py`   | the caption engines: streaming transducer, and the whisper fallback      |
+| `answers.py`    | "what should I say?": SSE decoding and one engine for all three providers |
 | `fetch_models.py` | downloads the streaming caption model                                 |
 | `stabilizer.py` | LocalAgreement-2; needed only by the whisper caption engine              |
 | `session.py`    | one session per connection, holding both sources                        |
@@ -75,6 +82,38 @@ download, but ~0.5 s latency, text in clumps, and ~1.5x the CPU of the streaming
 Segmentation stays with `webrtcvad` either way. sherpa's own endpoint detection is
 decoder-driven and is deliberately disabled: two segmentation authorities would disagree, and
 caption lines would stop lining up with the finals that replace them.
+
+## Answers
+
+`ask` arrives on the same WebSocket as the audio and carries both its own system prompt and its
+own transcript, so **the server holds no conversation state.** That is deliberate: there is no
+session registry, a reconnect builds a fresh `Session`, and a transcript kept here would be
+wiped mid-interview. The client already receives every final and partial, so it accumulates one
+that survives the socket. See `client_cli/src/transcript.py`.
+
+Groq, OpenRouter and Gemini all speak the OpenAI chat-completions dialect, so
+`OpenAICompatibleAnswerEngine` drives all three and the provider is a base URL plus a model
+name. `MS_ANSWER_BASE_URL` overrides the base URL, for an OpenAI-compatible proxy or a local
+stand-in during testing.
+
+Two things in `session.py` are load-bearing:
+
+- the answer path uses `_send_async` (`await out.put`) rather than `_send`, because `_send`
+  **drops** when the outbound queue is full. That is right for disposable captions and wrong
+  for an answer, where a lost delta silently mangles the middle of a sentence someone is about
+  to read out loud;
+- deltas are coalesced on a `MS_ANSWER_DELTA_FLUSH_MS` window. Providers emit a chunk per
+  token, and one WebSocket frame each would swamp that same queue.
+
+`Session.close` cancels the answer task *before* the drain loop. A provider that has stopped
+sending would otherwise hold the socket open for the full drain timeout.
+
+Every ask ends with exactly one `answer_end`, on every path including every failure. A client
+whose "thinking" indicator never clears is the worst failure this feature can have, so it is an
+invariant with a test rather than a hope.
+
+Hosted model ids are retired on short notice. A dead one returns 404, which is reported as
+`answer_bad_request` naming `MS_ANSWER_MODEL`.
 
 ## Things that look like details but are not
 

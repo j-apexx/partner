@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
+from answers import build_answer_engine
 from captions import build_engine
 from config import Settings
 from routes import health_router, stream_router
@@ -20,11 +21,12 @@ def create_app(
     *,
     transcriber: object | None = None,
     caption_engine: object | None = None,
+    answer_engine: object | None = None,
 ) -> FastAPI:
     """Build the app.
 
-    ``transcriber`` and ``caption_engine`` are injectable so the protocol and session layers
-    can be tested without loading a model.
+    ``transcriber``, ``caption_engine`` and ``answer_engine`` are injectable so the protocol
+    and session layers can be tested without loading a model or calling out to a provider.
     """
     settings = settings or Settings()
 
@@ -42,12 +44,16 @@ def create_app(
             app.state.transcriber.shutdown()
             if app.state.caption_engine is not None:
                 app.state.caption_engine.shutdown()
+            # Async, unlike the other two: it closes an httpx connection pool.
+            if app.state.answer_engine is not None:
+                await app.state.answer_engine.shutdown()
 
     app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.ready = asyncio.Event()
     app.state.transcriber = transcriber or _build_transcriber(settings)
     app.state.caption_engine = caption_engine or _build_caption_engine(settings)
+    app.state.answer_engine = answer_engine or _build_answer_engine(settings)
     app.include_router(health_router)
     app.include_router(stream_router)
     return app
@@ -101,6 +107,19 @@ def _build_caption_engine(settings: Settings):
         return build_engine(settings, caption_transcriber)
     except Exception:
         logger.exception("could not build the caption engine; finals only")
+        return None
+
+
+def _build_answer_engine(settings: Settings):
+    """Pick the answer engine, degrading rather than failing.
+
+    Nothing to preload: there is no model and a startup probe of the provider would only add
+    a failure mode, so readiness is unaffected by this.
+    """
+    try:
+        return build_answer_engine(settings)
+    except Exception:
+        logger.exception("could not build the answer engine; answers are off")
         return None
 
 

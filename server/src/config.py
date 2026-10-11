@@ -5,8 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
+#: dialect, so one engine drives them and the choice is a config string.
+ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
+    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "openrouter": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
+}
 
 
 class Settings(BaseSettings):
@@ -156,6 +164,63 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).
     pending_per_source: int = 3
+
+    # ------------------------------------------------------------------ answers
+    # "What should I say?": the client sends its own prompt and its own transcript, and the
+    # server streams back an answer. The server keeps no conversation state, so this section
+    # is only about which provider to call and how patient to be with it.
+    answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
+    #: Empty means the provider's default from ANSWER_PROVIDERS. Hosted model ids are retired
+    #: on short notice; a dead one comes back 404, which is why that error names this setting.
+    answer_model: str = ""
+    #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
+    #: during testing, which is otherwise impossible to point this at.
+    answer_base_url: str = ""
+    #: Low but not zero: a steady answer rather than one rigid phrasing.
+    answer_temperature: float = 0.3
+    answer_max_tokens: int = 400
+    answer_connect_timeout_s: float = 5.0
+    #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
+    #: stall detector -- no separate watchdog task needed.
+    answer_stall_timeout_s: float = 10.0
+    #: Wall clock for one whole answer, enforced with asyncio.timeout.
+    answer_total_timeout_s: float = 60.0
+    #: One retry, and only before any token has been emitted. A silent retry mid-answer is
+    #: worse than a visible failure.
+    answer_retries: int = 1
+    #: Sanity bound on an ask: the prompt and transcript come from the client, not from us.
+    answer_max_request_chars: int = 32000
+    #: Coalesce window for outbound deltas. The provider emits a chunk per token; one
+    #: WebSocket frame each would swamp the outbound queue, whose overflow policy is to drop.
+    #: 50ms against a 0.5s target is imperceptible and cuts the message count ~10x.
+    answer_delta_flush_ms: int = 50
+
+    # The aliases bypass `env_prefix`, so each provider's conventional variable name works
+    # as well as the MS_-prefixed one.
+    groq_api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("MS_GROQ_API_KEY", "GROQ_API_KEY")
+    )
+    openrouter_api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("MS_OPENROUTER_API_KEY", "OPENROUTER_API_KEY")
+    )
+    gemini_api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("MS_GEMINI_API_KEY", "GEMINI_API_KEY")
+    )
+
+    def answer_provider_config(self) -> tuple[str, str | None, str]:
+        """``(base_url, api_key, model)`` for the selected provider, or blanks when off."""
+        if self.answer_provider == "off":
+            return "", None, ""
+        base_url, default_model = ANSWER_PROVIDERS[self.answer_provider]
+        key = getattr(self, f"{self.answer_provider}_api_key")
+        return (
+            self.answer_base_url or base_url,
+            key,
+            self.answer_model or default_model,
+        )
+
+    def answers_enabled(self) -> bool:
+        return bool(self.answer_provider_config()[1])
 
     def caption_model_path(self) -> Path:
         return Path(self.caption_model_dir) / self.caption_model

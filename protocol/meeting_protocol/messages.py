@@ -36,6 +36,21 @@ class SourceRestart(TypedDict):
     reason: NotRequired[str]
 
 
+class Ask(TypedDict):
+    """ "What should I say?" -- answer the interview from the transcript so far.
+
+    The prompt and the transcript both travel per-ask. The server therefore holds no
+    conversation state: an ask is unaffected by a reconnect (which builds a fresh session),
+    and the client stays the single authority on what was said and what to do about it.
+    """
+
+    type: Literal["ask"]
+    #: Correlates the answer stream. The client ignores messages for any other ask.
+    ask_id: str
+    system_prompt: str
+    transcript: str
+
+
 class Bye(TypedDict):
     type: Literal["bye"]
 
@@ -59,6 +74,10 @@ class Ready(TypedDict):
     partials: bool
     #: Human-readable caption engine description, or None when captions are off.
     captions: NotRequired[str | None]
+    #: Human-readable answer engine description, or None when answers are off. Sent at
+    #: connect time on purpose: the candidate has to learn the hotkey is dead before the
+    #: moment they need it, not during.
+    answers: NotRequired[str | None]
 
 
 class Transcript(TypedDict):
@@ -84,6 +103,42 @@ class Transcript(TypedDict):
     committed: NotRequired[str]
 
 
+class AnswerStart(TypedDict):
+    """An answer stream is beginning. Always followed by exactly one ``answer_end``."""
+
+    type: Literal["answer_start"]
+    ask_id: str
+    model: NotRequired[str]
+
+
+class AnswerDelta(TypedDict):
+    """Incremental answer text: append it in arrival order. Never a rewrite.
+
+    Deltas are coalesced server-side rather than sent per token, so one message carries
+    whatever the provider produced in the last few tens of milliseconds.
+    """
+
+    type: Literal["answer_delta"]
+    ask_id: str
+    text: str
+
+
+class AnswerEnd(TypedDict):
+    """Sent exactly once per ask, on every path including every failure.
+
+    Without that guarantee a client's "thinking" indicator would hang forever, which during
+    a live interview is the worst available failure. ``reason`` is one of:
+
+    ``stop`` (complete), ``length`` (hit the token cap), ``superseded`` (a newer ask replaced
+    it), ``timeout``, ``stalled`` (the provider stopped mid-stream), ``error``, or
+    ``unavailable`` (no answer engine is configured on the server).
+    """
+
+    type: Literal["answer_end"]
+    ask_id: str
+    reason: str
+
+
 class Warning_(TypedDict):
     type: Literal["warning"]
     code: str
@@ -97,5 +152,7 @@ class Error(TypedDict):
     message: str
 
 
-ClientMessage = Hello | Flush | SourceRestart | Bye
-ServerMessage = Loading | Ready | Transcript | Warning_ | Error
+ClientMessage = Hello | Flush | SourceRestart | Ask | Bye
+ServerMessage = (
+    Loading | Ready | Transcript | AnswerStart | AnswerDelta | AnswerEnd | Warning_ | Error
+)

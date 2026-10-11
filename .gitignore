@@ -1,5 +1,7 @@
 __pycache__/
 *.py[cod]
+# Real settings, including API keys. The template is server/.env.example.
+.env
 .venv/
 *.egg-info/
 dist/

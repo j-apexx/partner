@@ -15,6 +15,18 @@ A session is a **single** WebSocket connection carrying **both** audio sources:
 3. Client streams binary audio frames; server pushes `partial` / `final` / `warning` text frames.
 4. Client sends `bye` (or just closes).
 
+Binary audio and text control frames interleave freely on the same socket, which is why the
+server reads the raw ASGI message rather than `receive_bytes`/`receive_json`.
+
+## Asking for an answer
+
+`ask` carries its own `system_prompt` and its own `transcript`, so the server keeps no
+conversation state and an ask is unaffected by a reconnect. It is answered with one
+`answer_start`, zero or more `answer_delta` (incremental — append, never replace), and
+**exactly one** `answer_end`, on every path including every failure. All four carry the
+client's `ask_id`; a second `ask` supersedes the first, so a client must discard messages for
+any other id.
+
 ## Binary audio frame
 
 8-byte little-endian header followed by raw PCM:

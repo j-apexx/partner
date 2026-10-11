@@ -1,21 +1,27 @@
 # meeting-support
 
-A meeting assistant that runs on your own machines. The first feature is live transcription of
-**both sides** of a meeting: your microphone and the audio coming out of your speakers.
+A meeting assistant that runs on your own machines. It transcribes **both sides** of a meeting
+live — your microphone and the audio coming out of your speakers — and can suggest what to say
+when you ask it to.
 
 ```
 $ uv run python client_cli/src/main.py
 [capturing mic: Headset Microphone]
 [capturing loopback: Headphones]
 [connected: small on cpu (int8), language=en]
+press '?' to ask what you should say
 They: so the migration is scheduled for next Tuesday
 You: can we push that to Thursday
 They: that works, I'll update the ticket
 ```
 
 The client runs on your Windows laptop and captures audio. The server transcribes it
-locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — no audio leaves your
-machines, and no cloud API is involved.
+locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper): **audio never leaves
+your machines.**
+
+Transcription is entirely local. [Interview support](#interview-support) is not: when you press
+the ask key, the transcript *text* is sent to a hosted language model. It is off unless you
+configure an API key, and the status line says `answers=off` when it has none.
 
 ## Layout
 
@@ -180,6 +186,62 @@ VNNI can invert that.
 Everything above is server-side. The remaining budget is the network: the client reports the
 WebSocket round-trip with `-v`, and against a server in another region RTT alone can exceed the
 entire transcription latency. Check that number before tuning anything else.
+
+## Interview support
+
+Press `?` during a session and the server answers the question you were just asked, streaming
+the text back as it is written.
+
+```
+They: so how would you lay out VPCs across three regions?
+-- answer --
+Hub-and-spoke, with a transit gateway per region and one inspection VPC.
+- One VPC per environment per region, non-overlapping /16s
+- Centralised egress through the inspection VPC
+- Cross-region via TGW peering, not VPC peering, so routing stays one hop
+You: I'd go hub-and-spoke, with a transit gateway in each region
+```
+
+What it sends, each time you press the key:
+
+- `SYSTEM_PROMPT` from `client_cli/src/config.py` — the role you are interviewing for and the
+  shape of answer you want. **Edit this before your interview**; it is the whole behavioural
+  contract, and the server adds nothing to it.
+- The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`.
+
+The transcript is accumulated **by the client**, not the server. That is what lets it survive a
+reconnect: the server builds a fresh session per socket, so holding the interview there would
+wipe your context at the worst possible moment.
+
+The transcript includes the caption that is still being spoken, marked `(still speaking)`. This
+is the point of the feature rather than a detail: an accurate `final` lands ~4s after someone
+stops talking (VAD hangover, then whisper), and you press the key well inside that window — so
+at ask time the question usually exists *only* as a live caption. Without it you would get a
+good answer to the previous question.
+
+### Configuring it
+
+The key lives on the server, not in the client. Put it in `.env` at the repository root, or
+export it:
+
+```bash
+MS_GROQ_API_KEY=gsk_...          # or MS_OPENROUTER_API_KEY / MS_GEMINI_API_KEY
+MS_ANSWER_PROVIDER=groq          # groq (default) | openrouter | gemini | off
+MS_ANSWER_MODEL=                 # empty means the provider's default
+```
+
+Check it took with `curl localhost:8000/healthz`, which reports `answers`. Groq is the default
+because it is the fastest to a first token, which is the only latency that matters when someone
+is waiting for you to speak. All three providers speak the OpenAI chat-completions dialect, so
+switching is a config change.
+
+> Hosted model ids get retired on short notice. A dead one comes back as
+> `model ... not available -- check MS_ANSWER_MODEL`; set `MS_ANSWER_MODEL` to a current id
+> from your provider's model list.
+
+Other knobs: `--ask-key KEY` rebinds it, `--ask-key none` disables it, and `--ask-after
+SECONDS` fires one ask on a timer so the feature can be exercised in the WAV-replay workflow
+above, which has no terminal to read a keypress from.
 
 ## Use headphones
 

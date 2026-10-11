@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from conftest import FakeCaptionEngine, FakeTranscriber, silence, speech
+from conftest import FakeAnswerEngine, FakeCaptionEngine, FakeTranscriber, silence, speech
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -28,15 +28,24 @@ TEST_SETTINGS = dict(
     # Off unless a test injects a fake engine: otherwise create_app would look for a real
     # streaming model on disk.
     caption_engine="off",
+    # Same reasoning: off unless injected, so no test ever reaches a real provider.
+    answer_provider="off",
+    # Send every delta straight through, so assertions do not depend on wall-clock timing.
+    answer_delta_flush_ms=0,
 )
 
 
-def make_client(transcriber=None, caption_engine=None, **overrides) -> TestClient:
-    settings = Settings(**{**TEST_SETTINGS, **overrides})
+def make_client(
+    transcriber=None, caption_engine=None, answer_engine=None, **overrides
+) -> TestClient:
+    # `_env_file=None`: Settings otherwise reads `.env` from the working directory, so a
+    # developer's real configuration would leak into these tests and change their meaning.
+    settings = Settings(_env_file=None, **{**TEST_SETTINGS, **overrides})
     app = create_app(
         settings,
         transcriber=transcriber or FakeTranscriber(),
         caption_engine=caption_engine,
+        answer_engine=answer_engine,
     )
     return TestClient(app)
 
@@ -377,3 +386,224 @@ def test_a_caption_failure_does_not_stop_the_transcript():
             send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
             assert next_of(ws, "warning")["code"] == "captions_failed"
             assert next_of(ws, "final")["text"] == "still working"
+
+
+# ---------------------------------------------------------------- answers
+
+
+def ask(ws, *, ask_id="a1", prompt="help me", transcript="They: tell me about VPCs") -> None:
+    ws.send_json(
+        {
+            "type": "ask",
+            "ask_id": ask_id,
+            "system_prompt": prompt,
+            "transcript": transcript,
+        }
+    )
+
+
+def drain_answer(ws, ask_id="a1") -> tuple[str, str]:
+    """Read one answer stream to its end, returning ``(text, reason)``."""
+    text = ""
+    for _ in range(200):
+        message = ws.receive_json()
+        if message.get("ask_id") != ask_id:
+            continue
+        if message["type"] == "answer_delta":
+            text += message["text"]
+        elif message["type"] == "answer_end":
+            return text, message["reason"]
+    raise AssertionError("answer never ended")
+
+
+def test_an_ask_streams_an_answer():
+    engine = FakeAnswerEngine(["Sure. ", "Start with ", "a hub and spoke."])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert next_of(ws, "answer_start")["ask_id"] == "a1"
+            text, reason = drain_answer(ws)
+    # Concatenation, not just arrival: proves nothing was dropped or reordered on the way out.
+    assert text == "Sure. Start with a hub and spoke."
+    assert reason == "stop"
+
+
+def test_the_prompt_and_transcript_reach_the_provider_verbatim():
+    engine = FakeAnswerEngine(["ok"])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, prompt="you are a candidate", transcript="They: why us?")
+            drain_answer(ws)
+    assert engine.calls == [("you are a candidate", "They: why us?")]
+
+
+def test_an_ask_without_an_engine_still_terminates():
+    """The one failure this feature cannot have is a "thinking" indicator that never clears."""
+    with make_client(answer_engine=None) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            ready = hello(ws)
+            assert ready["answers"] is None
+            ask(ws)
+            assert next_of(ws, "warning")["code"] == "answer_unavailable"
+            end = next_of(ws, "answer_end")
+            assert (end["ask_id"], end["reason"]) == ("a1", "unavailable")
+
+
+def test_ready_advertises_the_answer_engine():
+    with make_client(answer_engine=FakeAnswerEngine()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["answers"] == "fake answers"
+
+
+def test_a_second_ask_supersedes_the_first():
+    engine = FakeAnswerEngine(["one ", "two ", "three"], delay=0.2)
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, ask_id="first")
+            next_of(ws, "answer_start")
+            ask(ws, ask_id="second")
+            # The abandoned stream reports its own end, under its own id.
+            first_end = next_of(ws, "answer_end")
+            assert (first_end["ask_id"], first_end["reason"]) == ("first", "superseded")
+            assert drain_answer(ws, "second")[1] == "stop"
+
+
+def test_a_provider_failure_is_reported_and_not_fatal():
+    from answers import AnswerError
+
+    engine = FakeAnswerEngine(error=AnswerError("answer_upstream", "groq is down"))
+    with make_client(FakeTranscriber(texts=["still working"]), answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert next_of(ws, "error")["code"] == "answer_upstream"
+            assert drain_answer(ws)[1] == "error"
+            # The session survives: transcription keeps working afterwards.
+            send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
+            assert next_of(ws, "final")["text"] == "still working"
+
+
+def test_a_stalled_provider_is_distinguished_from_an_error():
+    from answers import AnswerError
+
+    engine = FakeAnswerEngine(error=AnswerError("answer_stalled", "stopped sending"))
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert drain_answer(ws)[1] == "stalled"
+
+
+def test_an_unexpected_provider_exception_still_ends_the_answer():
+    engine = FakeAnswerEngine(error=RuntimeError("boom"))
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert next_of(ws, "error")["code"] == "answer_failed"
+            assert drain_answer(ws)[1] == "error"
+
+
+def test_an_answer_times_out_rather_than_hanging():
+    engine = FakeAnswerEngine(["slow"], delay=5.0)
+    with make_client(answer_engine=engine, answer_total_timeout_s=0.1) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert drain_answer(ws)[1] == "timeout"
+
+
+def test_deltas_are_coalesced():
+    """One WebSocket frame per token would swamp a queue that drops when full."""
+    pieces = [c for c in "a rather long answer streamed one character at a time"]
+    engine = FakeAnswerEngine(list(pieces))
+    with make_client(answer_engine=engine, answer_delta_flush_ms=500) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            deltas = 0
+            text = ""
+            while True:
+                message = ws.receive_json()
+                if message["type"] == "answer_delta":
+                    deltas += 1
+                    text += message["text"]
+                elif message["type"] == "answer_end":
+                    break
+    assert text == "".join(pieces)
+    assert deltas < len(pieces)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "ask", "system_prompt": "p", "transcript": "t"},  # no ask_id
+        {"type": "ask", "ask_id": "", "system_prompt": "p", "transcript": "t"},
+        {"type": "ask", "ask_id": 7, "system_prompt": "p", "transcript": "t"},
+    ],
+)
+def test_an_ask_with_no_usable_id_is_warned_about(payload):
+    engine = FakeAnswerEngine()
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ws.send_json(payload)
+            assert next_of(ws, "warning")["code"] == "bad_ask"
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"type": "ask", "ask_id": "a1", "transcript": "t"},  # no prompt
+        {"type": "ask", "ask_id": "a1", "system_prompt": "p"},  # no transcript
+        {"type": "ask", "ask_id": "a1", "system_prompt": "p", "transcript": "   "},
+    ],
+)
+def test_a_malformed_ask_is_rejected_but_still_ends(payload):
+    engine = FakeAnswerEngine()
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ws.send_json(payload)
+            assert next_of(ws, "warning")["code"] == "bad_ask"
+            assert next_of(ws, "answer_end")["reason"] == "error"
+    assert engine.calls == []
+
+
+def test_an_oversized_ask_is_refused():
+    engine = FakeAnswerEngine()
+    with make_client(answer_engine=engine, answer_max_request_chars=50) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, transcript="x" * 500)
+            assert next_of(ws, "warning")["code"] == "bad_ask"
+            assert next_of(ws, "answer_end")["reason"] == "error"
+    assert engine.calls == []
+
+
+def test_closing_while_an_answer_streams_does_not_hang():
+    """A provider that stops sending must not hold the socket for the whole drain timeout."""
+    engine = FakeAnswerEngine(["partial"], stall=True)
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            ws.send_json({"type": "bye"})
+            with pytest.raises(WebSocketDisconnect):
+                for _ in range(50):
+                    ws.receive_json()
+
+
+def test_flushing_an_unknown_source_does_not_kill_the_session():
+    with make_client(FakeTranscriber(texts=["survived"])) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ws.send_json({"type": "flush", "source": 99})
+            send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
+            assert next_of(ws, "final")["text"] == "survived"

@@ -28,7 +28,13 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from audio import AudioSourceError, DeviceChanged, make_source
-from config import ClientConfig, SessionStats
+from config import (
+    ASK_CONTEXT_CHARS,
+    ASK_CONTEXT_TURNS,
+    ASK_PARTIAL_TTL_S,
+    ClientConfig,
+    SessionStats,
+)
 from meeting_protocol import (
     SAMPLE_INDEX_MODULUS,
     SAMPLE_RATE,
@@ -36,6 +42,7 @@ from meeting_protocol import (
     encode_audio_frame,
 )
 from render import Renderer
+from transcript import TranscriptBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +50,9 @@ _TICK_INTERVAL = 0.25
 _FAREWELL_TIMEOUT = 60.0
 #: Repeat shutdown signals inside this window count as one Ctrl-C.
 _ABORT_DEBOUNCE = 1.5
+#: A second keypress inside this window is a fat finger, not a request to start over. Without
+#: it a double-tap cancels a perfectly good answer a fifth of a second in.
+_ASK_DEBOUNCE = 0.75
 
 
 # ---------------------------------------------------------------- sink items
@@ -92,6 +102,17 @@ class FrameSink:
         if len(self._items) == self._items.maxlen:
             self.dropped += 1
         self._items.append(item)
+        self._loop.call_soon_threadsafe(self._event.set)
+
+    def push_front(self, item: Item) -> None:
+        """Jump the audio queue.
+
+        Needed, not cosmetic: ``get`` pops from the left and overflow discards the left, so a
+        control message appended normally waits behind up to ``buffer_ms`` of audio and is the
+        first thing thrown away during an outage. Pushing to the front evicts the newest audio
+        frame instead, which for a keypress the user is waiting on is the right trade.
+        """
+        self._items.appendleft(item)
         self._loop.call_soon_threadsafe(self._event.set)
 
     async def get(self) -> Item:
@@ -241,6 +262,16 @@ class TranscriptionClient:
         self.renderer = renderer
         self.stats = SessionStats()
         self.session_id = str(uuid.uuid4())
+        # The interview, kept here rather than on the server: a reconnect builds a fresh
+        # server-side session, and losing the context mid-interview is exactly the failure
+        # this feature cannot have.
+        self.transcript = TranscriptBuffer(
+            max_chars=ASK_CONTEXT_CHARS,
+            max_turns=ASK_CONTEXT_TURNS,
+            partial_ttl_s=ASK_PARTIAL_TTL_S,
+        )
+        self._ask_id: str | None = None
+        self._asked_at = 0.0
         self._stop = threading.Event()
         self._finished = asyncio.Event()
         self._abort = asyncio.Event()
@@ -362,6 +393,12 @@ class TranscriptionClient:
 
     async def _session(self, ws) -> None:
         cfg = self.config
+        # A half-streamed answer belonged to a socket that is gone; close it out rather than
+        # leaving it frozen on screen. The transcript is deliberately kept -- surviving the
+        # reconnect is the point of holding it here.
+        if self._ask_id is not None:
+            self._ask_id = None
+            self.renderer.answer_end("disconnected")
         await ws.send(
             self._json(
                 {
@@ -438,6 +475,38 @@ class TranscriptionClient:
             # stalls for the full farewell timeout.
             self._finished.set()
 
+    # ------------------------------------------------------------------ answers
+
+    def request_ask(self) -> None:
+        """ "What should I say?" -- called from the hotkey, on the event loop thread."""
+        if self._connection is None or self._shutdown_requested:
+            self.renderer.error("not connected to the server")
+            return
+        now = time.monotonic()
+        if now - self._asked_at < _ASK_DEBOUNCE:
+            return
+        transcript = self.transcript.render()
+        if not transcript:
+            self.renderer.warning("nothing has been transcribed yet")
+            return
+
+        self._asked_at = now
+        self._ask_id = uuid.uuid4().hex[:12]
+        self.stats.asks += 1
+        # Opened locally rather than waiting for `answer_start`, so the candidate sees
+        # something happen on the keypress instead of after a round trip.
+        self.renderer.answer_start(self._ask_id)
+        self._sink.push_front(
+            ControlItem(
+                {
+                    "type": "ask",
+                    "ask_id": self._ask_id,
+                    "system_prompt": self.config.system_prompt,
+                    "transcript": transcript,
+                }
+            )
+        )
+
     def _handle(self, message: dict) -> None:
         match message.get("type"):
             case "final" | "partial":
@@ -449,20 +518,36 @@ class TranscriptionClient:
                     return
                 if message["type"] == "final":
                     self.stats.finals += 1
+                    self.transcript.add_final(source, text)
                     self.renderer.final(source, text)
                 else:
                     self.stats.partials += 1
+                    self.transcript.note_partial(source, text)
                     committed = message.get("committed")
                     self.renderer.partial(
                         source, text, committed if isinstance(committed, str) else ""
                     )
+            case "answer_start":
+                pass  # already opened locally by request_ask
+            case "answer_delta":
+                # Filtered by ask_id: a superseded answer's deltas can still be in flight,
+                # and appending them to the new one would interleave two answers.
+                text = message.get("text")
+                if message.get("ask_id") == self._ask_id and isinstance(text, str):
+                    self.renderer.answer_delta(text)
+            case "answer_end":
+                if message.get("ask_id") == self._ask_id:
+                    self._ask_id = None
+                    reason = message.get("reason")
+                    self.renderer.answer_end(reason if isinstance(reason, str) else "stop")
             case "ready":
                 language = message.get("language") or "auto"
                 captions = message.get("captions") or "off"
+                answers = message.get("answers") or "off"
                 self.renderer.status(
                     f"connected: {message.get('model')} on {message.get('device')}"
                     f" ({message.get('compute_type')}), language={language}"
-                    f", captions={captions}"
+                    f", captions={captions}, answers={answers}"
                 )
             case "loading":
                 self.renderer.status(message.get("message", "server is loading the model"))

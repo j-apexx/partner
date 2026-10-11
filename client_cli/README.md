@@ -67,7 +67,29 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--mic-delay`, `--mic-gain` | offset / attenuate the replayed mic (simulates echo)          |
 | `--record-raw DIR`          | also write the captured 16 kHz mono audio, for replay later   |
 | `--plain`                   | finals only; also chosen automatically when stdout is a pipe  |
-| `-v`                        | debug logging, plus finals/captions/drops and the network round-trip |
+| `--ask-key KEY` / `none`    | key that asks what to say, default `?`                        |
+| `--ask-after SECONDS`       | fire one ask on a timer, for runs with no terminal            |
+| `-v`                        | debug logging, plus finals/captions/asks/drops and the network round-trip |
+
+## Asking what to say
+
+Press `?` and the server answers the question you were just asked, streaming the text back.
+`SYSTEM_PROMPT` in `src/config.py` says who you are and what shape of answer you want — edit it
+for the role you are interviewing for. `MS_SYSTEM_PROMPT` overrides it without touching source.
+
+The transcript lives here, in `transcript.py`, not on the server: the server builds a fresh
+session per socket, so a reconnect would wipe the interview context. It holds the finals plus
+the caption that is still being spoken, which is the part that matters — an accurate final
+lands ~4 s after someone stops talking, so at the moment you press the key the question usually
+exists only as a live caption.
+
+The hotkey needs a terminal on `stdin`. Under piped input or a WAV replay run it is reported as
+off, and `--ask-after SECONDS` is how the feature gets exercised there.
+
+While streaming, finished lines of the answer are printed above the live region so they land in
+real scrollback; only the unfinished last line stays in the live region, which is clipped to the
+terminal height. The key is read in cbreak mode rather than raw, so Ctrl-C still raises `SIGINT`
+and the terminal is restored on every exit path, including an unhandled exception.
 
 ## Behaviour under failure
 
@@ -80,6 +102,11 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
   count is reported at exit. Buffering a whole outage would both grow without bound and
   deliver minutes of worthless stale audio on reconnect.
 - **Ctrl-C**: stops capturing, then waits for the transcripts already in the model.
+- **Ask with nothing transcribed yet**: refused here, before any request is sent.
+- **Ask while an answer is streaming**: the new one supersedes it; the old stream reports
+  `superseded` and its late deltas are discarded by `ask_id`.
+- **Disconnected mid-answer**: the half-answer is closed out rather than left frozen on screen.
+  The transcript is kept, so the next ask still has the whole interview.
 
 ## Notes
 

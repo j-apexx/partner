@@ -21,6 +21,10 @@ from meeting_protocol.frames import (
     seconds_to_samples,
 )
 from meeting_protocol.messages import (
+    AnswerDelta,
+    AnswerEnd,
+    AnswerStart,
+    Ask,
     Bye,
     ClientMessage,
     Error,
@@ -35,6 +39,10 @@ from meeting_protocol.messages import (
 )
 
 __all__ = [
+    "AnswerDelta",
+    "AnswerEnd",
+    "AnswerStart",
+    "Ask",
     "AudioFrame",
     "BYTES_PER_SAMPLE",
     "Bye",

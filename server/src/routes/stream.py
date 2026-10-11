@@ -96,6 +96,7 @@ async def stream(ws: WebSocket) -> None:
         settings=settings,
         transcriber=state.transcriber,
         caption_engine=state.caption_engine,
+        answer_engine=state.answer_engine,
         sources=sources,
     )
     await session.start()
@@ -112,6 +113,9 @@ async def stream(ws: WebSocket) -> None:
             "partials": state.caption_engine is not None,
             "captions": (
                 state.caption_engine.description if state.caption_engine is not None else None
+            ),
+            "answers": (
+                state.answer_engine.description if state.answer_engine is not None else None
             ),
         }
     )
@@ -200,6 +204,11 @@ async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
                     msg.get("reason", "unspecified"),
                 )
                 session.on_source_restart(source)
+        case "ask":
+            # Sync, and it only spawns a task: a 12 KB ask must not stall the audio receive
+            # loop. Validation lives in on_ask, which is the single place that guarantees
+            # every ask ends with an answer_end.
+            session.on_ask(msg)
         case "hello":
             pass  # re-hello after a reconnect on the same socket: nothing to do
         case other:

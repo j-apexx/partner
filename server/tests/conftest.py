@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import itertools
 
 import numpy as np
@@ -111,6 +112,40 @@ class FakeCaptionStream:
 
     def close(self) -> None:
         self.closed = True
+
+
+class FakeAnswerEngine:
+    """Replays scripted answer pieces. Records what prompt and transcript it was handed."""
+
+    description = "fake answers"
+
+    def __init__(self, pieces=None, *, error=None, delay=0.0, stall=False) -> None:
+        self.pieces = pieces or ["Sure. ", "I would start with ", "a hub-and-spoke VPC."]
+        self.error = error
+        self.delay = delay
+        self.stall = stall
+        self.calls: list[tuple[str, str]] = []
+
+    def stream(self, *, system_prompt: str, transcript: str):
+        # A plain def returning an async generator, matching the Protocol. Recording here
+        # rather than inside the generator means a test can assert on the prompt without
+        # having to consume the stream first.
+        self.calls.append((system_prompt, transcript))
+
+        async def gen():
+            if self.error is not None:
+                raise self.error
+            for piece in self.pieces:
+                if self.delay:
+                    await asyncio.sleep(self.delay)
+                yield piece
+            if self.stall:
+                await asyncio.sleep(3600)
+
+        return gen()
+
+    async def shutdown(self) -> None:
+        return None
 
 
 class FakeCaptionEngine:

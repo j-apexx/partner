@@ -8,8 +8,13 @@ Concurrency shape:
 
 * the WebSocket receive loop only ever calls :meth:`on_audio`, which is synchronous and cheap;
 * one worker task per source drains that source's pending utterances in order;
+* at most one answer task, spawned by :meth:`on_ask` and cancelled by the next ask;
 * everything outbound goes onto :attr:`out`, drained by a single writer task in the route,
   because Starlette's ``WebSocket`` is not safe for concurrent sends.
+
+The session holds no transcript. The client accumulates one (it receives every final and
+partial anyway) and sends it with each ask, so an ask is unaffected by a reconnect -- which
+builds a fresh session and would otherwise wipe the interview context mid-conversation.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from answers import AnswerEngine, AnswerError
 from captions import CaptionEngine, CaptionStream
 from config import Settings
 from echo import EchoSuppressor
@@ -88,11 +94,13 @@ class Session:
         transcriber: Transcriber,
         sources: list[int],
         caption_engine: CaptionEngine | None = None,
+        answer_engine: AnswerEngine | None = None,
     ) -> None:
         self.session_id = session_id
         self.settings = settings
         self.transcriber = transcriber
         self.caption_engine = caption_engine
+        self.answer_engine = answer_engine
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
 
@@ -118,6 +126,8 @@ class Session:
         self._sources: dict[int, SourceState] = {s: self._make_source(s) for s in sources}
         self._tasks: list[asyncio.Task] = []
         self._closing = False
+        #: At most one answer in flight; a new ask cancels its predecessor.
+        self._ask: asyncio.Task | None = None
 
     def _make_source(self, source: int) -> SourceState:
         s = self.settings
@@ -169,6 +179,15 @@ class Session:
     async def close(self, drain_timeout: float = 20.0) -> None:
         """Flush pending audio, let the queued utterances finish, then stop."""
         self._closing = True
+        # Before the drain loop, not after: a provider that has stopped sending would
+        # otherwise hold the socket open for the whole `drain_timeout` while `out.join()`
+        # waits on a writer that has nothing left to write.
+        if self._ask is not None:
+            self._ask.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ask
+            self._ask = None
+
         for state in self._sources.values():
             utterance = state.segmenter.flush("flush")
             if utterance is not None:
@@ -228,7 +247,13 @@ class Session:
             self._queue_caption_reset(state)
 
     def on_flush(self, source: int | None = None) -> None:
-        targets = self._sources.values() if source is None else [self._sources[source]]
+        if source is None:
+            targets: list[SourceState] = list(self._sources.values())
+        else:
+            # `.get`, not `[...]`: a client naming a source we never opened would otherwise
+            # raise KeyError out of the control handler and take the whole session with it.
+            state = self._sources.get(source)
+            targets = [state] if state is not None else []
         for state in targets:
             utterance = state.segmenter.flush("flush")
             if utterance is not None:
@@ -250,6 +275,49 @@ class Session:
             state.captions = self._new_caption_stream()
         state.caption_start = 0
 
+    def on_ask(self, msg: dict) -> None:
+        """ "What should I say?" -- validate and spawn. Synchronous and cheap, like on_audio.
+
+        Every path out of here, including every rejection, ends in exactly one
+        ``answer_end``. A client whose "thinking" indicator never clears is the worst
+        failure this feature can have, so that is an invariant rather than a nicety.
+        """
+        ask_id = msg.get("ask_id")
+        prompt = msg.get("system_prompt")
+        transcript = msg.get("transcript")
+        if not isinstance(ask_id, str) or not ask_id:
+            # No usable id to answer against: the client filters the stream by ask_id, so an
+            # id we invented here would be discarded anyway.
+            self.warn("bad_ask", "ask needs a non-empty string ask_id")
+            return
+        if not isinstance(prompt, str) or not prompt.strip():
+            self._reject(ask_id, "bad_ask", "ask needs a non-empty system_prompt")
+            return
+        if not isinstance(transcript, str) or not transcript.strip():
+            self._reject(ask_id, "bad_ask", "ask needs a non-empty transcript")
+            return
+        if len(prompt) + len(transcript) > self.settings.answer_max_request_chars:
+            self._reject(ask_id, "bad_ask", "ask is larger than MS_ANSWER_MAX_REQUEST_CHARS")
+            return
+
+        # A second press means "forget that one, try again". The outgoing task reports its
+        # own `superseded` end from its CancelledError handler.
+        if self._ask is not None and not self._ask.done():
+            self._ask.cancel()
+
+        if self.answer_engine is None:
+            self._reject(
+                ask_id,
+                "answer_unavailable",
+                "this server has no answer engine configured (set MS_GROQ_API_KEY)",
+                reason="unavailable",
+            )
+            return
+
+        self._ask = asyncio.create_task(
+            self._run_ask(ask_id, prompt, transcript), name=f"ask-{ask_id[:8]}"
+        )
+
     # ------------------------------------------------------------------ outbound
 
     def _send(self, message: dict) -> None:
@@ -257,6 +325,21 @@ class Session:
             self.out.put_nowait(message)
         except asyncio.QueueFull:
             logger.warning("session %s: outbound queue full, dropping message", self.session_id)
+
+    async def _send_async(self, message: dict) -> None:
+        """Send with backpressure instead of dropping.
+
+        ``_send``'s drop-on-full policy is right for captions, which are disposable, and
+        survivable for finals. It is wrong for answer deltas: a dropped delta silently
+        mangles the middle of text the candidate is about to read out loud. The answer runs
+        in its own task, so waiting for queue space is exactly the right thing to do.
+        """
+        await self.out.put(message)
+
+    def _reject(self, ask_id: str, code: str, message: str, reason: str = "error") -> None:
+        """Refuse an ask, told twice: once as a warning, once as the terminal answer_end."""
+        self.warn(code, message)
+        self._send({"type": "answer_end", "ask_id": ask_id, "reason": reason})
 
     def warn(self, code: str, message: str, source: int | None = None) -> None:
         payload: dict = {"type": "warning", "code": code, "message": message}
@@ -493,6 +576,73 @@ class Session:
                 "end": round(end, 3),
             }
         )
+
+    # ------------------------------------------------------------------ answers
+
+    async def _run_ask(self, ask_id: str, system_prompt: str, transcript: str) -> None:
+        """Stream one answer, and end it exactly once whatever happens."""
+        engine = self.answer_engine
+        assert engine is not None  # on_ask refuses the ask when there is no engine
+        flush_every = self.settings.answer_delta_flush_ms / 1000
+        buffer: list[str] = []
+        last_flush = time.monotonic()
+
+        async def flush() -> None:
+            nonlocal last_flush
+            if not buffer:
+                return
+            text = "".join(buffer)
+            buffer.clear()
+            last_flush = time.monotonic()
+            await self._send_async({"type": "answer_delta", "ask_id": ask_id, "text": text})
+
+        await self._send_async(
+            {
+                "type": "answer_start",
+                "ask_id": ask_id,
+                "model": getattr(engine, "model", None) or engine.description,
+            }
+        )
+
+        reason = "stop"
+        try:
+            async with asyncio.timeout(self.settings.answer_total_timeout_s):
+                async for piece in engine.stream(
+                    system_prompt=system_prompt, transcript=transcript
+                ):
+                    buffer.append(piece)
+                    # Coalesce: the provider emits a chunk per token, and one frame each
+                    # would swamp the outbound queue. Break early on a newline so the
+                    # client can commit whole lines to scrollback as they finish.
+                    if "\n" in piece or time.monotonic() - last_flush >= flush_every:
+                        await flush()
+            await flush()
+        except asyncio.CancelledError:
+            # A newer ask (or shutdown) took over. `_send`, not `_send_async`: awaiting
+            # anything while cancelled would just raise again, and put_nowait cannot block.
+            self._send({"type": "answer_end", "ask_id": ask_id, "reason": "superseded"})
+            raise
+        except TimeoutError:
+            # Keep whatever already arrived: half an answer still beats none.
+            await flush()
+            reason = "timeout"
+            logger.warning("session %s: answer %s timed out", self.session_id, ask_id)
+        except AnswerError as exc:
+            await flush()
+            reason = "stalled" if exc.code == "answer_stalled" else "error"
+            self._send({"type": "error", "code": exc.code, "message": str(exc)})
+        except Exception:
+            await flush()
+            reason = "error"
+            logger.exception("session %s: answer %s failed", self.session_id, ask_id)
+            self._send(
+                {
+                    "type": "error",
+                    "code": "answer_failed",
+                    "message": "generating an answer failed",
+                }
+            )
+        await self._send_async({"type": "answer_end", "ask_id": ask_id, "reason": reason})
 
     # ------------------------------------------------------------------ watchdog
 

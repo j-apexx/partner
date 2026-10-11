@@ -9,6 +9,43 @@ from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
 
 DEFAULT_SERVER = os.environ.get("MS_SERVER", "ws://127.0.0.1:8000/v1/stream")
 
+#: What the model is told to do when the candidate asks "what should I say?". Edit this for
+#: the role being interviewed for -- it is the whole behavioural contract, so the server adds
+#: nothing to it and there is exactly one place to change what comes back.
+#:
+#: The output shape is part of the prompt on purpose. An answer has to be skimmable in a
+#: second or two while someone is waiting for you to speak, which rules out essays.
+_DEFAULT_SYSTEM_PROMPT = """\
+I am a candidate in a live job interview for a Senior Cloud Network Engineer position. \
+Help me answer the interviewer's questions as they are asked.
+
+You will be given the interview transcript so far. "You" is me, the candidate. "They" is the \
+interviewer. A line marked "(still speaking)" is live captioning and may be cut off \
+mid-sentence. The most recent "They" line is the question I need to answer right now.
+
+Reply with what I should say, in the first person, ready to read aloud:
+
+- Open with one direct sentence that answers the question.
+- Then 3-5 short bullets of specific, concrete detail -- real technologies, trade-offs, and \
+numbers rather than generalities.
+- Keep the whole thing under 120 words.
+- No preamble, no "great question", no mention of being an AI or of this transcript.
+- If I would not plausibly know a specific fact, say what I do know and how I would find out, \
+rather than inventing details I could be caught on.
+- If the question is unclear or cut off, give the one clarifying question I should ask back.
+"""
+
+#: A one-line env override, matching DEFAULT_SERVER above, so the role can be changed per
+#: interview without editing source.
+SYSTEM_PROMPT = os.environ.get("MS_SYSTEM_PROMPT", _DEFAULT_SYSTEM_PROMPT)
+
+#: Transcript sent with an ask. Past these, the oldest turns are dropped and the model is
+#: told the conversation was truncated.
+ASK_CONTEXT_CHARS = 12000
+ASK_CONTEXT_TURNS = 200
+#: A caption older than this is no longer "still speaking".
+ASK_PARTIAL_TTL_S = 8.0
+
 
 @dataclass
 class ClientConfig:
@@ -34,6 +71,13 @@ class ClientConfig:
     plain: bool = False
     record_dir: str | None = None
     verbose: bool = False
+
+    #: Press this to ask "what should I say?". "none" disables the hotkey.
+    ask_key: str = "?"
+    system_prompt: str = SYSTEM_PROMPT
+    #: Offline testing: fire one ask this many seconds after the server is ready. The hotkey
+    #: needs a terminal, which the WAV-replay workflow does not have.
+    ask_after: float | None = None
 
     #: Audio retained while disconnected, then dropped oldest-first. Buffering a whole outage
     #: would both OOM the laptop and deliver minutes of useless stale meeting audio on
@@ -71,6 +115,7 @@ class ClientConfig:
 class SessionStats:
     finals: int = 0
     partials: int = 0
+    asks: int = 0
     dropped_frames: int = 0
     reconnects: int = 0
     #: Last WebSocket keepalive round-trip, in seconds. On a remote server this can easily

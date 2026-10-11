@@ -806,6 +806,7 @@ source = { virtual = "server" }
 dependencies = [
     { name = "fastapi" },
     { name = "faster-whisper" },
+    { name = "httpx" },
     { name = "meeting-protocol" },
     { name = "numpy" },
     { name = "pydantic-settings" },
@@ -819,7 +820,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -829,6 +829,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115,<1.0" },
     { name = "faster-whisper", specifier = ">=1.1,<2.0" },
+    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "meeting-protocol", editable = "protocol" },
     { name = "numpy", specifier = ">=2.0,<3.0" },
     { name = "pydantic-settings", specifier = ">=2.5,<3.0" },
@@ -842,7 +843,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.27,<1" },
     { name = "pytest", specifier = ">=8.3,<9" },
     { name = "pytest-asyncio", specifier = ">=0.24,<2" },
     { name = "ruff", specifier = ">=0.7" },

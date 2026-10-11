@@ -11,6 +11,7 @@ import sys
 
 from audio import AudioSourceError, has_hardware_capture, list_devices
 from config import DEFAULT_SERVER, ClientConfig
+from keys import HotkeyReader
 from render import make_renderer
 from stream import TranscriptionClient
 
@@ -22,6 +23,13 @@ examples:
   uv run python client_cli/src/main.py --list-devices   show capture devices and exit
   uv run python client_cli/src/main.py --no-mic         only the other participants
   uv run python client_cli/src/main.py --wav-speaker meeting.wav   replay a file (testing)
+
+interview support:
+  While the transcript is running, press "?" to ask the server what you should say. The
+  answer is generated from the interview so far and streams back as it is written. Edit
+  SYSTEM_PROMPT in client_cli/src/config.py to describe the role you are interviewing for.
+  The server needs an API key for this (MS_GROQ_API_KEY); the status line on connect shows
+  "answers=off" when it has none.
 
 note:
   For a clean transcript, use headphones. On laptop speakers your microphone also hears the
@@ -76,10 +84,22 @@ def build_parser() -> argparse.ArgumentParser:
     testing.add_argument(
         "--record-raw", metavar="DIR", help="also write the captured 16 kHz mono audio here"
     )
+    testing.add_argument(
+        "--ask-after",
+        type=float,
+        metavar="SECONDS",
+        help="ask 'what should I say?' once, N seconds in (the hotkey needs a terminal)",
+    )
 
     output = parser.add_argument_group("output")
     output.add_argument(
         "--plain", action="store_true", help="plain lines only, no live region (pipe-friendly)"
+    )
+    output.add_argument(
+        "--ask-key",
+        default="?",
+        metavar="KEY",
+        help="key that asks what to say (default: ?); 'none' disables it",
     )
     output.add_argument("-v", "--verbose", action="store_true", help="debug logging to stderr")
     return parser
@@ -103,6 +123,8 @@ def config_from_args(args: argparse.Namespace) -> ClientConfig:
         plain=args.plain,
         record_dir=args.record_raw,
         verbose=args.verbose,
+        ask_key=args.ask_key,
+        ask_after=args.ask_after,
     )
 
 
@@ -136,17 +158,48 @@ async def _run(config: ClientConfig) -> int:
             # from the default handler is caught in main() instead.
             loop.add_signal_handler(sig, client.request_shutdown)
 
-    code = await client.run()
+    hotkeys = HotkeyReader(
+        loop,
+        lambda _char: client.request_ask(),
+        keys="" if config.ask_key == "none" else config.ask_key,
+        on_interrupt=client.request_shutdown,
+    )
+    # `notice`, not `status`: the live region keeps only the newest status and clips it to the
+    # terminal width, so a hint the user has to read once would vanish immediately.
+    if hotkeys.start():
+        renderer.notice(f"press {config.ask_key!r} to ask what you should say")
+    elif config.ask_key != "none" and config.ask_after is None:
+        renderer.notice("no terminal on stdin, so the 'what should I say?' hotkey is off")
+
+    timed_ask = None
+    if config.ask_after is not None:
+        timed_ask = asyncio.create_task(_ask_after(client, config.ask_after), name="ask-after")
+
+    try:
+        code = await client.run()
+    finally:
+        hotkeys.stop()
+        if timed_ask is not None:
+            timed_ask.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await timed_ask
+
     if config.verbose:
         stats = client.stats
         rtt = f"{stats.rtt * 1000:.0f}ms" if stats.rtt else "unknown"
         print(
-            f"[{stats.finals} finals, {stats.partials} captions, "
+            f"[{stats.finals} finals, {stats.partials} captions, {stats.asks} asks, "
             f"{stats.reconnects} reconnects, {stats.dropped_frames} frames dropped, "
             f"network round-trip {rtt}]",
             file=sys.stderr,
         )
     return code
+
+
+async def _ask_after(client: TranscriptionClient, delay: float) -> None:
+    """One ask on a timer, so the feature is exercisable without a terminal."""
+    await asyncio.sleep(delay)
+    client.request_ask()
 
 
 def main(argv: list[str] | None = None) -> int:

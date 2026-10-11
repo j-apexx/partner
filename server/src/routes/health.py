@@ -17,5 +17,6 @@ async def healthz(request: Request) -> JSONResponse:
         "captions": (
             state.caption_engine.description if state.caption_engine is not None else None
         ),
+        "answers": (state.answer_engine.description if state.answer_engine is not None else None),
     }
     return JSONResponse(body, status_code=200 if ready else 503)
