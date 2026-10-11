@@ -46,13 +46,10 @@ Reply with only the words I should say, as plain speakable sentences, in the fir
 Nothing else: no preamble, no sign-off, no explanation of your answer, no restating of the
 question, no mention of the transcript or of being a model.
 
-Use no formatting of any kind. No markdown, no asterisks for bold or italic, no backticks, no
-code fences, no headings, no tables, no numbered or bulleted lists, no bullet glyphs (-, *),
-no emoji or decorative symbols, no square-bracket annotations.
+Use no formatting of any kind. No markdown, no asterisks for bold or italic, no backticks, 
+no headings, no tables, no emoji or decorative symbols, no square-bracket annotations.
 
-Write what a person would actually say out loud. Expand symbols into words where speech needs
-it: say "about 30 percent" rather than "~30%". Keep it under 90 words and under four
-sentences. Put each sentence on its own line, so I can find my place at a glance."""
+Write what a person would actually say out loud."""
 
 
 def compose_system_prompt(role_prompt: str) -> str:
