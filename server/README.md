@@ -30,7 +30,9 @@ ones worth touching:
 | `MS_WHISPER_NUM_WORKERS`   | `2`     | concurrent transcriptions; one client already needs 2       |
 | `MS_LANGUAGE`              | `en`    | `auto` detects, at the cost of an extra encoder pass per utterance |
 | `MS_BEAM_SIZE`             | `1`     | 5 is more accurate and roughly twice as slow                |
-| `MS_ENABLE_PARTIALS`       | `false` | provisional text; pair with `MS_PARTIAL_MODEL=tiny`         |
+| `MS_ENABLE_PARTIALS`       | `true`  | live captions; set false to save CPU and show finals only   |
+| `MS_PARTIAL_MODEL`         | `tiny`  | caption model; must stay small (runs ~1x/s/source)          |
+| `MS_PARTIAL_INTERVAL_MS`   | `400`   | sleep between caption updates, plus ~0.55s of inference     |
 | `MS_HANGOVER_MS`           | `600`   | trailing silence that ends an utterance                     |
 | `MS_MAX_UTTERANCE_MS`      | `7000`  | hard cut, bounds latency during a monologue                 |
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
@@ -49,6 +51,7 @@ All paths below are under `src/`.
 | `config.py`     | `Settings`, every knob with its rationale                               |
 | `transcriber.py`| faster-whisper wrapper and thread pool                                  |
 | `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
+| `stabilizer.py` | LocalAgreement-2, so caption text stops rewriting itself                 |
 | `session.py`    | one session per connection, holding both sources                        |
 | `echo.py`       | correlates the two channels to catch speaker-to-mic bleed               |
 | `filters.py`    | text normalisation and the hallucination filter                         |
@@ -72,6 +75,11 @@ confident-sounding gibberish rather than an error.
 
 **Shutdown waits for in-flight work.** An utterance already popped from the queue is in the
 model; waiting only for the queue to drain cancels the last sentence of the meeting.
+
+**Readiness does not wait for the caption model.** `/healthz` goes green once the
+transcription model is loaded; the caption model loads behind it and, if it fails, is dropped
+so the server keeps producing finals instead of dying. The caption loop skips while it is
+still loading.
 
 **The route closes the socket explicitly.** Starlette does not close it when the handler
 returns, so a client that keeps reading would wait forever.

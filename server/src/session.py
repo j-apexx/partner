@@ -26,6 +26,7 @@ from echo import EchoSuppressor
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
 from segmenter import Utterance, VadSegmenter
+from stabilizer import LocalAgreement
 from transcriber import Transcriber, pcm_to_float32
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,10 @@ class SourceState:
     last_frame_at: float = 0.0
     prompt_tail: str = ""
     partial_busy: bool = False
+    #: Start sample of the utterance the stabilizer is tracking, so its state follows the
+    #: utterance rather than the (much later) arrival of a final.
+    partial_anchor: int = -1
+    stabilizer: LocalAgreement = field(default_factory=LocalAgreement)
     #: An utterance popped from `pending` and currently in the model. Shutdown has to wait for
     #: this too, otherwise the last sentence of the meeting is cancelled mid-transcription.
     busy: bool = False
@@ -349,6 +354,8 @@ class Session:
             await asyncio.sleep(interval)
             if state.partial_busy or state.pending:
                 continue
+            if not getattr(self.partial_transcriber, "loaded", True):
+                continue  # caption model still loading in the background
             pending = state.segmenter.pending()
             if pending is None:
                 continue
@@ -374,13 +381,25 @@ class Session:
             text = result.text.strip()
             if not text:
                 continue
+
+            # Stabilizer state belongs to one utterance. Key it on the utterance's start
+            # sample rather than resetting when a final is emitted: that final arrives
+            # seconds late, by which time the next utterance is already producing partials.
+            if state.partial_anchor != start_sample:
+                state.partial_anchor = start_sample
+                state.stabilizer.reset()
+            stable = state.stabilizer.update(text)
+            if not stable.text:
+                continue
+
             # No `seq`: the utterance this describes has not been counted yet, so the final
             # counter would be off by one. Partials are keyed by (source, start).
             self._send(
                 {
                     "type": "partial",
                     "source": state.source,
-                    "text": text,
+                    "text": stable.text,
+                    "committed": stable.committed,
                     "start": round(start_sample / SAMPLE_RATE, 3),
                     "end": round((start_sample + len(pcm) // 2) / SAMPLE_RATE, 3),
                 }

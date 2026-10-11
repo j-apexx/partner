@@ -102,44 +102,62 @@ Both sources travel over a **single** connection, tagged by a source byte. That 
 session object per client, which is what makes echo suppression possible: it has to correlate
 the two channels.
 
-The server does not transcribe a fixed window. It runs [webrtcvad] over the incoming frames and
-cuts an utterance when it hears 600 ms of silence, then transcribes that utterance whole. A long
-monologue is cut at the next short pause past 4.5 s, and hard-cut at 7 s, so output never stalls
-behind someone who does not stop talking.
+Transcription runs at two speeds at once, which is what makes it feel live:
+
+* a **caption pass** re-transcribes the utterance in progress every ~1 s with a small model,
+  so text appears while someone is still talking;
+* a **final pass** transcribes each completed utterance with the accurate model and replaces
+  the caption.
+
+Utterances are cut by [webrtcvad] after 600 ms of silence. A long monologue is cut at the next
+short pause past 4.5 s, and hard-cut at 7 s, so output never stalls behind someone who does not
+stop talking.
 
 [webrtcvad]: https://github.com/wiseman/py-webrtcvad
 
 ### Latency, measured
 
-On an 8-vCPU AVX2 machine (no GPU), `small`/`int8`/beam 1, via `uv run python server/src/bench.py`:
+On an 8-vCPU AVX2 machine with no GPU (`uv run python server/src/bench.py`):
 
-| audio in   | transcription |
-| ---------- | ------------- |
-| 2 s        | 3.7 s         |
-| 5 s        | 3.9 s         |
-| 10 s       | 4.2 s         |
+| audio in | `small` | `tiny` |
+| -------- | ------- | ------ |
+| 2 s      | 3.73 s  | 0.55 s |
+| 5 s      | 3.85 s  | 0.57 s |
+| 10 s     | 4.24 s  | 0.57 s |
 
-The number that matters is how flat that column is. Whisper always pads its encoder input to a
-30-second window, so **utterance length barely affects cost** — a 2-second "sounds good" is
-nearly as expensive as a 10-second sentence. End to end, a line appears about 4–5 s after the
-speaker stops. Several design choices follow directly from this:
+The number that matters is how flat those columns are. Whisper always pads its encoder input to
+a 30-second window, so **utterance length barely affects cost** — a 2-second "sounds good" is
+nearly as expensive as a 10-second sentence. Everything below follows from that.
+
+End to end, against the same recording:
+
+| | time to first text | new text every |
+| - | - | - |
+| captions (`tiny`) | **0.5 s** | ~0.95 s |
+| finals (`small`)  | 4.0–4.8 s after the speaker stops | per utterance |
+
+~0.5 s is the floor for a whisper-based caption pass: it is one `tiny` inference, and that
+fixed 30-second encoder window is paid on every update. Going lower means a genuinely streaming
+architecture (an RNN-T/Zipformer transducer, which is what Teams and Meet use) rather than
+re-running an offline model.
+
+Design consequences:
 
 - Beam size defaults to 1 and the temperature fallback ladder is disabled. Whisper's default
   ladder re-decodes a difficult clip up to six times, which is the worst tail-latency risk in
   the system.
-- Sliding-window streaming with LocalAgreement-style stabilisation would be *slower* here, not
-  faster: each update costs that same ~4 s encoder pass, and committing text needs two
-  agreeing passes.
-- Provisional text is off by default, because re-running `small` would double the load for text
-  that arrives barely sooner. Turn it on with a small second model instead — `tiny` measures
-  0.55 s, which makes a ~1.2 s partial cadence genuinely viable:
+- The caption model must stay small. Pointing `MS_PARTIAL_MODEL` at `small` would cost ~4 s per
+  update — slower than just waiting for the final.
+- A caption pass alone would make text visibly rewrite itself, because each pass is an
+  independent guess (`"Like your cut"` → `"What your country can do?"`). `src/stabilizer.py`
+  applies LocalAgreement-2: a word is committed once two consecutive passes agree on it, and
+  committed words never change again. Partials carry that prefix as `committed`, and the client
+  renders it as settled text with a dimmer provisional tail.
+- Captions cost CPU continuously — roughly one `tiny` inference per second per source. Turn
+  them off with `MS_ENABLE_PARTIALS=false` on a weaker host and you are back to finals only.
 
-  ```bash
-  MS_ENABLE_PARTIALS=true MS_PARTIAL_MODEL=tiny uv run python server/src/main.py
-  ```
-
-Measure your own host before trusting these defaults — `int8` is only the fastest choice on
-some CPUs:
+Measure your own host before trusting the defaults — `int8` is only the fastest choice on some
+CPUs:
 
 ```bash
 uv run python server/src/bench.py --audio meeting.wav

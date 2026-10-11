@@ -80,10 +80,19 @@ def create_app(
 
 async def _preload(app: FastAPI) -> None:
     await app.state.transcriber.load_async()
-    if app.state.partial_transcriber is not None:
-        await app.state.partial_transcriber.load_async()
+    # Ready as soon as the transcription model is up. The caption model is an enhancement:
+    # waiting for it would delay every client, and failing on it would take down a server
+    # that is perfectly capable of producing transcripts.
     app.state.ready.set()
     logger.info("server ready")
+
+    if app.state.partial_transcriber is not None:
+        try:
+            await app.state.partial_transcriber.load_async()
+            logger.info("live captions ready")
+        except Exception:
+            logger.exception("caption model failed to load; falling back to finals only")
+            app.state.partial_transcriber = None
 
 
 def app_factory() -> FastAPI:

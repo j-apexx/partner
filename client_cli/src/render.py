@@ -1,8 +1,15 @@
 """Transcript output.
 
 Two renderers. ``plain`` writes one line per final transcript and nothing else, so it can be
-piped or redirected. ``rich`` additionally keeps provisional text on a live line at the bottom
-of the terminal, above which finals scroll.
+piped or redirected. ``rich`` adds a live caption region at the bottom of the terminal, above
+which finals scroll:
+
+    They: so the migration is scheduled for next Tuesday     <- final, accurate
+    You:  can we push that to                                <- committed, settled
+          Thursday                                           <- tentative, still moving
+
+Committed text is shown normally and the tentative tail dimmer, so the part of the caption
+that is still liable to be rewritten is visibly distinct from the part that is not.
 """
 
 from __future__ import annotations
@@ -28,7 +35,7 @@ def label(source: int) -> str:
 
 class Renderer(Protocol):
     def final(self, source: int, text: str) -> None: ...
-    def partial(self, source: int, text: str) -> None: ...
+    def partial(self, source: int, text: str, committed: str = "") -> None: ...
     def status(self, text: str) -> None: ...
     def warning(self, text: str) -> None: ...
     def error(self, text: str) -> None: ...
@@ -55,7 +62,7 @@ class PlainRenderer:
     def final(self, source: int, text: str) -> None:
         print(f"{label(source)}: {text}", flush=True)
 
-    def partial(self, source: int, text: str) -> None:
+    def partial(self, source: int, text: str, committed: str = "") -> None:
         return
 
     def status(self, text: str) -> None:
@@ -75,8 +82,9 @@ class PlainRenderer:
 
 
 @dataclass
-class _Partial:
-    text: str
+class _Caption:
+    committed: str
+    tentative: str
     updated: float
 
 
@@ -86,7 +94,7 @@ class RichRenderer:
         from rich.live import Live
 
         self._console = Console(highlight=False, soft_wrap=True)
-        self._partials: dict[int, _Partial] = {}
+        self._captions: dict[int, _Caption] = {}
         self._status = ""
         self._live = Live(
             self._renderable(),
@@ -100,11 +108,16 @@ class RichRenderer:
         from rich.text import Text
 
         body = Text()
-        for source, partial in sorted(self._partials.items()):
+        for source, caption in sorted(self._captions.items()):
             if body.plain:
                 body.append("\n")
-            body.append(f"{label(source)}: ", style="dim")
-            body.append(partial.text, style="dim italic")
+            body.append(f"{label(source)}: ", style=_STYLES.get(source, "bold") + " dim")
+            if caption.committed:
+                body.append(caption.committed)
+            if caption.tentative:
+                if caption.committed:
+                    body.append(" ")
+                body.append(caption.tentative, style="dim italic")
         if self._status:
             if body.plain:
                 body.append("\n")
@@ -117,7 +130,7 @@ class RichRenderer:
     def final(self, source: int, text: str) -> None:
         from rich.text import Text
 
-        self._partials.pop(source, None)
+        self._captions.pop(source, None)
         line = Text()
         line.append(f"{label(source)}: ", style=_STYLES.get(source, "bold"))
         line.append(text)
@@ -125,8 +138,16 @@ class RichRenderer:
         self._console.print(line)
         self._refresh()
 
-    def partial(self, source: int, text: str) -> None:
-        self._partials[source] = _Partial(text=text, updated=time.monotonic())
+    def partial(self, source: int, text: str, committed: str = "") -> None:
+        # The server guarantees committed is a prefix of text; trust but verify, since a
+        # mismatch would duplicate words on screen.
+        if committed and text.startswith(committed):
+            tentative = text[len(committed) :].strip()
+        else:
+            committed, tentative = "", text
+        self._captions[source] = _Caption(
+            committed=committed, tentative=tentative, updated=time.monotonic()
+        )
         self._refresh()
 
     def status(self, text: str) -> None:
@@ -142,14 +163,14 @@ class RichRenderer:
         self._refresh()
 
     def tick(self, now: float) -> None:
-        stale = [s for s, p in self._partials.items() if now - p.updated > PARTIAL_TTL]
+        stale = [s for s, c in self._captions.items() if now - c.updated > PARTIAL_TTL]
         for source in stale:
-            del self._partials[source]
+            del self._captions[source]
         if stale:
             self._refresh()
 
     def close(self) -> None:
-        self._partials.clear()
+        self._captions.clear()
         self._status = ""
         try:
             self._live.stop()

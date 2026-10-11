@@ -65,6 +65,10 @@ class Transcript(TypedDict):
     identified by ``(source, start)``. Only a ``final`` carries ``seq``, which counts the
     finals emitted for that source -- a partial cannot know it, because the utterance it
     describes has not been counted yet.
+
+    On a ``partial``, ``committed`` is the leading portion of ``text`` that two consecutive
+    hypotheses agreed on; it is guaranteed to be a prefix of ``text`` and never to shrink or
+    change for a given utterance. Render it as settled and the remainder as provisional.
     """
 
     type: Literal["partial", "final"]
@@ -74,6 +78,7 @@ class Transcript(TypedDict):
     end: float
     seq: NotRequired[int]
     reason: NotRequired[str]
+    committed: NotRequired[str]
 
 
 class Warning_(TypedDict):

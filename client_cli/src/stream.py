@@ -444,7 +444,10 @@ class TranscriptionClient:
                     self.renderer.final(source, text)
                 else:
                     self.stats.partials += 1
-                    self.renderer.partial(source, text)
+                    committed = message.get("committed")
+                    self.renderer.partial(
+                        source, text, committed if isinstance(committed, str) else ""
+                    )
             case "ready":
                 language = message.get("language") or "auto"
                 self.renderer.status(

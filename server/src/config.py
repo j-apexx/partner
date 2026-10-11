@@ -96,15 +96,20 @@ class Settings(BaseSettings):
     suppress_immediate_repeat: bool = True
 
     # ------------------------------------------------------------------ partials
-    #: Off by default: re-transcribing the in-progress buffer with `small` on CPU costs about
-    #: as much as the final itself (the encoder always runs on a 30s padded window), so it
-    #: would halve throughput for text that arrives barely sooner. Enable it together with
-    #: a small `partial_model`.
-    enable_partials: bool = False
+    #: Live captions. A second, much smaller model re-transcribes the in-progress utterance
+    #: so text appears while someone is still talking, instead of ~4s after they stop; the
+    #: accurate `whisper_model` final then replaces it. Measured on an 8-vCPU CPU-only box:
+    #: `tiny` takes ~0.55s per update against ~4s for `small`, which is what makes this
+    #: viable at all. Set false to save the CPU and accept utterance-level latency.
+    enable_partials: bool = True
+    #: Must stay small: this runs several times per utterance, per source. Do not point it
+    #: at `whisper_model`.
     partial_model: str = "tiny"
     partial_compute_type: str = "int8"
-    partial_interval_ms: int = 1200
-    partial_min_speech_ms: int = 700
+    #: Sleep between updates. The real cadence is this plus one inference (~0.55s for tiny).
+    partial_interval_ms: int = 400
+    #: Do not guess at a fragment shorter than this.
+    partial_min_speech_ms: int = 300
 
     # ------------------------------------------------------------------ echo suppression
     #: Laptop speakers mean the mic hears the remote participants, so the same sentence gets

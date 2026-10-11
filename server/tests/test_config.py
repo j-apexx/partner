@@ -13,7 +13,14 @@ def test_defaults_are_tuned_for_cpu():
     # The default temperature ladder re-decodes a difficult clip up to six times.
     assert s.temperatures == [0.0]
     assert s.without_timestamps is True
-    assert s.enable_partials is False
+
+
+def test_live_captions_are_on_by_default_with_a_small_model():
+    s = Settings()
+    assert s.enable_partials is True
+    # The caption model runs several times per utterance per source; it has to be cheap.
+    assert s.partial_model in ("tiny", "tiny.en", "base", "base.en")
+    assert s.partial_model != s.whisper_model
 
 
 def test_language_auto_means_detect():

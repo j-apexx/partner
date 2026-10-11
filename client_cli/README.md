@@ -12,6 +12,13 @@ uv run python client_cli/src/main.py --plain > out.txt    # one line per final, 
 
 `You:` is your microphone. `They:` is everything coming out of your speakers.
 
+Live captions appear in a region at the bottom of the terminal about half a second after
+someone starts speaking, and scroll up as settled lines once the accurate transcription lands.
+Within a caption, text the server has committed is shown normally and the provisional tail
+dimmer — only the dim part can still be rewritten.
+
+`--plain` prints finals only, one per line, so it stays useful for piping to a file.
+
 ## Capture backends
 
 | backend       | `--backend` | when                                                       |
