@@ -12,13 +12,17 @@ DEFAULT_SERVER = os.environ.get("MS_SERVER", "ws://127.0.0.1:8000/v1/stream")
 #: `language` and would otherwise shadow it -- which is exactly what used to happen.
 DEFAULT_LANGUAGE = os.environ.get("MS_LANGUAGE", "en")
 
-#: What the model is told to do when the candidate asks "what should I say?". Edit this for
-#: the role being interviewed for -- it is the whole behavioural contract, so the server adds
-#: nothing to it and there is exactly one place to change what comes back.
+#: What the model is told to do when the candidate asks "what should I say?". **Edit this for
+#: the role being interviewed for.** It is the whole behavioural contract: the server adds
+#: nothing to it, so this is the one place that decides what comes back.
+#:
+#: Deliberately a constant and not an environment variable. A prompt is a paragraph of prose
+#: that wants editing and re-reading, not a value to be threaded through a shell -- quoting it
+#: on one line is awkward and a typo in it fails silently, as a wrong answer.
 #:
 #: The output shape is part of the prompt on purpose. An answer has to be skimmable in a
 #: second or two while someone is waiting for you to speak, which rules out essays.
-_DEFAULT_SYSTEM_PROMPT = """\
+SYSTEM_PROMPT = """\
 I am a candidate in a live job interview for a Senior Cloud Network Engineer position. \
 Help me answer the interviewer's questions as they are asked.
 
@@ -37,10 +41,6 @@ numbers rather than generalities.
 rather than inventing details I could be caught on.
 - If the question is unclear or cut off, give the one clarifying question I should ask back.
 """
-
-#: A one-line env override, matching DEFAULT_SERVER above, so the role can be changed per
-#: interview without editing source.
-SYSTEM_PROMPT = os.environ.get("MS_SYSTEM_PROMPT", _DEFAULT_SYSTEM_PROMPT)
 
 #: Transcript sent with an ask. Past these, the oldest turns are dropped and the model is
 #: told the conversation was truncated.

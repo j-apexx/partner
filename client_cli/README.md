@@ -71,10 +71,10 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--ask-after SECONDS`       | fire one ask on a timer, for runs with no terminal            |
 | `-v`                        | debug logging, plus finals/captions/asks/drops and the network round-trip |
 
-Three of these can be made sticky for a shell instead of retyped: `MS_SERVER`,
-`MS_LANGUAGE` and `MS_SYSTEM_PROMPT`. `.env.example` documents them, but note that **the
-client does not read a `.env` file itself** — it has no pydantic-settings and no dotenv
-dependency, by choice, so the file has to be exported:
+Two of these can be made sticky for a shell instead of retyped: `MS_SERVER` and
+`MS_LANGUAGE`. `.env.example` documents them, but note that **the client does not read a
+`.env` file itself** — it has no pydantic-settings and no dotenv dependency, by choice, so
+the file has to be exported:
 
 ```bash
 cp .env.example .env     # then edit
@@ -89,9 +89,9 @@ for answers lives there, not here.
 
 Press `?` and the server answers the question you were just asked, streaming the text back.
 `SYSTEM_PROMPT` in `src/config.py` says who you are and what shape of answer you want — edit it
-for the role you are interviewing for. `MS_SYSTEM_PROMPT` overrides it without touching source,
-though a prompt of any length is easier to edit in `config.py`, where it is a triple-quoted
-string rather than one shell-quoted line.
+for the role you are interviewing for. It is a plain constant, not a setting: a prompt is a
+paragraph of prose that wants editing and re-reading, and a typo in it fails silently, as a
+worse answer, rather than as an error.
 
 The transcript lives here, in `transcript.py`, not on the server: the server builds a fresh
 session per socket, so a reconnect would wipe the interview context. It holds the finals plus

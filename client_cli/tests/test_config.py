@@ -12,7 +12,7 @@ import importlib
 
 import pytest
 
-_VARS = ("MS_SERVER", "MS_LANGUAGE", "MS_SYSTEM_PROMPT")
+_VARS = ("MS_SERVER", "MS_LANGUAGE")
 
 
 def load(monkeypatch, **env):
@@ -61,9 +61,11 @@ def test_ms_language_auto_still_means_detect(monkeypatch):
     assert config_from(monkeypatch, MS_LANGUAGE="auto").language is None
 
 
-def test_ms_system_prompt_is_honoured(monkeypatch):
+def test_the_system_prompt_is_a_constant_not_an_override(monkeypatch):
+    """It is prose to be edited in config.py, not a value threaded through a shell."""
     config = config_from(monkeypatch, MS_SYSTEM_PROMPT="be brief")
-    assert config.system_prompt == "be brief"
+    assert config.system_prompt != "be brief"
+    assert "Senior Cloud Network Engineer" in config.system_prompt
 
 
 @pytest.mark.parametrize(
