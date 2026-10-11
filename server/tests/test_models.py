@@ -19,8 +19,10 @@ from store.models import MEETING_NAMESPACE, Base, meeting_id_for
 EXPECTED_TABLES = {
     "answer_stages",
     "asks",
+    "auth_tokens",
     "connections",
     "discarded_turns",
+    "llm_config",
     "meetings",
     "transcript_turns",
     "users",
@@ -171,6 +173,13 @@ def test_the_naming_convention_produced_the_documented_names() -> None:
         "answer_stages_stage_check",
         "discarded_turns_kind_check",
         "asks_transcript_source_check",
+        "llm_config_pkey",
+        "llm_config_singleton_check",
+        "llm_config_updated_by_fkey",
+        "auth_tokens_pkey",
+        "auth_tokens_token_hash_key",
+        "auth_tokens_expiry_after_creation_check",
+        "auth_tokens_user_id_idx",
     } <= names
 
 
@@ -196,6 +205,55 @@ def test_one_stage_of_each_kind_per_ask() -> None:
         if isinstance(constraint, UniqueConstraint)
     ]
     assert ("ask_id", "stage") in uniques
+
+
+def test_the_config_table_can_only_ever_have_one_row() -> None:
+    """A second row would be a second configuration, silently in force or silently ignored."""
+    checks = {
+        constraint.name: str(constraint.sqltext)
+        for constraint in Base.metadata.tables["llm_config"].constraints
+        if isinstance(constraint, CheckConstraint)
+    }
+    assert checks["llm_config_singleton_check"] == "id = 1"
+    # And neither JSONB column can hold a scalar or an array, which would type-check on write
+    # and fail on read one restart later, somewhere with no clue where it came from.
+    assert "jsonb_typeof(overrides) = 'object'" in checks["llm_config_overrides_object_check"]
+    assert "jsonb_typeof(api_keys) = 'object'" in checks["llm_config_api_keys_object_check"]
+
+
+def test_exactly_one_column_in_the_schema_holds_a_credential() -> None:
+    """The keys are plaintext, so the mitigation is structural: one column to keep out of a log
+    line, one to deny a reporting role, one to think about before a dump leaves the building."""
+    secrets = [
+        (table.name, column.name)
+        for table in Base.metadata.tables.values()
+        for column in table.columns
+        if "api_key" in column.name or "secret" in column.name
+    ]
+    assert secrets == [("llm_config", "api_keys")]
+
+
+def test_deleting_a_user_keeps_the_configuration_and_drops_their_tokens() -> None:
+    """Opposite directions, for opposite reasons: a configuration outlives the admin who set
+    it, while a token whose user is gone authenticates nobody."""
+    rules = {
+        (table.name, column.name): key.ondelete
+        for table in Base.metadata.tables.values()
+        for key in table.foreign_key_constraints
+        for column in key.columns
+        if "users.id" in {element.target_fullname for element in key.elements}
+    }
+    assert rules[("llm_config", "updated_by")] == "SET NULL"
+    assert rules[("auth_tokens", "user_id")] == "CASCADE"
+    # Unchanged, and for the same reason as the configuration: deleting a user must not destroy
+    # transcripts.
+    assert rules[("meetings", "user_id")] == "SET NULL"
+
+
+def test_a_stage_records_a_key_fingerprint_and_not_a_key() -> None:
+    columns = Base.metadata.tables["answer_stages"].columns
+    assert "key_fingerprint" in columns
+    assert not [name for name in columns.keys() if name.endswith("key") and name != "ask_id"]
 
 
 def test_the_schema_compiles_to_postgres_ddl() -> None:

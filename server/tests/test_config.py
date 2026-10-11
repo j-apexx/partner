@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from config import Settings
+from config import LlmSettings, Settings
 
 
 def test_defaults_are_tuned_for_cpu():
@@ -41,54 +41,45 @@ def test_language_auto_means_detect():
     assert Settings(language="de").resolved_language() == "de"
 
 
-def test_no_answer_token_cap_by_default(monkeypatch: pytest.MonkeyPatch):
-    # Unset means the request carries no cap at all, so the model's own output ceiling
-    # applies. `_env_file=None` and the delenv matter: a developer's own .env or exported
-    # variable would otherwise configure the thing this asserts is unconfigured.
-    monkeypatch.delenv("MS_ANSWER_MAX_TOKENS", raising=False)
-    assert Settings(_env_file=None).answer_max_tokens is None
+# ------------------------------------------------------------------ the answer settings
+#
+# `LlmSettings`, not `Settings`: these come from the database, so no environment variable sets
+# any of them and there is nothing to clear before asserting on a default. What is worth
+# pinning is the *relationships* between them, which is where the design lives.
 
 
-def test_blank_answer_token_cap_means_no_cap(monkeypatch: pytest.MonkeyPatch):
-    # `MS_ANSWER_MAX_TOKENS=` in a .env is how an operator clears a cap; an empty string
-    # must not be a startup failure.
-    monkeypatch.setenv("MS_ANSWER_MAX_TOKENS", "")
-    assert Settings(_env_file=None).answer_max_tokens is None
-    monkeypatch.setenv("MS_ANSWER_MAX_TOKENS", "6000")
-    assert Settings(_env_file=None).answer_max_tokens == 6000
+def test_no_answer_token_cap_by_default():
+    # Unset means the request carries no cap at all, so the model's own output ceiling applies.
+    assert LlmSettings().answer_max_tokens is None
 
 
-def test_the_pre_answer_has_a_token_cap_and_the_answer_does_not(monkeypatch: pytest.MonkeyPatch):
+def test_a_blank_token_cap_means_no_cap():
+    # What an operator clearing the field in a form sends; it must not be a validation error.
+    assert LlmSettings(answer_max_tokens="").answer_max_tokens is None
+    assert LlmSettings(answer_max_tokens="6000").answer_max_tokens == 6000
+    # Both caps go through one validator, so blanking either one means the same thing.
+    assert LlmSettings(answer_quick_max_tokens="").answer_quick_max_tokens is None
+
+
+def test_the_pre_answer_has_a_token_cap_and_the_answer_does_not():
     """The asymmetry is the design, not an oversight.
 
     The answer must never be cut off mid-sentence, so it carries no cap. The bridge has two
     seconds to live and a cheap replacement arriving right behind it, so a cap there bounds
     spend without costing anything that matters.
     """
-    for name in ("MS_ANSWER_MAX_TOKENS", "MS_ANSWER_QUICK_MAX_TOKENS"):
-        monkeypatch.delenv(name, raising=False)
-    s = Settings(_env_file=None)
+    s = LlmSettings()
     assert s.answer_max_tokens is None
     assert s.answer_quick_max_tokens == 384
 
 
-def test_blank_quick_token_cap_means_no_cap(monkeypatch: pytest.MonkeyPatch):
-    # Both caps go through one validator, so blanking either one means the same thing.
-    monkeypatch.setenv("MS_ANSWER_QUICK_MAX_TOKENS", "")
-    assert Settings(_env_file=None).answer_quick_max_tokens is None
-    monkeypatch.setenv("MS_ANSWER_QUICK_MAX_TOKENS", "64")
-    assert Settings(_env_file=None).answer_quick_max_tokens == 64
-
-
-def test_the_pre_answer_is_impatient_by_construction(monkeypatch: pytest.MonkeyPatch):
+def test_the_pre_answer_is_impatient_by_construction():
     """Not a tautology: these bound how long the answer can be held back behind the bridge.
 
     A pre-answer as patient as the answer would park the candidate in front of text the
     server already has, which is the one thing this stage must never do.
     """
-    for name in ("MS_ANSWER_QUICK_TOTAL_TIMEOUT_S", "MS_ANSWER_QUICK_STALL_TIMEOUT_S"):
-        monkeypatch.delenv(name, raising=False)
-    s = Settings(_env_file=None)
+    s = LlmSettings()
     assert s.answer_quick_total_timeout_s < s.answer_total_timeout_s
     assert s.answer_quick_stall_timeout_s < s.answer_stall_timeout_s
     assert s.answer_quick_connect_timeout_s <= s.answer_connect_timeout_s
@@ -96,34 +87,41 @@ def test_the_pre_answer_is_impatient_by_construction(monkeypatch: pytest.MonkeyP
     assert s.answer_quick_retries == 0
 
 
-def test_the_pre_answer_asks_its_model_to_think_briefly(monkeypatch: pytest.MonkeyPatch):
+def test_the_pre_answer_asks_its_model_to_think_briefly():
     """The default model is a reasoning one, and left to itself it reasons instead of answering.
 
     Measured on groq's gpt-oss-20b: at `low` the bridge came back in 0.26s with
     `finish: stop`; with the parameter blank the same model spent its token budget thinking
     and was cut off mid-sentence, which is exactly what cannot be read aloud.
     """
-    monkeypatch.delenv("MS_ANSWER_QUICK_REASONING_EFFORT", raising=False)
-    assert Settings(_env_file=None).answer_quick_reasoning_effort == "low"
+    assert LlmSettings().answer_quick_reasoning_effort == "low"
 
 
-def test_the_bridge_may_finish_an_ask_by_default(monkeypatch: pytest.MonkeyPatch):
+def test_the_bridge_may_finish_an_ask_by_default():
     """On by default because the useful direction is the common one, and the valve is for the
     rare one: a hard question wrongly called complete leaves the candidate with two sentences
     and nothing behind them, while a redundant full answer only costs some screen."""
-    monkeypatch.delenv("MS_ANSWER_QUICK_CAN_FINISH", raising=False)
-    assert Settings(_env_file=None).answer_quick_can_finish is True
+    assert LlmSettings().answer_quick_can_finish is True
 
 
-def test_the_bridge_reads_only_the_recent_transcript(monkeypatch: pytest.MonkeyPatch):
-    """Well under what the client sends, which is the whole point of the setting existing.
+def test_the_bridge_reads_only_the_recent_transcript():
+    """Well under what the answer proper gets, which is the whole point of the setting.
 
     The bridge answers the last turn, so every character beyond it is paid for in time to
-    first token out of a two-second budget. The client's own cap is ASK_CONTEXT_CHARS = 12000
-    (client_cli/src/config.py), and the answer proper still gets all of it.
+    first token out of a two-second budget.
     """
-    monkeypatch.delenv("MS_ANSWER_QUICK_CONTEXT_CHARS", raising=False)
-    assert Settings(_env_file=None).answer_quick_context_chars == 2000
+    s = LlmSettings()
+    assert s.answer_quick_context_chars == 2000
+    assert s.answer_quick_context_chars < s.ask_context_chars
+
+
+def test_a_server_with_no_stored_configuration_cannot_answer():
+    """The consequence of the keys living in the database: defaults carry none, so a server
+    with no stored row transcribes and refuses asks rather than half-answering them."""
+    s = LlmSettings()
+    assert s.groq_api_keys == []
+    assert s.answers_enabled() is False
+    assert s.quick_answers_enabled() is False
 
 
 def test_bad_vad_frame_is_rejected_at_startup():
@@ -137,14 +135,70 @@ def test_bad_vad_mode_is_rejected():
         Settings(vad_mode=9)
 
 
+# ------------------------------------------------------------------ provider keys
+
+
+def test_one_key_is_still_one_key():
+    assert LlmSettings(groq_api_keys="gsk_single_key").groq_api_keys == ["gsk_single_key"]
+    assert LlmSettings(groq_api_keys=["gsk_single_key"]).groq_api_keys == ["gsk_single_key"]
+
+
+def test_several_keys_from_one_string():
+    """What the API stores is a list, but a row edited by hand is the case worth forgiving."""
+    assert LlmSettings(groq_api_keys="a,b , c").groq_api_keys == ["a", "b", "c"]
+    assert LlmSettings(gemini_api_keys="d\ne").gemini_api_keys == ["d", "e"]
+    assert LlmSettings(groq_api_keys='["a", "b"]').groq_api_keys == ["a", "b"]
+
+
+def test_a_blank_key_means_no_key():
+    s = LlmSettings(groq_api_keys="   ", answer_provider="groq")
+    assert s.groq_api_keys == []
+    assert s.answers_enabled() is False
+
+
+def test_duplicate_keys_collapse():
+    """The same key twice would look like two healthy keys sharing one rate limit."""
+    assert LlmSettings(groq_api_keys="a,b,a").groq_api_keys == ["a", "b"]
+
+
+def test_provider_api_keys_resolves_by_name():
+    s = LlmSettings(groq_api_keys=["a", "b"])
+    assert s.provider_api_keys("groq") == ("a", "b")
+    assert s.provider_api_keys("gemini") == ()
+    # "off" is a provider setting, not a provider.
+    assert s.provider_api_keys("off") == ()
+
+
+@pytest.mark.parametrize(
+    "name", ["MS_GROQ_API_KEY", "GROQ_API_KEY", "MS_GROQ_API_KEYS", "MS_ANSWER_MODEL"]
+)
+def test_the_environment_does_not_configure_the_answer_path(name, monkeypatch):
+    """These variables used to work. `app._warn_about_llm_env_vars` is what tells an operator
+    they no longer do; this is the assertion that they really do not."""
+    monkeypatch.setenv(name, "from-the-environment")
+    s = LlmSettings()
+    assert s.groq_api_keys == []
+    assert s.answer_model == ""
+    # And the environment half of the configuration is untouched by any of this.
+    assert Settings(_env_file=None).whisper_model == "small"
+
+
+def test_the_key_rotation_defaults_suit_the_two_stages():
+    s = LlmSettings()
+    # The bridge has about two seconds in total, so it may spend fewer round trips than the
+    # answer proper on finding a working key.
+    assert s.answer_quick_key_attempts < s.answer_key_attempts
+    # A rate limit lifts by itself; a rejected or spent key needs a human and sits out longer.
+    assert s.answer_key_rate_limit_cooldown_s < s.answer_key_auth_cooldown_s
+    assert s.answer_key_auth_cooldown_s <= s.answer_key_quota_cooldown_s
+
+
 def test_env_prefix(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MS_WHISPER_MODEL", "large-v3")
     monkeypatch.setenv("MS_HANGOVER_MS", "900")
-    monkeypatch.setenv("MS_ANSWER_QUICK_MAX_TOKENS", "64")
     s = Settings()
     assert s.whisper_model == "large-v3"
     assert s.hangover_ms == 900
-    assert s.answer_quick_max_tokens == 64
 
 
 # ------------------------------------------------------------------ persistence
@@ -207,12 +261,15 @@ def test_the_database_url_is_redacted_for_logging():
 
 def test_the_server_side_context_cap_matches_the_clients():
     """`ask_context_chars` takes over from the client's ASK_CONTEXT_CHARS (12000), so moving
-    transcript ownership to the server does not change the size of the prompt."""
-    s = Settings(_env_file=None)
-    assert s.ask_context_chars == 12000
-    assert s.transcript_max_turns == 200
-    # The bridge still reads less than the answer proper does.
-    assert s.answer_quick_context_chars < s.ask_context_chars
+    transcript ownership to the server does not change the size of the prompt.
+
+    The two caps sit on different models now -- how much transcript to *send* is an answer
+    setting and comes from the database, while how many turns to *read back* is a property of
+    the store and comes from the environment -- so this is also the one assertion that they
+    still agree with each other.
+    """
+    assert LlmSettings().ask_context_chars == 12000
+    assert Settings(_env_file=None).transcript_max_turns == 200
 
 
 def test_the_ask_time_read_is_bounded_well_under_a_second():

@@ -282,6 +282,7 @@ class Database:
                         stage=stage.stage,
                         provider=stage.provider,
                         model=stage.model,
+                        key_fingerprint=stage.key_fingerprint,
                         system_prompt=stage.system_prompt,
                         context_chars=stage.context_chars,
                         text_=stage.text,

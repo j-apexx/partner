@@ -227,9 +227,9 @@ I'm in Berlin, so I overlap with UK hours almost completely.
 The bar is deliberately high — small talk, courtesies, and single facts about you. Anything
 about how something works or how you would do it gets the full answer, however simple it looks,
 because being left with two sentences and nothing behind them is far worse than a few lines of
-screen you can ignore. `MS_ANSWER_QUICK_CAN_FINISH=false` always runs both stages, and
-`MS_ANSWER_QUICK_PROVIDER=off` turns the whole pre-answer off and gives you one answer, as
-before.
+screen you can ignore. `answer_quick_can_finish: false` always runs both stages, and
+`answer_quick_provider: "off"` turns the whole pre-answer off and gives you one answer, as
+before — both through the config API below.
 
 Plain speakable sentences, one per line — no markdown, tables or emoji, because you are
 reading this out loud with somebody waiting. That is enforced server-side; see below.
@@ -242,7 +242,7 @@ What it sends, each time you press the key — two requests, in parallel:
   the full answer, `QUICK_OUTPUT_CONTRACT` for the pre-answer. Same formatting rules, opposite
   instructions about length.
 - The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`. The
-  full answer gets all of it; the pre-answer gets only the last `MS_ANSWER_QUICK_CONTEXT_CHARS`
+  full answer gets all of it; the pre-answer gets only the last `answer_quick_context_chars`
   of it, since it is answering the last turn and every extra character costs it time.
 
 The prompt is split that way on purpose. *What* to say depends on the role, which only you
@@ -262,34 +262,59 @@ good answer to the previous question.
 
 ### Configuring it
 
-The key lives on the server, not in the client. Put it in `.env` at the repository root, or
-export it:
+The key lives on the server, not in the client — and in the server's **database**, not in a
+`.env` file. Answers need Postgres:
 
 ```bash
-MS_GROQ_API_KEY=gsk_...          # or MS_OPENROUTER_API_KEY / MS_GEMINI_API_KEY
-MS_ANSWER_PROVIDER=groq          # groq (default) | openrouter | gemini | off
-MS_ANSWER_MODEL=                 # empty means the provider's default
-
-MS_ANSWER_QUICK_PROVIDER=groq    # the sub-second pre-answer; `off` for one answer only
-MS_ANSWER_QUICK_MODEL=           # empty means openai/gpt-oss-20b on groq
-MS_ANSWER_QUICK_MAX_TOKENS=384   # a real cap here, unlike the full answer's
-MS_ANSWER_QUICK_CONTEXT_CHARS=2000  # how much transcript it reads, from the end
-MS_ANSWER_QUICK_CAN_FINISH=true   # may it end an ask on its own, for simple questions
+export MS_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support
+uv run alembic -c server/alembic.ini upgrade head
+uv run python server/src/adduser.py --email you@example.com --name You --role admin
+uv run python server/src/main.py
 ```
 
-The two stages are configured independently and need no extra key — a slow, strong model for
-the answer and a fast one for the bridge is the point of the split, and each uses the
-`MS_<PROVIDER>_API_KEY` of whichever provider it names.
+Then log in once and store a key and a provider:
 
-Check it took with `curl localhost:8000/healthz`, which reports `answers` and `answers_quick`
-(the client's status line shows both too). Groq is the default
-because it is the fastest to a first token, which is the only latency that matters when someone
-is waiting for you to speak. All three providers speak the OpenAI chat-completions dialect, so
-switching is a config change.
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/v1/auth/login -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"..."}' | jq -r .token)
+
+curl -sX POST localhost:8000/v1/config/llm/keys/groq -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"key":"gsk_..."}'
+
+curl -sX PATCH localhost:8000/v1/config/llm -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"answer_provider":"groq"}'
+```
+
+That is the whole setup, and it is the last time a restart is involved: every answer setting —
+provider, model, timeouts, the pre-answer stage, the token caps — is changed the same way and
+takes effect on your **next keypress**, mid-meeting, with no reconnect. The server also re-reads
+the row once a minute, so editing it in `psql` works just as well as the API.
+
+`GET /v1/config/llm` lists every setting, whether its value is yours or the default, and the
+health of each key. `curl localhost:8000/healthz` is the unauthenticated version: `answers`,
+`answers_quick` and how many keys are in rotation. Groq is the default provider because it is
+the fastest to a first token, which is the only latency that matters when someone is waiting
+for you to speak; all three speak the OpenAI chat-completions dialect, so switching is one
+`PATCH`.
+
+> `MS_GROQ_API_KEY` and friends used to work and no longer do. The server logs a warning naming
+> any it finds at startup. The reason for the move: a model id retired mid-interview, or a key
+> that has hit its rate limit, is something you need to fix *now* — not after a restart.
 
 > Hosted model ids get retired on short notice. A dead one comes back as
-> `model ... not available -- check MS_ANSWER_MODEL`; set `MS_ANSWER_MODEL` to a current id
-> from your provider's model list.
+> `model ... not available -- check answer_model`; `PATCH {"answer_model": "..."}` with a
+> current id from your provider's model list.
+
+**Several keys per provider are rotated over.** One per ask, and a key that comes back rate
+limited, rejected or out of quota is set aside for a while and the ask retried on the next one
+— inside the same keypress, so what the candidate sees is an answer rather than an error. A
+free-tier key has a per-key rate limit and a 429 cannot be retried on the key that just hit it,
+which used to mean one failed ask at the worst possible moment.
+
+The two stages are configured independently and need no extra key — a slow, strong model for
+the answer and a fast one for the bridge is the point of the split, and each uses the stored
+keys of whichever provider it names. See `server/README.md` for the full API, the key health
+it reports, and the plaintext-key trade-off.
 
 Other knobs: `--ask-key KEY` rebinds it, `--ask-key none` disables it, and `--ask-after
 SECONDS` fires one ask on a timer so the feature can be exercised in the WAV-replay workflow

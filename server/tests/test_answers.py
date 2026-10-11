@@ -17,6 +17,7 @@ from answers import (
     OpenAICompatibleAnswerEngine,
     QuickVerdict,
     build_answer_engine,
+    build_key_pools,
     build_quick_answer_engine,
     compose_quick_system_prompt,
     compose_system_prompt,
@@ -24,42 +25,18 @@ from answers import (
     recent_transcript,
     take_quick_verdict,
 )
-from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, Settings
-
-#: Settings reads these from the environment, so a developer with a real key exported would
-#: otherwise see the factory tests fail for the wrong reason.
-_ANSWER_ENV = (
-    "MS_ANSWER_PROVIDER",
-    "MS_ANSWER_MODEL",
-    "MS_ANSWER_BASE_URL",
-    "MS_ANSWER_QUICK_PROVIDER",
-    "MS_ANSWER_QUICK_MODEL",
-    "MS_ANSWER_QUICK_BASE_URL",
-    "MS_ANSWER_QUICK_MAX_TOKENS",
-    "MS_ANSWER_QUICK_REASONING_EFFORT",
-    "MS_GROQ_API_KEY",
-    "GROQ_API_KEY",
-    "MS_OPENROUTER_API_KEY",
-    "OPENROUTER_API_KEY",
-    "MS_GEMINI_API_KEY",
-    "GEMINI_API_KEY",
-)
+from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, LlmSettings
+from keypool import KeyPool, fingerprint
 
 
-@pytest.fixture(autouse=True)
-def _no_answer_env(monkeypatch):
-    for name in _ANSWER_ENV:
-        monkeypatch.delenv(name, raising=False)
+def settings(**overrides) -> LlmSettings:
+    """The answer configuration, which carries no keys unless a test gives it some.
 
-
-def settings(**overrides) -> Settings:
-    """Settings with no ambient configuration at all.
-
-    ``_env_file=None`` matters as much as clearing the variables above: `Settings` reads
-    `.env` relative to the working directory, so a developer with a real `.env` next to the
-    tests would otherwise configure the very thing these tests assert is unconfigured.
+    No environment to clear and no `.env` to exclude: these settings come from the database
+    (see ``config.LlmSettings``), so a developer with a real `GROQ_API_KEY` exported cannot
+    make these tests reach a provider. That used to take a twenty-name fixture.
     """
-    return Settings(_env_file=None, **overrides)
+    return LlmSettings(**overrides)
 
 
 def chunk(content: str | None = None, finish: str | None = None) -> str:
@@ -359,9 +336,11 @@ def test_one_over_long_turn_keeps_its_tail():
 # ---------------------------------------------------------------- the engine
 
 
-def engine(handler, **overrides) -> OpenAICompatibleAnswerEngine:
+def engine(
+    handler, *, pool: KeyPool | None = None, keys=("test-key",), **overrides
+) -> OpenAICompatibleAnswerEngine:
     return OpenAICompatibleAnswerEngine(
-        api_key="test-key",
+        keys=pool if pool is not None else KeyPool("testprov", keys),
         base_url="https://example.invalid/v1",
         model="test-model",
         provider="testprov",
@@ -448,7 +427,7 @@ async def test_a_dead_model_id_names_the_setting():
         return httpx.Response(404, json={"error": {"message": "model_not_found"}})
 
     eng = engine(handler, retries=0)
-    with pytest.raises(AnswerError, match="MS_ANSWER_MODEL"):
+    with pytest.raises(AnswerError, match="answer_model"):
         await collect(eng)
     await eng.shutdown()
 
@@ -459,8 +438,8 @@ async def test_each_stage_names_its_own_model_setting():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"error": {"message": "model_not_found"}})
 
-    eng = engine(handler, retries=0, model_setting="MS_ANSWER_QUICK_MODEL")
-    with pytest.raises(AnswerError, match="MS_ANSWER_QUICK_MODEL"):
+    eng = engine(handler, retries=0, model_setting="answer_quick_model")
+    with pytest.raises(AnswerError, match="answer_quick_model"):
         await collect(eng)
     await eng.shutdown()
 
@@ -544,6 +523,188 @@ async def test_transport_errors_become_answer_errors():
         await collect(eng)
     assert excinfo.value.code == "answer_timeout"
     await eng.shutdown()
+
+
+# ---------------------------------------------------------------- key rotation
+
+
+def keys_used(requests: list[httpx.Request]) -> list[str]:
+    return [r.headers["authorization"].removeprefix("Bearer ") for r in requests]
+
+
+async def test_consecutive_asks_rotate_over_the_keys():
+    """Rotation is preventative: spreading asks is what keeps a per-key limit at a distance."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = engine(handler, keys=("k1", "k2"))
+    for _ in range(3):
+        assert await collect(eng) == "ok"
+    await eng.shutdown()
+    assert keys_used(seen) == ["k1", "k2", "k1"]
+
+
+async def test_a_rate_limited_key_fails_over_inside_one_ask():
+    """The failure this whole feature exists for: one key is spent, the ask still succeeds."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(429, json={}, headers={"Retry-After": "30"})
+        return sse_response([chunk("answered anyway"), "data: [DONE]"])
+
+    p = KeyPool("testprov", ("k1", "k2"))
+    eng = engine(handler, pool=p, retries=0)
+    assert await collect(eng) == "answered anyway"
+    await eng.shutdown()
+
+    assert keys_used(seen) == ["k1", "k2"]
+    health = {h.fingerprint: h for h in p.health()}
+    limited = health[fingerprint("k1")]
+    assert limited.state == "rate_limited"
+    # The provider's own Retry-After, not the configured default.
+    assert limited.cooling_for_s is not None and 25 <= limited.cooling_for_s <= 30
+    assert health[fingerprint("k2")].state == "ok"
+
+
+async def test_failover_does_not_spend_the_retry_budget():
+    """`retries=0` is the pre-answer's setting, and failover has to work there."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) < 3:
+            return httpx.Response(401, json={"error": {"message": "invalid api key"}})
+        return sse_response([chunk("third key"), "data: [DONE]"])
+
+    eng = engine(handler, keys=("k1", "k2", "k3"), retries=0, key_attempts=3)
+    assert await collect(eng) == "third key"
+    await eng.shutdown()
+    assert keys_used(seen) == ["k1", "k2", "k3"]
+
+
+async def test_key_attempts_bounds_the_failover():
+    """The pre-answer's two seconds cannot afford an unbounded walk over a long key list."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(429, json={})
+
+    eng = engine(handler, keys=("k1", "k2", "k3", "k4"), retries=0, key_attempts=2)
+    with pytest.raises(AnswerError) as excinfo:
+        await collect(eng)
+    await eng.shutdown()
+    assert len(seen) == 2
+    # And the error says rotation was tried, so nobody goes looking for one bad key.
+    assert excinfo.value.code == "answer_rate_limited"
+    assert "tried 2 of 4 testprov keys" in str(excinfo.value)
+
+
+async def test_one_key_attempt_disables_failover_but_not_rotation():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(429, json={})
+
+    eng = engine(handler, keys=("k1", "k2"), retries=0, key_attempts=1)
+    with pytest.raises(AnswerError):
+        await collect(eng)
+    with pytest.raises(AnswerError):
+        await collect(eng)
+    await eng.shutdown()
+    # One request per ask, and the second ask started on the other key.
+    assert keys_used(seen) == ["k1", "k2"]
+
+
+async def test_a_bad_model_does_not_burn_the_keys():
+    """Every key would fail identically, so cooling one throws away a working key for nothing."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(404, json={"error": {"message": "model_not_found"}})
+
+    p = KeyPool("testprov", ("k1", "k2"))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError, match="answer_model"):
+        await collect(eng)
+    await eng.shutdown()
+    assert len(seen) == 1
+    assert p.counts() == {"ok": 2, "cooling": 0}
+
+
+async def test_a_spent_account_is_told_apart_from_a_rate_limit():
+    """Billing exhaustion arrives as a 429 in this dialect, and it does not lift in 20 seconds."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(429, json={"error": {"code": "insufficient_quota"}})
+
+    p = KeyPool("testprov", ("k1",))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as excinfo:
+        await collect(eng)
+    await eng.shutdown()
+    assert excinfo.value.code == "answer_quota"
+    assert p.health()[0].state == "exhausted"
+
+
+async def test_both_stages_share_one_providers_pool():
+    """A limit the bridge ran into is one the answer proper must not walk straight back into."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(429, json={})
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    cfg = settings(
+        answer_provider="groq",
+        answer_quick_provider="groq",
+        groq_api_keys=["k1", "k2"],
+        answer_quick_retries=0,
+    )
+    pools = build_key_pools(cfg)
+    transport = httpx.MockTransport(handler)
+    quick = build_quick_answer_engine(cfg, pools=pools, transport=transport)
+    primary = build_answer_engine(cfg, pools=pools, transport=transport)
+    assert quick is not None and primary is not None
+
+    # The bridge burns k1 and succeeds on k2 ...
+    assert await collect(quick) == "ok"
+    # ... and the answer proper does not go back to k1.
+    assert await collect(primary) == "ok"
+    await quick.shutdown()
+    await primary.shutdown()
+    assert keys_used(seen) == ["k1", "k2", "k2"]
+
+
+def test_pools_are_reused_when_a_providers_keys_are_unchanged():
+    """So editing an unrelated setting cannot wipe the cooldowns and undo the rotation."""
+    cfg = settings(answer_provider="groq", groq_api_keys=["k1", "k2"])
+    first = build_key_pools(cfg)
+    again = build_key_pools(cfg, previous=first)
+    assert again["groq"] is first["groq"]
+
+    changed = build_key_pools(
+        settings(answer_provider="groq", groq_api_keys=["k1", "k2", "k3"]), previous=first
+    )
+    assert changed["groq"] is not first["groq"]
+    assert changed["groq"].keys == ("k1", "k2", "k3")
+
+
+def test_a_pool_is_built_for_every_provider_with_keys():
+    pools = build_key_pools(settings(groq_api_keys=["a"], gemini_api_keys=["b", "c"]))
+    assert set(pools) == {"groq", "gemini"}
+    assert len(pools["gemini"]) == 2
 
 
 # ---------------------------------------------------------------- reasoning models
@@ -663,11 +824,11 @@ def test_build_returns_none_when_off():
 
 
 def test_build_returns_none_without_a_key():
-    assert build_answer_engine(settings(answer_provider="groq", groq_api_key=None)) is None
+    assert build_answer_engine(settings(answer_provider="groq", groq_api_keys=[])) is None
 
 
 def test_build_uses_the_provider_default_model():
-    eng = build_answer_engine(settings(answer_provider="groq", groq_api_key="k"))
+    eng = build_answer_engine(settings(answer_provider="groq", groq_api_keys=["k"]))
     assert eng is not None
     assert eng.model == "openai/gpt-oss-120b"
     assert eng.description == "groq:openai/gpt-oss-120b"
@@ -675,20 +836,20 @@ def test_build_uses_the_provider_default_model():
 
 def test_build_honours_an_explicit_model():
     eng = build_answer_engine(
-        settings(answer_provider="openrouter", openrouter_api_key="k", answer_model="x/y")
+        settings(answer_provider="openrouter", openrouter_api_keys=["k"], answer_model="x/y")
     )
     assert eng is not None
     assert eng.model == "x/y"
 
 
 def test_provider_config_blanks_when_off():
-    assert settings(answer_provider="off").answer_provider_config() == ("", None, "")
+    assert settings(answer_provider="off").answer_provider_config() == ("", (), "")
 
 
 def test_answers_enabled_needs_both_a_provider_and_a_key():
-    assert not settings(answer_provider="off", groq_api_key="k").answers_enabled()
+    assert not settings(answer_provider="off", groq_api_keys=["k"]).answers_enabled()
     assert not settings(answer_provider="groq").answers_enabled()
-    assert settings(answer_provider="gemini", gemini_api_key="k").answers_enabled()
+    assert settings(answer_provider="gemini", gemini_api_keys=["k"]).answers_enabled()
 
 
 # ---------------------------------------------------------------- the pre-answer factory
@@ -704,7 +865,7 @@ def test_build_quick_returns_none_without_a_key():
 
 def test_build_quick_prefers_the_fast_default_model():
     """Not ANSWER_PROVIDERS' default, which on groq is the 120b: far too slow for 2 seconds."""
-    eng = build_quick_answer_engine(settings(answer_quick_provider="groq", groq_api_key="k"))
+    eng = build_quick_answer_engine(settings(answer_quick_provider="groq", groq_api_keys=["k"]))
     assert eng is not None
     assert eng.model == ANSWER_QUICK_DEFAULT_MODELS["groq"]
     assert eng.model != ANSWER_PROVIDERS["groq"][1]
@@ -712,7 +873,7 @@ def test_build_quick_prefers_the_fast_default_model():
 
 def test_build_quick_honours_an_explicit_model():
     eng = build_quick_answer_engine(
-        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_model="x/y")
+        settings(answer_quick_provider="groq", groq_api_keys=["k"], answer_quick_model="x/y")
     )
     assert eng is not None
     assert eng.model == "x/y"
@@ -720,19 +881,19 @@ def test_build_quick_honours_an_explicit_model():
 
 def test_build_quick_falls_back_to_the_provider_default():
     """Only groq overrides a default, so the other two resolve through ANSWER_PROVIDERS."""
-    eng = build_quick_answer_engine(settings(answer_quick_provider="gemini", gemini_api_key="k"))
+    eng = build_quick_answer_engine(settings(answer_quick_provider="gemini", gemini_api_keys=["k"]))
     assert eng is not None
     assert eng.model == "gemini-2.0-flash"
 
 
 def test_both_stages_resolve_through_one_provider_table():
-    cfg = settings(answer_quick_provider="gemini", gemini_api_key="k")
-    base_url, api_key, _ = cfg.answer_quick_provider_config()
+    cfg = settings(answer_quick_provider="gemini", gemini_api_keys=["k"])
+    base_url, api_keys, _ = cfg.answer_quick_provider_config()
     assert base_url == ANSWER_PROVIDERS["gemini"][0]
-    assert api_key == "k"
+    assert api_keys == ("k",)
     overridden = settings(
         answer_quick_provider="gemini",
-        gemini_api_key="k",
+        gemini_api_keys=["k"],
         answer_quick_base_url="https://proxy.invalid/v1",
     )
     assert overridden.answer_quick_provider_config()[0] == "https://proxy.invalid/v1"
@@ -742,10 +903,10 @@ def test_the_two_stages_do_not_read_each_others_settings():
     """The whole point of the stage: a slow primary and a fast bridge, configured apart."""
     cfg = settings(
         answer_provider="gemini",
-        gemini_api_key="k",
+        gemini_api_keys=["k"],
         answer_model="gemini-3.5-flash-lite",
         answer_quick_provider="groq",
-        groq_api_key="k2",
+        groq_api_keys=["k2"],
     )
     primary = build_answer_engine(cfg)
     quick = build_quick_answer_engine(cfg)
@@ -755,9 +916,9 @@ def test_the_two_stages_do_not_read_each_others_settings():
 
 
 def test_quick_answers_enabled_needs_both_a_provider_and_a_key():
-    assert not settings(answer_quick_provider="off", groq_api_key="k").quick_answers_enabled()
+    assert not settings(answer_quick_provider="off", groq_api_keys=["k"]).quick_answers_enabled()
     assert not settings(answer_quick_provider="groq").quick_answers_enabled()
-    assert settings(answer_quick_provider="groq", groq_api_key="k").quick_answers_enabled()
+    assert settings(answer_quick_provider="groq", groq_api_keys=["k"]).quick_answers_enabled()
 
 
 async def test_the_quick_token_cap_reaches_the_request_body():
@@ -769,7 +930,7 @@ async def test_the_quick_token_cap_reaches_the_request_body():
         return sse_response([chunk("ok"), "data: [DONE]"])
 
     eng = build_quick_answer_engine(
-        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_max_tokens=192),
+        settings(answer_quick_provider="groq", groq_api_keys=["k"], answer_quick_max_tokens=192),
         transport=httpx.MockTransport(handler),
     )
     assert eng is not None
@@ -792,7 +953,7 @@ async def test_the_quick_stage_caps_its_models_thinking_by_default():
         return sse_response([chunk("ok"), "data: [DONE]"])
 
     eng = build_quick_answer_engine(
-        settings(answer_quick_provider="groq", groq_api_key="k"),
+        settings(answer_quick_provider="groq", groq_api_keys=["k"]),
         transport=httpx.MockTransport(handler),
     )
     assert eng is not None
@@ -811,7 +972,9 @@ async def test_a_blank_quick_reasoning_effort_drops_the_parameter():
         return sse_response([chunk("ok"), "data: [DONE]"])
 
     eng = build_quick_answer_engine(
-        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_reasoning_effort=""),
+        settings(
+            answer_quick_provider="groq", groq_api_keys=["k"], answer_quick_reasoning_effort=""
+        ),
         transport=httpx.MockTransport(handler),
     )
     assert eng is not None

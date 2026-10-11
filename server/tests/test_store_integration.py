@@ -18,21 +18,26 @@ is on the tested path rather than bypassed by ``create_all``.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import redis.asyncio as aioredis
 from sqlalchemy import text as sql
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from config import Settings
-from store.backend import StorePersistence
+from passwords import hash_password
+from store.backend import StorePersistence, build_persistence
+from store.control import ControlUnavailable
+from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
-from store.models import meeting_id_for
+from store.models import User, meeting_id_for
 from store.records import (
     AskRecord,
     DiscardRecord,
@@ -56,6 +61,8 @@ ALEMBIC_INI = REPO_ROOT / "server" / "alembic.ini"
 TABLES = (
     "answer_stages",
     "asks",
+    "auth_tokens",
+    "llm_config",
     "discarded_turns",
     "transcript_turns",
     "connections",
@@ -640,5 +647,264 @@ async def test_the_close_snapshot_lands_in_postgres():
         await engine.dispose()
         assert [r.text for r in rows] == [f"sentence {i}" for i in range(4)]
         assert ended is not None
+    finally:
+        await persistence.shutdown()
+
+
+# ------------------------------------------------------------------ the control plane
+
+
+async def _control(config: Settings):
+    """The control store on its own engine, for the tests below.
+
+    The server shares one engine between this and the durable half (see ``backend.py``); here
+    a private one keeps each test's cleanup simple.
+    """
+    engine = create_engine(config)
+    return engine, PostgresControlStore(engine)
+
+
+async def _an_admin(engine) -> uuid.UUID:
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        user = User(
+            email=f"admin-{uuid.uuid4().hex[:8]}@example.com",
+            name="Admin",
+            password_hash=hash_password("correct-horse-battery-staple"),
+            role="admin",
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        session.add(user)
+        await session.flush()
+        return user.id
+
+
+async def test_the_config_row_round_trips():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        assert await control.load_llm_config() is None
+
+        await control.patch_llm_config({"answer_model": "x/y"}, by=admin)
+        await control.set_provider_keys("groq_api_keys", ["k1", "k2"], by=admin)
+        stored = await control.load_llm_config()
+        assert stored.overrides == {"answer_model": "x/y"}
+        assert stored.api_keys == {"groq_api_keys": ["k1", "k2"]}
+        assert stored.updated_at is not None
+        assert stored.updated_by.startswith("admin-")
+        # The keys stay in their own column all the way out, which is what makes "never log
+        # this one" a rule with exactly one subject.
+        assert "groq_api_keys" not in stored.overrides
+    finally:
+        await engine.dispose()
+
+
+async def test_two_admins_writing_different_settings_do_not_lose_each_others():
+    """The reason every write here is one statement rather than read-modify-write."""
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        await control.patch_llm_config({"answer_model": "x/y"}, by=admin)
+        await asyncio.gather(
+            control.patch_llm_config({"answer_temperature": 0.1}, by=admin),
+            control.patch_llm_config({"answer_retries": 3}, by=admin),
+        )
+        stored = await control.load_llm_config()
+        assert stored.overrides == {
+            "answer_model": "x/y",
+            "answer_temperature": 0.1,
+            "answer_retries": 3,
+        }
+    finally:
+        await engine.dispose()
+
+
+async def test_overrides_can_be_dropped_one_at_a_time_or_all_at_once():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        await control.patch_llm_config({"answer_model": "x/y", "answer_retries": 2}, by=admin)
+        await control.set_provider_keys("groq_api_keys", ["k1"], by=admin)
+
+        # Dropping one that is not there is a no-op, which is what makes DELETE idempotent.
+        stored = await control.clear_llm_overrides(["answer_model", "never_set"], by=admin)
+        assert stored.overrides == {"answer_retries": 2}
+        assert stored.api_keys == {"groq_api_keys": ["k1"]}
+
+        stored = await control.clear_llm_overrides(["groq_api_keys"], by=admin)
+        assert stored.api_keys == {}
+
+        stored = await control.clear_llm_overrides(by=admin)
+        assert stored.overrides == {} and stored.api_keys == {}
+    finally:
+        await engine.dispose()
+
+
+async def test_a_second_config_row_is_impossible():
+    """Two rows would be two configurations, one of them silently ignored."""
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        await control.patch_llm_config({"answer_model": "x/y"}, by=admin)
+        async with engine.begin() as conn:
+            with pytest.raises(Exception, match="singleton"):
+                await conn.execute(
+                    sql(
+                        "INSERT INTO llm_config (id, overrides, api_keys, updated_at) "
+                        "VALUES (2, '{}'::jsonb, '{}'::jsonb, now())"
+                    )
+                )
+    finally:
+        await engine.dispose()
+
+
+async def test_deleting_the_admin_keeps_the_configuration():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        await control.patch_llm_config({"answer_model": "x/y"}, by=admin)
+        async with engine.begin() as conn:
+            await conn.execute(sql("DELETE FROM users WHERE id = :id"), {"id": admin})
+        stored = await control.load_llm_config()
+        assert stored.overrides == {"answer_model": "x/y"}
+        assert stored.updated_by is None
+    finally:
+        await engine.dispose()
+
+
+async def test_the_token_lifecycle():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        now = datetime.now(UTC)
+        await control.issue_token(
+            admin, token_hash="live", expires_at=now + timedelta(hours=1), now=now
+        )
+        await control.issue_token(
+            admin,
+            token_hash="stale",
+            expires_at=now - timedelta(seconds=1),
+            now=now - timedelta(hours=2),
+        )
+
+        account = await control.account_for_token("live")
+        assert account is not None and account.is_admin
+        assert await control.account_for_token("stale") is None
+        assert await control.account_for_token("never-existed") is None
+
+        assert await control.prune_expired_tokens() == 1
+        await control.revoke_token("live")
+        assert await control.account_for_token("live") is None
+        # Idempotent.
+        await control.revoke_token("live")
+
+        # And deleting the account takes its tokens with it: a token with no user
+        # authenticates nobody.
+        await control.issue_token(
+            admin, token_hash="again", expires_at=now + timedelta(hours=1), now=now
+        )
+        async with engine.begin() as conn:
+            await conn.execute(sql("DELETE FROM users WHERE id = :id"), {"id": admin})
+        assert await control.account_for_token("again") is None
+    finally:
+        await engine.dispose()
+
+
+async def test_a_login_lookup_is_case_insensitive_and_carries_no_password():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        admin = await _an_admin(engine)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as session:
+            email = await session.scalar(
+                sql("SELECT email FROM users WHERE id = :id"), {"id": admin}
+            )
+
+        credentials = await control.credentials_for(f"  {email.upper()} ")
+        assert credentials is not None
+        assert credentials.account.email == email
+        assert credentials.password_hash.startswith("$argon2")
+        # The account that crosses the boundary has no hash on it at all.
+        assert "argon2" not in str(credentials.account)
+    finally:
+        await engine.dispose()
+
+
+async def test_the_control_plane_is_disabled_until_the_schema_matches():
+    """A config row read against a schema this build does not match is as wrong as a write to
+    it -- and on a database that has never been migrated the table is not there at all."""
+    persistence = build_persistence(settings())
+    try:
+        await persistence.start()
+        assert persistence.control.available is True
+    finally:
+        await persistence.shutdown()
+
+    assert _alembic("downgrade", "base").returncode == 0
+    persistence = build_persistence(settings())
+    try:
+        await persistence.start()
+        assert persistence.control.available is False
+        assert persistence.control.unavailable_reason == "needs_migration"
+        with pytest.raises(ControlUnavailable):
+            await persistence.control.patch_llm_config({"answer_model": "x"}, by=None)
+    finally:
+        await persistence.shutdown()
+        assert _alembic("upgrade", "head").returncode == 0
+
+
+async def test_a_recorded_stage_keeps_the_key_fingerprint():
+    """The column added for rotation: which key answered, queryable afterwards."""
+    config = settings()
+    sid = session_id()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    try:
+        recorder = await persistence.open_session(session_id=sid, sources=[0, 1])
+        now = datetime.now(UTC)
+        recorder.record_ask(
+            AskRecord(
+                ask_id="ask-1",
+                role_prompt="be brief",
+                started_at=now,
+                ended_at=now,
+                end_reason="stop",
+                quick_only=False,
+                transcript=ResolvedTranscript(text="They: hello", source="server"),
+                stages=(
+                    StageRecord(
+                        stage="primary",
+                        system_prompt="be brief",
+                        started_at=now,
+                        shown=True,
+                        provider="groq",
+                        model="m",
+                        key_fingerprint="ab12cd34",
+                        text="ok",
+                        produced_chars=2,
+                    ),
+                ),
+            )
+        )
+        await recorder.close("bye")
+
+        engine = create_engine(config)
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    sql("SELECT provider, key_fingerprint FROM answer_stages WHERE stage='primary'")
+                )
+            ).one()
+        await engine.dispose()
+        assert row.provider == "groq"
+        assert row.key_fingerprint == "ab12cd34"
     finally:
         await persistence.shutdown()

@@ -26,8 +26,17 @@ import uuid
 from datetime import UTC, datetime
 
 import redis.asyncio as aioredis
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from config import Settings
+from store.control import (
+    NEEDS_MIGRATION,
+    NULL_CONTROL,
+    STORE_UNAVAILABLE,
+    ControlStore,
+    NullControlStore,
+)
+from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
 from store.persistence import NULL_RECORDER, SessionRecorder, WriteQueue
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript, TurnRecord
@@ -65,6 +74,11 @@ class StorePersistence:
         self._settings = settings
         self._db: Database | None = None
         self._store: TranscriptStore | None = None
+        #: The admin API's half, sharing the engine below. `NULL_CONTROL` until a database is
+        #: open *and* on the right revision -- a config row read against a schema this build
+        #: does not match is as wrong as a write to it, and on a fresh database the table is
+        #: not there at all.
+        self._control: ControlStore = NULL_CONTROL
         self._queue = WriteQueue(self._handle, maxsize=settings.persist_queue_size)
         self._status: dict[str, str | None] = {"database": None, "transcript_store": None}
         self._recorders: set[StoreRecorder] = set()
@@ -101,19 +115,21 @@ class StorePersistence:
 
         if self._settings.persistence_enabled():
             try:
-                db = Database(create_engine(self._settings))
+                engine = create_engine(self._settings)
+                db = Database(engine)
                 await db.ping()
-                await self._check_revision(db)
+                await self._check_revision(db, engine)
                 logger.info("database ready: %s", self._settings.database_url_safe())
             except Exception:
                 logger.exception("could not reach the database; nothing will be recorded")
                 self._status["database"] = "unavailable"
+                self._control = NullControlStore(STORE_UNAVAILABLE)
 
         self._queue.start()
         self._tasks.append(asyncio.create_task(self._probe_loop(), name="persist-probe"))
         self._tasks.append(asyncio.create_task(self._flush_loop(), name="persist-flush"))
 
-    async def _check_revision(self, db: Database) -> None:
+    async def _check_revision(self, db: Database, engine: AsyncEngine) -> None:
         """Refuse to write against a schema the models do not match.
 
         Nobody remembers to run ``alembic upgrade head``, and the failure mode if we just carry
@@ -131,9 +147,13 @@ class StorePersistence:
                 head,
             )
             self._status["database"] = "needs_migration"
+            self._control = NullControlStore(NEEDS_MIGRATION)
             return
         self._db = db
         self._status["database"] = "ok"
+        # Same engine, same pool, same statement timeout, same revision gate. See
+        # control_db.py for why there is not a second one.
+        self._control = PostgresControlStore(engine)
 
     async def shutdown(self) -> None:
         for task in self._tasks:
@@ -152,6 +172,12 @@ class StorePersistence:
 
     def status(self) -> dict[str, str | None]:
         return dict(self._status)
+
+    @property
+    def control(self) -> ControlStore:
+        """The control plane. Happens to share this object's connection pool; nothing about it
+        is to do with meetings -- see the `Persistence` protocol."""
+        return self._control
 
     # ------------------------------------------------------------------ sessions
 

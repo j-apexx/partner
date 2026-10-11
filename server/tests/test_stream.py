@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from answers import AnswerError
 from app import create_app
-from config import Settings
+from config import LlmSettings, Settings
 from meeting_protocol import (
     SOURCE_MIC,
     SOURCE_SPEAKER,
@@ -51,6 +51,18 @@ TEST_SETTINGS = dict(
 )
 
 
+def split_overrides(overrides: dict) -> tuple[dict, dict]:
+    """Route each override to the model that owns it.
+
+    The answer settings are no longer `Settings` fields -- they come from the database, so they
+    live on `LlmSettings` (see config.py). `Settings` ignores extra keys, so without this split
+    a test asking for `answer_provider="off"` would silently get the default instead.
+    """
+    llm = {k: v for k, v in overrides.items() if k in LlmSettings.model_fields}
+    env = {k: v for k, v in overrides.items() if k not in LlmSettings.model_fields}
+    return env, llm
+
+
 def make_client(
     transcriber=None,
     caption_engine=None,
@@ -61,9 +73,11 @@ def make_client(
 ) -> TestClient:
     # `_env_file=None`: Settings otherwise reads `.env` from the working directory, so a
     # developer's real configuration would leak into these tests and change their meaning.
-    settings = Settings(_env_file=None, **{**TEST_SETTINGS, **overrides})
+    env, llm = split_overrides({**TEST_SETTINGS, **overrides})
+    settings = Settings(_env_file=None, **env)
     app = create_app(
         settings,
+        llm_config=LlmSettings(**llm),
         transcriber=transcriber or FakeTranscriber(),
         caption_engine=caption_engine,
         answer_engine=answer_engine,
@@ -126,6 +140,41 @@ def test_healthz_is_ok_once_loaded():
         response = client.get("/healthz")
         assert response.status_code == 200
         assert response.json()["status"] == "ok"
+        # No keys configured on this build, so the same `null` convention as `answers`.
+        assert response.json()["answer_keys"] is None
+
+
+def test_an_answer_setting_left_in_the_environment_is_called_out(caplog, monkeypatch):
+    """These variables used to configure the answer path and now configure nothing.
+
+    Refusing to start would be worse -- a stale variable is not a reason to take transcription
+    down -- but silence would be worst: the operator would be reading a value the server has
+    never seen. So: one warning, naming every one of them.
+    """
+    monkeypatch.setenv("MS_ANSWER_MODEL", "stale/model")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_stale")
+
+    with caplog.at_level(logging.WARNING), make_client(answer_provider="groq") as client:
+        body = client.get("/healthz").json()
+        # Neither variable is in effect: no keys, so no answers at all.
+        assert body["answers"] is None
+        assert body["answer_keys"] is None
+        assert client.app.state.llm.current().settings.answer_model == ""
+
+    warning = next(
+        r.getMessage() for r in caplog.records if "no longer configure" in r.getMessage()
+    )
+    assert "MS_ANSWER_MODEL" in warning and "GROQ_API_KEY" in warning
+    assert "/v1/config/llm" in warning
+
+
+def test_healthz_counts_the_provider_keys_without_naming_them():
+    """An operator needs to see that rotation has keys left; nobody needs the keys in a
+    response that takes no credentials at all."""
+    with make_client(groq_api_keys=["gsk_first", "gsk_second"]) as client:
+        body = client.get("/healthz").json()
+        assert body["answer_keys"] == {"groq": {"ok": 2, "cooling": 0}}
+        assert "gsk_" not in str(body)
 
 
 def test_speech_produces_a_final_with_timestamps():
@@ -546,7 +595,7 @@ def test_an_answer_with_no_text_is_named_and_explained():
             ask(ws)
             warning = next_of(ws, "warning")
             assert warning["code"] == "answer_empty"
-            assert "MS_ANSWER_REASONING_EFFORT" in warning["message"]
+            assert "answer_reasoning_effort" in warning["message"]
             assert drain_answer(ws)[1] == "empty"
 
 
@@ -785,7 +834,7 @@ def test_the_full_answer_is_held_until_the_pre_answer_finishes():
 
 
 def test_a_stalled_pre_answer_does_not_hold_the_full_answer_for_long():
-    """MS_ANSWER_QUICK_TOTAL_TIMEOUT_S is a display deadline, not just a request deadline."""
+    """answer_quick_total_timeout_s is a display deadline, not just a request deadline."""
     quick = FakeAnswerEngine(["half a sent"], stall=True)
     primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
     with make_client(

@@ -1,12 +1,26 @@
-"""Server configuration. Every field is settable via an ``MS_``-prefixed environment variable."""
+"""Server configuration, in two halves that come from two different places.
+
+:class:`Settings` is the environment: every field is settable via an ``MS_``-prefixed
+environment variable (and a ``.env`` file). Transcription, captions, segmentation, echo, the
+HTTP bind and the store URLs -- everything that is a property of *this machine*, decided before
+the process starts and unchanged while it runs.
+
+:class:`LlmSettings` is the database: the answer settings and the provider keys, stored in
+Postgres and changed through the admin API without a restart. No ``MS_`` variable sets any of
+them, which is the point -- see that class.
+
+So ``MS_DATABASE_URL`` is the hinge. Without it there is no stored configuration, and
+therefore no API keys and no answers; transcription is unaffected, and entirely local as ever.
+"""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
@@ -27,6 +41,324 @@ ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
 ANSWER_QUICK_DEFAULT_MODELS: dict[str, str] = {
     "groq": "openai/gpt-oss-20b",
 }
+
+
+def blank_means_unset(value: object) -> object:
+    """``""`` -> ``None``, for the fields where an empty string has to mean "not set".
+
+    A module function rather than only a validator because the config API reuses it (see
+    ``llm_config.py``): blanking a token cap through the API has to mean exactly what blanking
+    it in a ``.env`` means, and two copies of this rule would eventually disagree.
+    """
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+def split_keys(value: object) -> object:
+    """One or many API keys from one string, however it was written.
+
+    ``"a,b c"`` is two keys; a single key with no separator in it is one key. A JSON array is
+    accepted too. None of those shapes is what the API writes -- it stores a list -- but a row
+    edited by hand is the case this forgives, and forgiving it costs three lines.
+
+    Blanks are dropped and duplicates collapsed, in order: the same key twice would look like
+    two healthy keys that mysteriously share one rate limit.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                value = text.replace(",", " ").split()
+        else:
+            value = text.replace(",", " ").split()
+    if not isinstance(value, list | tuple):
+        return value
+    seen: dict[str, None] = {}
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            seen.setdefault(item.strip())
+    return list(seen)
+
+
+class LlmSettings(BaseModel):
+    """How this server answers -- and the one part of its configuration the environment does
+    not supply.
+
+    These live in Postgres (table ``llm_config``, see ``store/models.py``) and are changed
+    through the admin API, taking effect on the next ask with no restart. The reason they are
+    not ``Settings`` fields is exactly that: a field here is *not* settable with an ``MS_``
+    variable, and a class that read some of its values from the environment and some from a
+    database would be a class nobody could reason about. ``Settings`` is the environment;
+    this is the database.
+
+    The defaults below are therefore what a server with no stored configuration runs on -- and
+    since the keys are part of this, a server with no database has no keys and so no answers.
+    That is the trade this split makes: one source of truth for the answer path, at the cost of
+    needing Postgres to use it. Transcription is unaffected and still entirely local.
+
+    Frozen, like ``Settings``: a configuration change replaces this object (see ``runtime.py``)
+    rather than mutating one an in-flight ask is reading.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # ------------------------------------------------------------------ answers
+    # "What should I say?": the client sends its own prompt and its own transcript, and the
+    # server streams back an answer. The server keeps no conversation state, so this section
+    # is only about which provider to call and how patient to be with it.
+    answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
+    #: Empty means the provider's default from ANSWER_PROVIDERS. Hosted model ids are retired
+    #: on short notice; a dead one comes back 404, which is why that error names this setting.
+    answer_model: str = ""
+    #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
+    #: during testing, which is otherwise impossible to point this at.
+    answer_base_url: str = ""
+    #: Low but not zero: a steady answer rather than one rigid phrasing.
+    answer_temperature: float = 0.3
+    #: Unset, and then `max_completion_tokens` is left out of the request entirely and each
+    #: provider applies the model's own output ceiling -- orders of magnitude above any answer
+    #: we want, so `finish_reason: length` stops being a failure mode at all.
+    #:
+    #: A value here is a ceiling, not a target: the provider cuts the stream mid-sentence when
+    #: it is hit, and hidden reasoning spends from the same budget, which is what made a snug
+    #: cap fail unpredictably -- measured against gemini-3.1-flash-lite at `low` effort, a
+    #: normal ask spends ~200 tokens on visible text and a wordy one ~390, and an ask where the
+    #: model chose to deliberate got 16 tokens into the answer before `finish_reason: length`.
+    #: So set it only to bound spend per ask. Answer length belongs to the prompt (see
+    #: OUTPUT_CONTRACT in answers.py), and how long the model may think to
+    #: `answer_stall_timeout_s` below. `answer_quick_max_tokens` *is* set, which is not the
+    #: same decision made differently: there the cap bounds a stage that must not outlive its
+    #: two seconds, and truncation is survivable because the full answer follows it.
+    answer_max_tokens: int | None = None
+    #: Reasoning models think inside the same token budget as the answer, and with a detailed
+    #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
+    #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
+    #: "low" keeps that to a few characters. Blank it for a model that rejects the parameter
+    #: (`allam-2-7b` returns 400); the engine also drops it and retries once if that happens.
+    answer_reasoning_effort: str = "low"
+    answer_connect_timeout_s: float = 5.0
+    #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
+    #: stall detector -- no separate watchdog task needed.
+    #:
+    #: Hidden reasoning is silence on the wire -- the provider sends nothing at all while the
+    #: model thinks -- so this is really "how long the model may think before saying anything",
+    #: and with `answer_max_tokens` unset it is the *only* bound on that. Measured generation
+    #: is ~350 tokens/s, so 25s covers ~8700 tokens of deliberation; at 10s a thinking-heavy
+    #: ask came back as an `answer_stalled` error instead of an answer.
+    answer_stall_timeout_s: float = 25.0
+    #: Wall clock for one whole answer, enforced with asyncio.timeout.
+    #:
+    #: A full answer is ~4600 characters (see OUTPUT_CONTRACT in answers.py), which streams in
+    #: well under a minute even from a provider running at half the measured rate. So 120s is a
+    #: backstop against a wedged request, not a patience budget -- deltas stream, so the
+    #: candidate is reading text the whole time, and a stream that truly dies goes through the
+    #: stall timeout above long before this.
+    answer_total_timeout_s: float = 120.0
+    #: One retry, and only before any token has been emitted. A silent retry mid-answer is
+    #: worse than a visible failure.
+    answer_retries: int = 1
+    #: Sanity bound on an ask: the prompt and transcript come from the client, not from us.
+    answer_max_request_chars: int = 32000
+    #: Coalesce window for outbound deltas. The provider emits a chunk per token; one
+    #: WebSocket frame each would swamp the outbound queue, whose overflow policy is to drop.
+    #: 50ms against a 0.5s target is imperceptible and cuts the message count ~10x.
+    answer_delta_flush_ms: int = 50
+
+    # The pre-answer ("quick") stage. The candidate has to start speaking within about two
+    # seconds of the question and a good answer takes about five, so each ask fires a second,
+    # much smaller request in parallel whose two or three sentences are a bridge to read aloud
+    # while the answer proper streams in underneath. Everything below is about making *one*
+    # request fast rather than good: the settings mirror the ones above with far less patience.
+    #
+    # Nothing here can delay or *fail* the answer itself, but `answer_quick_can_finish` lets
+    # this stage deliberately **replace** it -- some turns need no fuller answer at all, and on
+    # those the bridge ends the ask on its own (see Session._run_ask).
+    #
+    # The settings are named answer_quick_*, so they sort with their siblings above; the
+    # Python names around them read adjective-first (`quick_answer_engine`), because
+    # `answer_quick_engine` reads as a verb phrase.
+    #: `off` disables the stage and restores exactly the single-answer behaviour. Groq by
+    #: default because it reaches a first token fastest, which is the only latency that matters
+    #: here. Both stages may name the same provider: they get separate connection pools, so the
+    #: small request never queues behind the large one.
+    answer_quick_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
+    #: Empty means ANSWER_QUICK_DEFAULT_MODELS above, then the provider's own default. Unlike
+    #: the primary, the right model here is the smallest fast one rather than the best one.
+    answer_quick_model: str = ""
+    answer_quick_base_url: str = ""
+    answer_quick_temperature: float = 0.3
+    #: A real cap, where `answer_max_tokens` is deliberately unset. Measured, a bridge is
+    #: ~300 characters of visible text -- about 75 tokens -- plus whatever the model thinks
+    #: first, so this is comfortable headroom rather than a target: the prompt (see
+    #: QUICK_OUTPUT_CONTRACT in answers.py) is what keeps the bridge short, and this only
+    #: bounds a model that decides to write an essay inside our two seconds.
+    #:
+    #: Truncation here is survivable in a way it is not for the primary, and now guaranteed to
+    #: be: a bridge cut off at this cap can never end an ask, however complete it claimed to be
+    #: (see Session._bridge_was_enough), so the answer proper always follows it.
+    answer_quick_max_tokens: int | None = 384
+    #: "low", matching the default model above, which is a reasoning one. Measured on
+    #: gpt-oss-20b: at `low` the bridge came back in 0.26s, 298 characters, `finish: stop`;
+    #: with this blank the same model spent its budget thinking instead and hit the cap
+    #: mid-sentence, which is unreadable aloud and the one outcome this stage cannot afford.
+    #:
+    #: Blank it when pointing the stage at a model that rejects the parameter (`allam-2-7b`
+    #: returns 400). Worth doing explicitly rather than leaving to the engine's shed-and-retry:
+    #: that happens before the retry budget is consulted and the body is rebuilt per call, so
+    #: it would spend a whole extra round trip on every single ask.
+    answer_quick_reasoning_effort: str = "low"
+    answer_quick_connect_timeout_s: float = 2.0
+    #: Per-read, so also the stall detector. A bridge that goes quiet mid-sentence has missed
+    #: its moment: fail fast and let the answer through rather than waiting it out.
+    answer_quick_stall_timeout_s: float = 2.5
+    #: Hard deadline for the stage, and therefore a *display* deadline too -- the answer's
+    #: deltas are held behind this stage, so this is the longest the candidate can be kept
+    #: waiting for text the server already has. It is also how long the server may take to
+    #: learn whether the answer proper is wanted at all, since that verdict arrives on the
+    #: bridge's first line. Measured, a first token from a small Groq model lands in 0.3-0.6s
+    #: on a warm pool, so 3s is ample, and the hold only ever bites when the answer beats the
+    #: bridge to its first token, which a 5s answer does not.
+    answer_quick_total_timeout_s: float = 3.0
+    #: None. A retry costs a whole round trip, after which the bridge would arrive later than
+    #: the answer it was bridging to -- worse than no bridge at all.
+    answer_quick_retries: int = 0
+    #: How much of the transcript this stage is sent, from the end. 0 sends all of it.
+    #:
+    #: The bridge is answering the *last* turn, so it needs the question and the shape of the
+    #: exchange around it and nothing more, while the answer proper reasons over the interview
+    #: and keeps the lot (the client sends one transcript; see recent_transcript in answers.py).
+    #: ~500 tokens, which is several turns. A latency setting first -- every character here is
+    #: paid for in time to first token, out of a two-second budget -- and a safety one second,
+    #: since it also makes the stage usable against a small-context model.
+    #:
+    #: Raise it when the interviewer asks questions that refer a long way back ("you mentioned
+    #: BGP earlier..."), which is the one thing a short window gets wrong.
+    answer_quick_context_chars: int = 2000
+    #: Whether a `COMPLETE` verdict from the pre-answer may *cancel* the answer proper.
+    #:
+    #: Some turns need no fuller answer -- "hi, how are you", "where are you based", "what is
+    #: your notice period". Measured, the answer proper is ~2300 characters arriving over 2.3s
+    #: against the bridge's ~360 over 0.4s, so on those turns the candidate reads two good
+    #: sentences and then has to visually skip an essay while talking. Honouring the verdict
+    #: costs nothing when it is right: the answer's deltas are held behind the bridge anyway,
+    #: so the stage that gets dropped was never on screen.
+    #:
+    #: The verdict is asked for either way -- one contract rather than two, so the bridge a
+    #: candidate reads is the same text whatever this is set to, and this only governs whether
+    #: it is honoured.
+    #:
+    #: The failure is asymmetric, and everything around it is built on that. A hard question
+    #: wrongly called `COMPLETE` leaves the candidate with two sentences and nothing behind
+    #: them, mid-interview; a redundant full answer costs some screen. Hence the high bar in
+    #: QUICK_OUTPUT_CONTRACT, a verdict ignored unless the bridge finished cleanly and actually
+    #: said something (Session._bridge_was_enough), and this as the valve for a model that
+    #: over-claims regardless.
+    answer_quick_can_finish: bool = True
+
+    # --- key rotation ----------------------------------------------------------------
+    # Each provider takes *several* keys (below), and one ask may try more than one of them.
+    # See keypool.py for the mechanism; these are its bounds.
+    #: Distinct keys one ask may try before it gives up, per stage. A key-specific failure
+    #: (429, 401, quota) costs a round trip to discover, which is why the pre-answer gets
+    #: fewer: a 429 comes back in well under 100ms, so one failover fits inside its
+    #: `answer_quick_total_timeout_s` and two do not. 1 disables failover without disabling
+    #: rotation -- each ask still starts on a different key.
+    answer_key_attempts: int = 3
+    answer_quick_key_attempts: int = 2
+    #: How long a key sits out after each class of failure. Pool-wide rather than per-stage: a
+    #: key that is rate limited is rate limited for whoever asks next.
+    #:
+    #: A 429's own `Retry-After` wins over the first of these when the provider sends one.
+    #: Rejected (401/403) and exhausted (402/quota) both need a human, so they sit out for
+    #: long enough that a wrong key does not cost a request per ask, and short enough that
+    #: fixing the billing does not need a restart -- and `DELETE .../cooldown` cuts it short.
+    answer_key_rate_limit_cooldown_s: float = 20.0
+    answer_key_auth_cooldown_s: float = 300.0
+    answer_key_quota_cooldown_s: float = 900.0
+
+    # One provider may hold several keys, which is what the rotation above is for: a free-tier
+    # key has a per-key rate limit, and the engine cannot retry a 429 on the key that just hit
+    # it.
+    #
+    # Write-only over the API and addressed by fingerprint, never read back -- see
+    # `routes/config.py`. A list, but `split_keys` below also accepts "a,b" or a JSON array, so
+    # a row written by hand parses the way an operator would expect.
+    groq_api_keys: list[str] = Field(default_factory=list)
+    openrouter_api_keys: list[str] = Field(default_factory=list)
+    gemini_api_keys: list[str] = Field(default_factory=list)
+
+    #: Characters of transcript the answer proper is sent, from the end, whole turns at a time.
+    #: The client's own cap was ASK_CONTEXT_CHARS = 12000 and this replaces it, so the prompt
+    #: is the size it has always been. 0 does *not* mean unlimited here: `recent_transcript`
+    #: treats <= 0 as "no trim", and a server-owned transcript has no other bound -- unlike the
+    #: client's, which `answer_max_request_chars` policed on the way in. The resolved text is
+    #: clamped to that limit regardless, as a backstop.
+    ask_context_chars: int = 12000
+
+    @field_validator("answer_max_tokens", "answer_quick_max_tokens", mode="before")
+    @classmethod
+    def _blank_is_no_cap(cls, value: object) -> object:
+        # An empty string has to mean "no cap", the way blanking `answer_reasoning_effort`
+        # drops that parameter: it is what an operator clearing the field in a form sends, and
+        # without this it would be a validation error instead.
+        return blank_means_unset(value)
+
+    @field_validator("groq_api_keys", "openrouter_api_keys", "gemini_api_keys", mode="before")
+    @classmethod
+    def _split_keys(cls, value: object) -> object:
+        return split_keys(value)
+
+    def provider_api_keys(self, provider: str) -> tuple[str, ...]:
+        """Every key configured for ``provider``, in rotation order."""
+        if provider not in ANSWER_PROVIDERS:
+            return ()
+        return tuple(getattr(self, f"{provider}_api_keys"))
+
+    def _provider_config(
+        self, provider: str, *, base_url: str, model: str, default_model: str = ""
+    ) -> tuple[str, tuple[str, ...], str]:
+        """``(base_url, api_keys, model)`` for one provider, or blanks when off.
+
+        Shared by both answer stages: the pre-answer resolves through the same table, the same
+        alias-bearing key field and the same override precedence as the answer proper, so a
+        provider added to ANSWER_PROVIDERS is available to both without a second copy of this.
+        """
+        if provider == "off":
+            return "", (), ""
+        provider_base, provider_model = ANSWER_PROVIDERS[provider]
+        return (
+            base_url or provider_base,
+            self.provider_api_keys(provider),
+            model or default_model or provider_model,
+        )
+
+    def answer_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """``(base_url, api_keys, model)`` for the selected provider, or blanks when off."""
+        return self._provider_config(
+            self.answer_provider, base_url=self.answer_base_url, model=self.answer_model
+        )
+
+    def answer_quick_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """The same, for the pre-answer stage."""
+        return self._provider_config(
+            self.answer_quick_provider,
+            base_url=self.answer_quick_base_url,
+            model=self.answer_quick_model,
+            default_model=ANSWER_QUICK_DEFAULT_MODELS.get(self.answer_quick_provider, ""),
+        )
+
+    def answers_enabled(self) -> bool:
+        # Primary only: this is what /healthz and the client's hotkey hang off, and a
+        # pre-answer with no answer behind it is not a configuration we serve.
+        return bool(self.answer_provider_config()[1])
+
+    def quick_answers_enabled(self) -> bool:
+        return bool(self.answer_quick_provider_config()[1])
 
 
 class Settings(BaseSettings):
@@ -182,171 +514,6 @@ class Settings(BaseSettings):
     #: Utterances queued per source before the oldest is dropped (and the client warned).
     pending_per_source: int = 3
 
-    # ------------------------------------------------------------------ answers
-    # "What should I say?": the client sends its own prompt and its own transcript, and the
-    # server streams back an answer. The server keeps no conversation state, so this section
-    # is only about which provider to call and how patient to be with it.
-    answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
-    #: Empty means the provider's default from ANSWER_PROVIDERS. Hosted model ids are retired
-    #: on short notice; a dead one comes back 404, which is why that error names this setting.
-    answer_model: str = ""
-    #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
-    #: during testing, which is otherwise impossible to point this at.
-    answer_base_url: str = ""
-    #: Low but not zero: a steady answer rather than one rigid phrasing.
-    answer_temperature: float = 0.3
-    #: Unset, and then `max_completion_tokens` is left out of the request entirely and each
-    #: provider applies the model's own output ceiling -- orders of magnitude above any answer
-    #: we want, so `finish_reason: length` stops being a failure mode at all.
-    #:
-    #: A value here is a ceiling, not a target: the provider cuts the stream mid-sentence when
-    #: it is hit, and hidden reasoning spends from the same budget, which is what made a snug
-    #: cap fail unpredictably -- measured against gemini-3.1-flash-lite at `low` effort, a
-    #: normal ask spends ~200 tokens on visible text and a wordy one ~390, and an ask where the
-    #: model chose to deliberate got 16 tokens into the answer before `finish_reason: length`.
-    #: So set it only to bound spend per ask. Answer length belongs to the prompt (see
-    #: OUTPUT_CONTRACT in answers.py), and how long the model may think to
-    #: `answer_stall_timeout_s` below. `answer_quick_max_tokens` *is* set, which is not the
-    #: same decision made differently: there the cap bounds a stage that must not outlive its
-    #: two seconds, and truncation is survivable because the full answer follows it.
-    answer_max_tokens: int | None = None
-    #: Reasoning models think inside the same token budget as the answer, and with a detailed
-    #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
-    #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
-    #: "low" keeps that to a few characters. Blank it for a model that rejects the parameter
-    #: (`allam-2-7b` returns 400); the engine also drops it and retries once if that happens.
-    answer_reasoning_effort: str = "low"
-    answer_connect_timeout_s: float = 5.0
-    #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
-    #: stall detector -- no separate watchdog task needed.
-    #:
-    #: Hidden reasoning is silence on the wire -- the provider sends nothing at all while the
-    #: model thinks -- so this is really "how long the model may think before saying anything",
-    #: and with `answer_max_tokens` unset it is the *only* bound on that. Measured generation
-    #: is ~350 tokens/s, so 25s covers ~8700 tokens of deliberation; at 10s a thinking-heavy
-    #: ask came back as an `answer_stalled` error instead of an answer.
-    answer_stall_timeout_s: float = 25.0
-    #: Wall clock for one whole answer, enforced with asyncio.timeout.
-    #:
-    #: A full answer is ~4600 characters (see OUTPUT_CONTRACT in answers.py), which streams in
-    #: well under a minute even from a provider running at half the measured rate. So 120s is a
-    #: backstop against a wedged request, not a patience budget -- deltas stream, so the
-    #: candidate is reading text the whole time, and a stream that truly dies goes through the
-    #: stall timeout above long before this.
-    answer_total_timeout_s: float = 120.0
-    #: One retry, and only before any token has been emitted. A silent retry mid-answer is
-    #: worse than a visible failure.
-    answer_retries: int = 1
-    #: Sanity bound on an ask: the prompt and transcript come from the client, not from us.
-    answer_max_request_chars: int = 32000
-    #: Coalesce window for outbound deltas. The provider emits a chunk per token; one
-    #: WebSocket frame each would swamp the outbound queue, whose overflow policy is to drop.
-    #: 50ms against a 0.5s target is imperceptible and cuts the message count ~10x.
-    answer_delta_flush_ms: int = 50
-
-    # The pre-answer ("quick") stage. The candidate has to start speaking within about two
-    # seconds of the question and a good answer takes about five, so each ask fires a second,
-    # much smaller request in parallel whose two or three sentences are a bridge to read aloud
-    # while the answer proper streams in underneath. Everything below is about making *one*
-    # request fast rather than good: the settings mirror the ones above with far less patience.
-    #
-    # Nothing here can delay or *fail* the answer itself, but `answer_quick_can_finish` lets
-    # this stage deliberately **replace** it -- some turns need no fuller answer at all, and on
-    # those the bridge ends the ask on its own (see Session._run_ask).
-    #
-    # The env vars are MS_ANSWER_QUICK_*, so they group with their siblings above; the Python
-    # names around them read adjective-first (`quick_answer_engine`), because
-    # `answer_quick_engine` reads as a verb phrase.
-    #: `off` disables the stage and restores exactly the single-answer behaviour. Groq by
-    #: default because it reaches a first token fastest, which is the only latency that matters
-    #: here. Both stages may name the same provider: they get separate connection pools, so the
-    #: small request never queues behind the large one.
-    answer_quick_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
-    #: Empty means ANSWER_QUICK_DEFAULT_MODELS above, then the provider's own default. Unlike
-    #: the primary, the right model here is the smallest fast one rather than the best one.
-    answer_quick_model: str = ""
-    answer_quick_base_url: str = ""
-    answer_quick_temperature: float = 0.3
-    #: A real cap, where `answer_max_tokens` is deliberately unset. Measured, a bridge is
-    #: ~300 characters of visible text -- about 75 tokens -- plus whatever the model thinks
-    #: first, so this is comfortable headroom rather than a target: the prompt (see
-    #: QUICK_OUTPUT_CONTRACT in answers.py) is what keeps the bridge short, and this only
-    #: bounds a model that decides to write an essay inside our two seconds.
-    #:
-    #: Truncation here is survivable in a way it is not for the primary, and now guaranteed to
-    #: be: a bridge cut off at this cap can never end an ask, however complete it claimed to be
-    #: (see Session._bridge_was_enough), so the answer proper always follows it.
-    answer_quick_max_tokens: int | None = 384
-    #: "low", matching the default model above, which is a reasoning one. Measured on
-    #: gpt-oss-20b: at `low` the bridge came back in 0.26s, 298 characters, `finish: stop`;
-    #: with this blank the same model spent its budget thinking instead and hit the cap
-    #: mid-sentence, which is unreadable aloud and the one outcome this stage cannot afford.
-    #:
-    #: Blank it when pointing the stage at a model that rejects the parameter (`allam-2-7b`
-    #: returns 400). Worth doing explicitly rather than leaving to the engine's shed-and-retry:
-    #: that happens before the retry budget is consulted and the body is rebuilt per call, so
-    #: it would spend a whole extra round trip on every single ask.
-    answer_quick_reasoning_effort: str = "low"
-    answer_quick_connect_timeout_s: float = 2.0
-    #: Per-read, so also the stall detector. A bridge that goes quiet mid-sentence has missed
-    #: its moment: fail fast and let the answer through rather than waiting it out.
-    answer_quick_stall_timeout_s: float = 2.5
-    #: Hard deadline for the stage, and therefore a *display* deadline too -- the answer's
-    #: deltas are held behind this stage, so this is the longest the candidate can be kept
-    #: waiting for text the server already has. It is also how long the server may take to
-    #: learn whether the answer proper is wanted at all, since that verdict arrives on the
-    #: bridge's first line. Measured, a first token from a small Groq model lands in 0.3-0.6s
-    #: on a warm pool, so 3s is ample, and the hold only ever bites when the answer beats the
-    #: bridge to its first token, which a 5s answer does not.
-    answer_quick_total_timeout_s: float = 3.0
-    #: None. A retry costs a whole round trip, after which the bridge would arrive later than
-    #: the answer it was bridging to -- worse than no bridge at all.
-    answer_quick_retries: int = 0
-    #: How much of the transcript this stage is sent, from the end. 0 sends all of it.
-    #:
-    #: The bridge is answering the *last* turn, so it needs the question and the shape of the
-    #: exchange around it and nothing more, while the answer proper reasons over the interview
-    #: and keeps the lot (the client sends one transcript; see recent_transcript in answers.py).
-    #: ~500 tokens, which is several turns. A latency setting first -- every character here is
-    #: paid for in time to first token, out of a two-second budget -- and a safety one second,
-    #: since it also makes the stage usable against a small-context model.
-    #:
-    #: Raise it when the interviewer asks questions that refer a long way back ("you mentioned
-    #: BGP earlier..."), which is the one thing a short window gets wrong.
-    answer_quick_context_chars: int = 2000
-    #: Whether a `COMPLETE` verdict from the pre-answer may *cancel* the answer proper.
-    #:
-    #: Some turns need no fuller answer -- "hi, how are you", "where are you based", "what is
-    #: your notice period". Measured, the answer proper is ~2300 characters arriving over 2.3s
-    #: against the bridge's ~360 over 0.4s, so on those turns the candidate reads two good
-    #: sentences and then has to visually skip an essay while talking. Honouring the verdict
-    #: costs nothing when it is right: the answer's deltas are held behind the bridge anyway,
-    #: so the stage that gets dropped was never on screen.
-    #:
-    #: The verdict is asked for either way -- one contract rather than two, so the bridge a
-    #: candidate reads is the same text whatever this is set to, and this only governs whether
-    #: it is honoured.
-    #:
-    #: The failure is asymmetric, and everything around it is built on that. A hard question
-    #: wrongly called `COMPLETE` leaves the candidate with two sentences and nothing behind
-    #: them, mid-interview; a redundant full answer costs some screen. Hence the high bar in
-    #: QUICK_OUTPUT_CONTRACT, a verdict ignored unless the bridge finished cleanly and actually
-    #: said something (Session._bridge_was_enough), and this as the valve for a model that
-    #: over-claims regardless.
-    answer_quick_can_finish: bool = True
-
-    # The aliases bypass `env_prefix`, so each provider's conventional variable name works
-    # as well as the MS_-prefixed one.
-    groq_api_key: str | None = Field(
-        default=None, validation_alias=AliasChoices("MS_GROQ_API_KEY", "GROQ_API_KEY")
-    )
-    openrouter_api_key: str | None = Field(
-        default=None, validation_alias=AliasChoices("MS_OPENROUTER_API_KEY", "OPENROUTER_API_KEY")
-    )
-    gemini_api_key: str | None = Field(
-        default=None, validation_alias=AliasChoices("MS_GEMINI_API_KEY", "GEMINI_API_KEY")
-    )
-
     # ------------------------------------------------------------------ persistence
     # Both URLs are unset by default, and unset means off: no store is configured, the server
     # keeps no transcript, and every path behaves exactly as it did before this section
@@ -405,14 +572,6 @@ class Settings(BaseSettings):
     #: rendered only for `recent_transcript` to discard most of it.
     transcript_max_turns: int = 200
 
-    #: Characters of transcript the answer proper is sent, from the end, whole turns at a time.
-    #: The client's own cap was ASK_CONTEXT_CHARS = 12000 and this replaces it, so the prompt
-    #: is the size it has always been. 0 does *not* mean unlimited here: `recent_transcript`
-    #: treats <= 0 as "no trim", and a server-owned transcript has no other bound -- unlike the
-    #: client's, which `answer_max_request_chars` policed on the way in. The resolved text is
-    #: clamped to that limit regardless, as a backstop.
-    ask_context_chars: int = 12000
-
     #: Hard bound on resolving a transcript at ask time. The resolve sits immediately before
     #: the pre-answer task is spawned, and every millisecond there is one the candidate spends
     #: in silence (see Session._run_ask), so a slow or blackholed store falls back to whatever
@@ -453,46 +612,32 @@ class Settings(BaseSettings):
     #: /healthz never does I/O itself: it is polled, and a blackholed Redis must not hang it.
     health_probe_interval_s: float = 30.0
 
-    def _provider_config(
-        self, provider: str, *, base_url: str, model: str, default_model: str = ""
-    ) -> tuple[str, str | None, str]:
-        """``(base_url, api_key, model)`` for one provider, or blanks when off.
+    # ------------------------------------------------------------------ the admin API
+    # The answer settings above can also be stored in Postgres and changed over HTTP without a
+    # restart -- see `llm_config.py` and `routes/config.py`. That needs a login, and the login
+    # needs the `users` table, so the whole admin API exists only where `database_url` is set.
+    #
+    # Nothing in this section is itself overridable through that API: auth configuration
+    # editable through the thing it guards is a footgun, so these stay environment-only.
 
-        Shared by both answer stages: the pre-answer resolves through the same table, the same
-        alias-bearing key field and the same override precedence as the answer proper, so a
-        provider added to ANSWER_PROVIDERS is available to both without a second copy of this.
-        """
-        if provider == "off":
-            return "", None, ""
-        provider_base, provider_model = ANSWER_PROVIDERS[provider]
-        return (
-            base_url or provider_base,
-            getattr(self, f"{provider}_api_key"),
-            model or default_model or provider_model,
-        )
+    #: How often the stored answer configuration is re-read, so a change made outside this
+    #: process -- by hand in psql, by a migration script, by another deployment of this server
+    #: against the same database -- is picked up without a restart. A write through this
+    #: server's own API applies immediately and does not wait for the next tick.
+    #:
+    #: A minute, because the thing it is racing is a human editing a row, and nothing here is
+    #: urgent enough to poll faster: the read is one indexed row, but it is still a connection
+    #: the writer could be using. The tick does nothing at all when the row has not changed --
+    #: no log line, no engine rebuilt, no revision -- so the steady state is silent.
+    #:
+    #: 0 turns it off, and the row is then read exactly once, at startup.
+    llm_config_reload_interval_s: float = 60.0
 
-    def answer_provider_config(self) -> tuple[str, str | None, str]:
-        """``(base_url, api_key, model)`` for the selected provider, or blanks when off."""
-        return self._provider_config(
-            self.answer_provider, base_url=self.answer_base_url, model=self.answer_model
-        )
-
-    def answer_quick_provider_config(self) -> tuple[str, str | None, str]:
-        """The same, for the pre-answer stage."""
-        return self._provider_config(
-            self.answer_quick_provider,
-            base_url=self.answer_quick_base_url,
-            model=self.answer_quick_model,
-            default_model=ANSWER_QUICK_DEFAULT_MODELS.get(self.answer_quick_provider, ""),
-        )
-
-    def answers_enabled(self) -> bool:
-        # Primary only: this is what /healthz and the client's hotkey hang off, and a
-        # pre-answer with no answer behind it is not a configuration we serve.
-        return bool(self.answer_provider_config()[1])
-
-    def quick_answers_enabled(self) -> bool:
-        return bool(self.answer_quick_provider_config()[1])
+    #: How long a bearer token from `POST /v1/auth/login` lasts. Twelve hours, which is a
+    #: working day: long enough not to interrupt a day of tuning, short enough that a token
+    #: left in a shell history stops working by tomorrow. Logout revokes immediately, so this
+    #: is the bound on a token nobody remembers to revoke.
+    auth_token_ttl_s: int = 43200
 
     def persistence_enabled(self) -> bool:
         """Whether the durable half (Postgres) is configured."""
@@ -538,25 +683,13 @@ class Settings(BaseSettings):
             raise ValueError("MS_VAD_FRAME_MS must be 10, 20 or 30 (a webrtcvad constraint)")
         return value
 
-    @field_validator("answer_max_tokens", "answer_quick_max_tokens", mode="before")
-    @classmethod
-    def _blank_is_no_cap(cls, value: object) -> object:
-        # `MS_ANSWER_MAX_TOKENS=` in a .env (or the QUICK one) has to mean "no cap", the way
-        # blanking `MS_ANSWER_REASONING_EFFORT` drops that parameter. Without this, an empty
-        # string fails validation and the server will not start.
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
-
     @field_validator("database_url", "redis_url", mode="before")
     @classmethod
     def _blank_is_off(cls, value: object) -> object:
         # `MS_DATABASE_URL=` in a .env has to mean "off", not an empty string that later fails
         # to connect. Same reasoning as `_blank_is_no_cap` above: a commented-out line and a
         # blank one should behave the same way.
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
+        return blank_means_unset(value)
 
     @field_validator("database_url", mode="before")
     @classmethod

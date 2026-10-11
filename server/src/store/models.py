@@ -129,6 +129,103 @@ class User(Base):
     )
 
 
+class AuthToken(Base):
+    """One bearer token, as issued by a successful login.
+
+    Only the SHA-256 of the token is stored. That is not a weaker choice than argon2 here, it is
+    the right one: unlike a password, the token is 256 bits straight out of ``secrets``, so
+    there is no low-entropy guess to slow down -- and argon2 on every admin request would put
+    50-100ms of deliberate CPU burn on the event loop that also runs the audio path.
+
+    Opaque and stored rather than a signed token, because the three things an operator will
+    actually want are revocation on logout, immediate loss of access when an account is deleted
+    or demoted, and no new signing secret to keep (one that lives in the environment is another
+    thing to lose; one generated per process invalidates every token on restart).
+
+    CASCADE, unlike ``meetings.user_id``: a token whose user is gone authenticates nobody, so
+    there is nothing worth keeping.
+    """
+
+    __tablename__ = "auth_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    #: Hex SHA-256 of the token. Unique, so a lookup is one indexed equality.
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    #: Updated on each use, so an operator can tell a live session from an abandoned one.
+    last_used_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("token_hash"),
+        CheckConstraint("expires_at > created_at", name="expiry_after_creation"),
+        Index("auth_tokens_user_id_idx", "user_id"),
+    )
+
+
+class LlmConfig(Base):
+    """The one row of answer configuration this server reads at startup, if it has a database.
+
+    An *override map*, not a configuration: a field that is absent here inherits whatever the
+    environment or the code default said, so changing one setting changes one setting and
+    deleting the entry restores exactly the previous behaviour. ``None`` could not carry that
+    meaning -- it is a legitimate value for ``answer_max_tokens`` -- so absence is the absence
+    of a key. See ``llm_config.py``, which owns the merge and both validations.
+
+    JSONB rather than a column per setting because NULL is already taken (above), because a key
+    list is variable-length, and because every new overridable setting would otherwise be a
+    migration. The type cannot be enforced in the schema either way: no CHECK expresses
+    ``Literal["groq", "openrouter", "gemini", "off"]`` *or absent*.
+
+    **The keys are plaintext, and they are in their own column on purpose.** It means exactly
+    one column in this schema is a credential: one to leave out of a log line, one to deny a
+    reporting role, one to think about before a dump leaves the building. Note what that costs:
+    the database, its backups, `pg_dump` output and any logical replication stream now carry
+    live provider keys.
+
+    No history table. An append-only revision log would be a better audit trail and would also
+    multiply those plaintext copies; ``updated_at``, ``updated_by`` and a log line per change
+    are the trade.
+    """
+
+    __tablename__ = "llm_config"
+
+    #: Pinned to 1 by the CHECK. A singleton table rather than a key-value one: the merge
+    #: operates on the map as a whole, and one row is one atomic `jsonb ||` away from correct
+    #: even with two admins writing at once.
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, server_default=text("1"))
+    #: Non-secret overrides, keyed by `Settings` field name. Safe to log and to return whole.
+    overrides: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: `{"groq_api_keys": ["...", "..."]}` -- the same field names as `Settings`, so the merge
+    #: is uniform with `overrides` and there is one naming scheme rather than two.
+    api_keys: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    updated_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    #: SET NULL, not CASCADE: deleting an admin must not delete the configuration.
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton"),
+        # A scalar or an array in either column would survive the JSONB type and then fail on
+        # read, one restart later, in a place with no clue where it came from.
+        CheckConstraint("jsonb_typeof(overrides) = 'object'", name="overrides_object"),
+        CheckConstraint("jsonb_typeof(api_keys) = 'object'", name="api_keys_object"),
+    )
+
+
 class Meeting(Base):
     """One interview, spanning however many WebSocket connections it took.
 
@@ -419,6 +516,11 @@ class AnswerStage(Base):
     stage: Mapped[str] = mapped_column(Text, nullable=False)
     provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Which API key answered, as its fingerprint (see `keypool.py`) -- never the key. With
+    #: several keys per provider in rotation, "this ask was slow" and "this ask 429'd" are
+    #: questions about one key rather than about the account, and without this the answer only
+    #: ever exists in a log line.
+    key_fingerprint: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: The composed prompt: the client's role text plus this stage's own output contract.
     system_prompt: Mapped[str] = mapped_column(Text, nullable=False)
     #: How much transcript this stage was sent, when it was less than all of it. Quick only --

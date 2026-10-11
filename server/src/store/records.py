@@ -113,6 +113,9 @@ class StageRecord:
     context_chars: int | None = None
     #: The provider's own finish reason for this stage's stream.
     finish_reason: str | None = None
+    #: Which of the provider's keys answered, as its fingerprint -- never the key. With several
+    #: in rotation, "this ask failed" is usually a question about one key.
+    key_fingerprint: str | None = None
     #: Primary only: the `answer_end` reason this stage produced.
     reason: str | None = None
     #: Quick only. True for COMPLETE, False for MORE, None when the bridge never said -- which

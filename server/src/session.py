@@ -62,10 +62,11 @@ from answers import (
     take_quick_verdict,
 )
 from captions import CaptionEngine, CaptionStream
-from config import Settings
+from config import LlmSettings, Settings
 from echo import EchoSuppressor
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
+from runtime import LlmRuntime, LlmRuntimeHolder
 from segmenter import Utterance, VadSegmenter
 from store.persistence import NULL_RECORDER, SessionRecorder
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript, StageRecord
@@ -149,6 +150,8 @@ class _QuickStage:
     #: What was actually asked for, so the record names the model that wrote the text rather
     #: than the one configured now.
     model: str | None = None
+    #: Which of the provider's keys answered (see keypool.py), for the record.
+    key_fingerprint: str | None = None
 
 
 @dataclass(slots=True)
@@ -187,6 +190,8 @@ class _PrimaryStage:
     first_token_at: datetime | None = None
     ended_at: datetime | None = None
     model: str | None = None
+    #: Which of the provider's keys answered (see keypool.py), for the record.
+    key_fingerprint: str | None = None
     #: The provider's own finish reason, which is not the same thing as `reason` above.
     finish_reason: str | None = None
     #: Set when this stage produced an error frame, so a failure is queryable rather than only
@@ -235,14 +240,25 @@ class Session:
         caption_engine: CaptionEngine | None = None,
         answer_engine: AnswerEngine | None = None,
         quick_answer_engine: AnswerEngine | None = None,
+        #: Where the *answer* configuration comes from, as of each ask. The engines and the
+        #: `answer_*` settings can be changed while this session is connected (see
+        #: `runtime.py`), so they are read through here per ask rather than captured now.
+        #: Omitted, the two engines above are pinned for the life of the session, which is what
+        #: a directly-constructed `Session` and an injected fake engine both want.
+        llm: LlmRuntimeHolder | None = None,
         recorder: SessionRecorder | None = None,
     ) -> None:
         self.session_id = session_id
+        #: Everything *except* the answer settings: the segmenter, the filters, echo, the
+        #: language. Fixed for the life of the connection, because changing any of it under a
+        #: live session would mean rebuilding the audio pipeline mid-utterance.
         self.settings = settings
         self.transcriber = transcriber
         self.caption_engine = caption_engine
-        self.answer_engine = answer_engine
-        self.quick_answer_engine = quick_answer_engine
+        #: `LlmSettings()` -- the defaults -- rather than anything from `settings`: the answer
+        #: configuration does not come from the environment (see config.py). A caller that
+        #: needs it set passes a holder; `routes/stream.py` always does.
+        self._llm = llm or LlmRuntimeHolder.fixed(LlmSettings(), answer_engine, quick_answer_engine)
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
         #: Where finals, asks and answers are recorded, and where a reconnect's transcript
@@ -464,10 +480,15 @@ class Session:
         # gate: without it a buggy client's empty ask would fire two provider requests at
         # nothing and show the candidate a confident hallucination mid-interview.
         fallback = transcript if isinstance(transcript, str) and transcript.strip() else None
-        if len(prompt) + len(fallback or "") > self.settings.answer_max_request_chars:
+        # The answer configuration, as of now, for this ask and no other. Taken here rather
+        # than inside `_run_ask` because the two decisions below -- is this ask too big, and is
+        # there an engine at all -- are already part of answering it, and a snapshot taken
+        # after them could disagree with them. Synchronous, so nothing can interleave.
+        run = self._llm.current()
+        if len(prompt) + len(fallback or "") > run.settings.answer_max_request_chars:
             # Bounds the *client-supplied* part, which is all this ever did. A server-owned
-            # transcript is bounded by MS_ASK_CONTEXT_CHARS instead, at render time.
-            self._reject(ask_id, "bad_ask", "ask is larger than MS_ANSWER_MAX_REQUEST_CHARS")
+            # transcript is bounded by `ask_context_chars` instead, at render time.
+            self._reject(ask_id, "bad_ask", "ask is larger than answer_max_request_chars")
             return
 
         # A second press means "forget that one, try again" -- every task of it. The outgoing
@@ -477,17 +498,18 @@ class Session:
             if task is not None and not task.done():
                 task.cancel()
 
-        if self.answer_engine is None:
+        if run.answer_engine is None:
             self._reject(
                 ask_id,
                 "answer_unavailable",
-                "this server has no answer engine configured (set MS_GROQ_API_KEY)",
+                "this server has no answer engine configured: add a provider key with "
+                "POST /v1/config/llm/keys/<provider>",
                 reason="unavailable",
             )
             return
 
         self._ask = asyncio.create_task(
-            self._run_ask(ask_id, prompt, fallback), name=f"ask-{ask_id[:8]}"
+            self._run_ask(ask_id, prompt, fallback, run), name=f"ask-{ask_id[:8]}"
         )
 
     # ------------------------------------------------------------------ outbound
@@ -837,18 +859,18 @@ class Session:
 
     # ------------------------------------------------------------------ answers
 
-    def _clamp_transcript(self, text: str, system_prompt: str) -> str:
+    def _clamp_transcript(self, text: str, system_prompt: str, run: LlmRuntime) -> str:
         """Trim the transcript to the answer proper's budget, and to a hard ceiling.
 
-        Two limits, because neither alone is enough now. ``MS_ASK_CONTEXT_CHARS`` takes over
-        from the cap the client used to apply, so the prompt stays the size it has always been.
-        ``MS_ANSWER_MAX_REQUEST_CHARS`` is the backstop: it used to bound this path implicitly,
+        Two limits, because neither alone is enough now. ``ask_context_chars`` takes over from
+        the cap the client used to apply, so the prompt stays the size it has always been.
+        ``answer_max_request_chars`` is the backstop: it used to bound this path implicitly,
         since the transcript arrived in a message it was checked against, and a server-owned
         transcript bypasses that entirely. Note that ``recent_transcript`` treats a limit of 0
         or less as "no trim", so a budget of 0 would otherwise ship a six-hour meeting.
         """
-        budget = self.settings.ask_context_chars
-        ceiling = self.settings.answer_max_request_chars - len(system_prompt)
+        budget = run.settings.ask_context_chars
+        ceiling = run.settings.answer_max_request_chars - len(system_prompt)
         if ceiling > 0:
             budget = min(budget, ceiling) if budget > 0 else ceiling
         return recent_transcript(text, max_chars=budget)
@@ -889,8 +911,18 @@ class Session:
             return ResolvedTranscript(text=fallback, source="client")
         return ResolvedTranscript(text="", source="empty")
 
-    async def _run_ask(self, ask_id: str, system_prompt: str, fallback: str | None) -> None:
+    async def _run_ask(
+        self, ask_id: str, system_prompt: str, fallback: str | None, run: LlmRuntime
+    ) -> None:
         """Answer one ask in one or two stages, and end it exactly once whatever happens.
+
+        ``run`` is the answer configuration this ask was started with, taken once in ``on_ask``
+        and passed down explicitly rather than read from the session. The configuration can
+        change while this is running, and an ask that straddled two of them -- a new engine
+        under the old timeouts, say -- would be a bug nobody could reproduce. It is a parameter
+        rather than session state for the same reason: a superseded ask is cancelled, but
+        cancellation is not instant, and a task re-reading the session would pick up the new
+        configuration at its next await.
 
         Two requests go out together: a small, fast *pre-answer* -- two or three sentences the
         candidate can start saying within a couple of seconds -- and the answer proper. Both
@@ -913,12 +945,12 @@ class Session:
         held until the bridge has finished and then released, so the candidate reads one region
         top to bottom instead of watching two answers race. Holding costs the answer nothing,
         its request was in flight the whole time, and the hold is bounded by
-        ``MS_ANSWER_QUICK_TOTAL_TIMEOUT_S``.
+        ``answer_quick_total_timeout_s``.
 
         The pre-answer still cannot *fail* the ask and still never produces an ``answer_end``:
         there is exactly one, for this ask_id, on every path out of here.
         """
-        engine = self.answer_engine
+        engine = run.answer_engine
         assert engine is not None  # on_ask refuses the ask when there is no engine
 
         # First, and before any request is built: the transcript is the one input both stages
@@ -935,7 +967,7 @@ class Session:
                 "nothing has been transcribed for this session yet",
             )
             return
-        transcript = self._clamp_transcript(resolved.text, system_prompt)
+        transcript = self._clamp_transcript(resolved.text, system_prompt, run)
 
         quick = _QuickStage()
         primary = _PrimaryStage()
@@ -944,16 +976,16 @@ class Session:
         #: Set only once the answer proper is known to be wanted. See `_run_primary`.
         show = asyncio.Event()
 
-        if self.quick_answer_engine is not None:
+        if run.quick_answer_engine is not None:
             # Spawned before anything else is built: every millisecond spent before this line
             # is one the candidate spends in silence.
             quick.task = asyncio.create_task(
-                self._run_quick(ask_id, system_prompt, transcript, quick, started),
+                self._run_quick(ask_id, system_prompt, transcript, quick, started, run),
                 name=f"quick-{ask_id[:8]}",
             )
             self._quick = quick.task
         primary.task = asyncio.create_task(
-            self._run_primary(ask_id, system_prompt, transcript, primary, show),
+            self._run_primary(ask_id, system_prompt, transcript, primary, show, run),
             name=f"primary-{ask_id[:8]}",
         )
         self._primary = primary.task
@@ -964,8 +996,8 @@ class Session:
             "model": getattr(engine, "model", None) or engine.description,
             "stage": "primary",
         }
-        if self.quick_answer_engine is not None:
-            quick_engine = self.quick_answer_engine
+        if run.quick_answer_engine is not None:
+            quick_engine = run.quick_answer_engine
             # Which stage will speak first, so a client can lay out its answer region before
             # any text exists. Absent or "primary" is the single-stage behaviour.
             start["stage"] = "quick"
@@ -982,7 +1014,7 @@ class Session:
 
             # Blocks until the verdict is final, bounded by the pre-answer's own deadline.
             await self._settle_quick(quick, primary)
-            quick_only = self._bridge_was_enough(quick)
+            quick_only = self._bridge_was_enough(quick, run)
             if quick_only:
                 await self._abandon_primary(primary)
                 logger.info(
@@ -1015,7 +1047,7 @@ class Session:
             # out the candidate pressed the key again because the first answer was no use.
             # Synchronous by necessity -- awaiting anything while cancelled raises again.
             self._record_ask(
-                ask_id, system_prompt, resolved, asked_at, "superseded", False, quick, primary
+                ask_id, system_prompt, resolved, asked_at, "superseded", False, quick, primary, run
             )
             raise
         except Exception:  # pragma: no cover - both children swallow their own failures
@@ -1045,7 +1077,7 @@ class Session:
             end["quick_only"] = True
         await self._send_async(end)
         self._record_ask(
-            ask_id, system_prompt, resolved, asked_at, reason, quick_only, quick, primary
+            ask_id, system_prompt, resolved, asked_at, reason, quick_only, quick, primary, run
         )
 
     def _record_ask(
@@ -1058,6 +1090,7 @@ class Session:
         quick_only: bool,
         quick: _QuickStage,
         primary: _PrimaryStage,
+        run: LlmRuntime,
     ) -> None:
         """Hand a finished ask to persistence. Synchronous and fire-and-forget.
 
@@ -1080,12 +1113,13 @@ class Session:
                     started_at=quick.started_at or asked_at,
                     shown=True,
                     model=quick.model,
-                    provider=self.settings.answer_quick_provider,
+                    provider=run.settings.answer_quick_provider,
                     text="".join(quick.text),
                     produced_chars=quick.produced,
                     received_chars=quick.received,
-                    context_chars=self.settings.answer_quick_context_chars,
+                    context_chars=run.settings.answer_quick_context_chars,
                     finish_reason=quick.finish_reason,
+                    key_fingerprint=quick.key_fingerprint,
                     verdict=quick.verdict,
                     clean=quick.clean,
                     first_token_at=quick.first_token_at,
@@ -1100,10 +1134,11 @@ class Session:
                     started_at=primary.started_at or asked_at,
                     shown=primary.shown,
                     model=primary.model,
-                    provider=self.settings.answer_provider,
+                    provider=run.settings.answer_provider,
                     text="".join(primary.text),
                     produced_chars=primary.produced,
                     finish_reason=primary.finish_reason,
+                    key_fingerprint=primary.key_fingerprint,
                     reason=primary.reason,
                     first_token_at=primary.first_token_at,
                     ended_at=primary.ended_at,
@@ -1129,7 +1164,7 @@ class Session:
         except Exception:
             logger.exception("session %s: could not record ask %s", self.session_id, ask_id)
 
-    def _bridge_was_enough(self, quick: _QuickStage) -> bool:
+    def _bridge_was_enough(self, quick: _QuickStage, run: LlmRuntime) -> bool:
         """True when the pre-answer said it was the whole answer, and is believable.
 
         Five ways the verdict is ignored, every one of them defaulting to running the answer
@@ -1142,7 +1177,7 @@ class Session:
         * ``not clean`` -- the stage failed, stalled, or ran out its own total timeout.
           Whatever is on screen stops mid-sentence, so it is not a complete answer whatever its
           first line claimed before it died;
-        * ``finish_reason == "length"`` -- truncated at MS_ANSWER_QUICK_MAX_TOKENS. The same
+        * ``finish_reason == "length"`` -- truncated at ``answer_quick_max_tokens``. The same
           argument, reached from the provider's own verdict rather than from an exception.
           ``!= "length"`` rather than ``== "stop"``, because several providers never send one
           at all and "silent about why it ended" is not truncation;
@@ -1152,7 +1187,7 @@ class Session:
           It governs whether the verdict is *honoured*, never whether it is asked for.
         """
         return (
-            self.settings.answer_quick_can_finish
+            run.settings.answer_quick_can_finish
             and quick.verdict is True
             and quick.clean
             and quick.finish_reason != "length"
@@ -1251,6 +1286,7 @@ class Session:
         transcript: str,
         primary: _PrimaryStage,
         show: asyncio.Event,
+        run: LlmRuntime,
     ) -> None:
         """Stream the answer proper into ``primary``, and tell nobody about it.
 
@@ -1269,9 +1305,9 @@ class Session:
         Nothing is lost by holding: text produced before the decision stays in
         ``primary.buffer``, and the orchestrator drains it after setting ``show``.
         """
-        engine = self.answer_engine
+        engine = run.answer_engine
         assert engine is not None
-        flush_every = self.settings.answer_delta_flush_ms / 1000
+        flush_every = run.settings.answer_delta_flush_ms / 1000
         last_flush = time.monotonic()
         outcome: dict = {}
 
@@ -1293,7 +1329,7 @@ class Session:
         primary.started_at = datetime.now(UTC)
         primary.model = getattr(engine, "model", None) or engine.description
         try:
-            async with asyncio.timeout(self.settings.answer_total_timeout_s):
+            async with asyncio.timeout(run.settings.answer_total_timeout_s):
                 async for piece in engine.stream(
                     system_prompt=prompt, transcript=transcript, outcome=outcome
                 ):
@@ -1317,6 +1353,7 @@ class Session:
             # The provider's own verdict, so a truncated answer does not look complete.
             primary.reason = outcome.get("finish_reason") or "stop"
             primary.finish_reason = outcome.get("finish_reason")
+            primary.key_fingerprint = outcome.get("key_fingerprint")
             if not primary.produced:
                 # A stream that ends having said nothing is the hardest failure to diagnose
                 # from the outside: the candidate sees "thinking..." and then nothing at all.
@@ -1335,9 +1372,9 @@ class Session:
                         "code": "answer_empty",
                         "message": (
                             "the model returned no answer text. A reasoning model can spend a "
-                            "whole answer thinking: set MS_ANSWER_REASONING_EFFORT=low, clear "
-                            "or raise MS_ANSWER_MAX_TOKENS if you have set one, or pick a "
-                            "different MS_ANSWER_MODEL."
+                            "whole answer thinking: set answer_reasoning_effort=low, clear or "
+                            "raise answer_max_tokens if you have set one, or pick a different "
+                            "answer_model -- all through PATCH /v1/config/llm."
                         ),
                     }
                 )
@@ -1379,6 +1416,7 @@ class Session:
         transcript: str,
         quick: _QuickStage,
         started: asyncio.Event,
+        run: LlmRuntime,
     ) -> None:
         """Stream the pre-answer: the bridge the candidate starts speaking on.
 
@@ -1393,9 +1431,9 @@ class Session:
         rather than a frame, and one that fails safe by staying ``None``. The verdict line
         itself is stripped here and never reaches the client.
         """
-        engine = self.quick_answer_engine
+        engine = run.quick_answer_engine
         assert engine is not None  # only started when there is one
-        flush_every = self.settings.answer_delta_flush_ms / 1000
+        flush_every = run.settings.answer_delta_flush_ms / 1000
         buffer: list[str] = []
         prefix = ""
         decided = False
@@ -1452,11 +1490,11 @@ class Session:
         prompt = compose_quick_system_prompt(system_prompt)
         # The bridge answers the last turn, so it is sent the tail rather than the interview:
         # every character here is paid for in time to first token. See recent_transcript.
-        recent = recent_transcript(transcript, max_chars=self.settings.answer_quick_context_chars)
+        recent = recent_transcript(transcript, max_chars=run.settings.answer_quick_context_chars)
         quick.started_at = datetime.now(UTC)
         quick.model = getattr(engine, "model", None) or engine.description
         try:
-            async with asyncio.timeout(self.settings.answer_quick_total_timeout_s):
+            async with asyncio.timeout(run.settings.answer_quick_total_timeout_s):
                 async for piece in engine.stream(
                     system_prompt=prompt, transcript=recent, outcome=outcome
                 ):
@@ -1467,6 +1505,7 @@ class Session:
                     decide(final=True)
                 await flush()
             quick.finish_reason = outcome.get("finish_reason")
+            quick.key_fingerprint = outcome.get("key_fingerprint")
             # Only here: the one path where the stream ran to its end without raising, which
             # is what makes the verdict believable.
             quick.clean = True
@@ -1475,7 +1514,7 @@ class Session:
                 # same thing properly -- but it is the signal that the cap is too snug, and it
                 # is also why this bridge cannot end the ask however complete it claimed to be.
                 logger.info(
-                    "session %s: pre-answer %s hit MS_ANSWER_QUICK_MAX_TOKENS",
+                    "session %s: pre-answer %s hit answer_quick_max_tokens",
                     self.session_id,
                     ask_id,
                 )
@@ -1496,7 +1535,7 @@ class Session:
                 "session %s: pre-answer %s gave up after %.1fs; the answer is on its own",
                 self.session_id,
                 ask_id,
-                self.settings.answer_quick_total_timeout_s,
+                run.settings.answer_quick_total_timeout_s,
             )
         except AnswerError as exc:
             if not decided:

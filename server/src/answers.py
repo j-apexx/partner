@@ -24,12 +24,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 
+from keypool import KeyPool, Lease, is_key_fault, parse_retry_after
 from transcript import OMISSION_MARKER
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,17 @@ logger = logging.getLogger(__name__)
 #: Providers this engine can drive. Kept here rather than imported from `config` so the
 #: module stays usable (and testable) without a Settings object.
 ANSWER_PROVIDER_NAMES = ("groq", "openrouter", "gemini")
+
+#: Words providers use when a key has run out of credit rather than out of patience. Matched
+#: in the error body of a 429, which is how the OpenAI dialect reports billing exhaustion --
+#: see `_error`, and `_KEY_FAULTS` in keypool.py for what the distinction buys.
+_QUOTA_MARKERS = ("insufficient_quota", "insufficient_balance", "billing", "credit")
+
+
+def _is_quota(detail: str) -> bool:
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _QUOTA_MARKERS)
+
 
 #: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
 #: and how to shape it lives in OUTPUT_CONTRACT below.
@@ -127,7 +139,7 @@ _VERDICT_SCAN_CHARS = 16
 #: And it asks for *less* than the model would volunteer, where the contract above asks for
 #: more. A token cap cannot do that job: the provider cuts the stream wherever the budget runs
 #: out, and mid-sentence is unreadable aloud (see answer_max_tokens in config.py).
-#: MS_ANSWER_QUICK_MAX_TOKENS bounds spend; brevity has to come from the prompt.
+#: answer_quick_max_tokens bounds spend; brevity has to come from the prompt.
 #:
 #: Two modes, because some interview turns need no fuller answer at all -- a greeting, a
 #: courtesy, where the candidate is based. The first line is a *verdict* rather than advice:
@@ -347,9 +359,22 @@ def _normalise_verdict(line: str) -> str:
 class AnswerError(RuntimeError):
     """A failure the candidate should be told about, with a short stable code."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        #: The HTTP status behind it, when there was one, and the provider's `Retry-After` in
+        #: seconds. Carried as fields rather than left in the message because the key pool has
+        #: to classify this failure and cool a key for the right length of time, and parsing
+        #: that back out of English prose is not a thing to build.
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.status = status
+        self.retry_after = retry_after
 
 
 class AnswerEngine(Protocol):
@@ -424,7 +449,11 @@ class OpenAICompatibleAnswerEngine:
     def __init__(
         self,
         *,
-        api_key: str,
+        #: This provider's keys, with their health. A pool rather than a key because one ask
+        #: may try more than one of them, and because both answer stages share the pool for a
+        #: given provider -- a limit the pre-answer ran into is one the answer proper should
+        #: not walk straight back into. See keypool.py.
+        keys: KeyPool,
         base_url: str,
         model: str,
         provider: str = "provider",
@@ -433,15 +462,20 @@ class OpenAICompatibleAnswerEngine:
         connect_timeout_s: float = 5.0,
         stall_timeout_s: float = 10.0,
         retries: int = 1,
+        #: Distinct keys one ask may spend. Separate from `retries` on purpose: that re-sends
+        #: to the *same* key after a transient fault, this moves to another key after a
+        #: key-specific one, and neither substitutes for the other.
+        key_attempts: int = 3,
         reasoning_effort: str = "",
         #: Which setting an operator has to edit when the provider rejects ``model``. Named
         #: rather than hard-coded because two stages each have their own.
-        model_setting: str = "MS_ANSWER_MODEL",
+        model_setting: str = "answer_model",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._reasoning_effort = reasoning_effort
         self._model_setting = model_setting
-        self._api_key = api_key
+        self._keys = keys
+        self._key_attempts = max(1, key_attempts)
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._model = model
         self._provider = provider
@@ -502,27 +536,52 @@ class OpenAICompatibleAnswerEngine:
             body["reasoning_effort"] = self._reasoning_effort
         return body
 
+    def _headers(self, api_key: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
     async def stream(
         self, *, system_prompt: str, transcript: str, outcome: dict | None = None
     ) -> AsyncIterator[str]:
         body = self._body(system_prompt, transcript)
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
         client = await self._client()
 
         emitted = False
         attempt = 0
+        #: Keys already spent on this ask, so a failover never hands back the one that just
+        #: failed, and so the error we give up with can say how many were tried.
+        tried: set[str] = set()
+        lease = self._keys.acquire()
+        if lease is None:
+            # Only reachable if the pool was emptied under a live engine; the factory refuses
+            # to build one with no keys at all.
+            raise AnswerError(
+                "answer_auth", f"no {self._keys.provider} API key is configured any more"
+            )
+
         while True:
+            tried.add(lease.fingerprint)
             try:
-                async with client.stream("POST", self._url, json=body, headers=headers) as response:
+                async with client.stream(
+                    "POST", self._url, json=body, headers=self._headers(lease.key)
+                ) as response:
                     if response.status_code >= 400:
                         # Mandatory before touching .text: reading a streaming response's
                         # body lazily raises ResponseNotRead.
                         await response.aread()
                         raise self._error(response)
+                    # The provider accepted the key. Anything that goes wrong from here is the
+                    # request's fault or the provider's, not this key's, so clear its failure
+                    # count now rather than at the end of a stream we might not reach.
+                    self._keys.report_ok(lease)
+                    if outcome is not None:
+                        # Which key answered, for the record. The fingerprint, never the key --
+                        # and reported here rather than returned, because by the time a caller
+                        # could look there may have been a failover it knows nothing about.
+                        outcome["key_fingerprint"] = lease.fingerprint
                     async for line in response.aiter_lines():
                         text, finish = parse_sse_delta(line)
                         if text:
@@ -544,13 +603,49 @@ class OpenAICompatibleAnswerEngine:
                         self._model,
                     )
                     continue
+                # This key, specifically, is spent: cool it and try the next one. Not a retry
+                # -- it does not spend the retry budget, because the request was fine and the
+                # key was not, which is also why this is checked first.
+                nxt = self._failover(exc, lease, tried=tried, emitted=emitted)
+                if nxt is not None:
+                    lease = nxt
+                    continue
                 # Retry only while nothing has been shown. A silent retry after the candidate
                 # has started reading would rewrite text mid-answer, and a 4xx will not fix
                 # itself however many times we ask.
                 if emitted or attempt >= self._retries or not self._retryable(exc):
-                    raise self._wrap(exc) from exc
+                    raise self._wrap(exc, tried=len(tried)) from exc
                 attempt += 1
                 logger.warning("answer attempt %d failed (%s); retrying once", attempt, exc)
+
+    def _failover(
+        self, exc: BaseException, lease: Lease, *, tried: set[str], emitted: bool
+    ) -> Lease | None:
+        """Cool ``lease`` if it is at fault, and return the next key to try.
+
+        ``None`` means "not a key problem, or nothing left to fail over to" and hands the
+        decision back to the retry budget. The failure is always *recorded* either way, even
+        when this ask has no attempt left to spend on it, so the next ask starts somewhere
+        better than where this one ended.
+        """
+        if not isinstance(exc, AnswerError) or not is_key_fault(exc.code):
+            return None
+        cooled = self._keys.report_failure(
+            lease, exc.code, retry_after=exc.retry_after, detail=str(exc)
+        )
+        if not cooled or emitted or len(tried) >= self._key_attempts:
+            return None
+        nxt = self._keys.acquire(exclude=frozenset(tried))
+        if nxt is None:
+            return None
+        logger.info(
+            "%s key %s failed (%s); failing over to %s",
+            self._provider,
+            lease.fingerprint,
+            exc.code,
+            nxt.fingerprint,
+        )
+        return nxt
 
     @staticmethod
     def _drop_reasoning_effort(exc: BaseException, body: dict) -> bool:
@@ -574,8 +669,17 @@ class OpenAICompatibleAnswerEngine:
             return exc.code == "answer_upstream"
         return isinstance(exc, httpx.TransportError)
 
-    def _wrap(self, exc: BaseException) -> AnswerError:
+    def _wrap(self, exc: BaseException, *, tried: int = 1) -> AnswerError:
         if isinstance(exc, AnswerError):
+            if tried > 1 and is_key_fault(exc.code):
+                # Say that rotation happened and still did not help. Without this the operator
+                # reads "rate limited" and goes looking for the one key they know about.
+                return AnswerError(
+                    exc.code,
+                    f"{exc} -- tried {tried} of {len(self._keys)} {self._provider} keys",
+                    status=exc.status,
+                    retry_after=exc.retry_after,
+                )
             return exc
         if isinstance(exc, httpx.ReadTimeout):
             return AnswerError("answer_stalled", f"{self._provider} stopped sending mid-answer")
@@ -588,20 +692,41 @@ class OpenAICompatibleAnswerEngine:
         detail = self._detail(response)
         logger.debug("answer provider returned %d: %.400s", status, response.text)
         if status in (401, 403):
-            return AnswerError("answer_auth", f"{self._provider} rejected the API key ({status})")
-        if status == 429:
-            retry_after = response.headers.get("Retry-After")
-            suffix = f", retry in {retry_after}s" if retry_after else ""
             return AnswerError(
-                "answer_rate_limited", f"{self._provider} rate limited the request{suffix}"
+                "answer_auth",
+                f"{self._provider} rejected the API key ({status})",
+                status=status,
+            )
+        if status == 402 or (status == 429 and _is_quota(detail)):
+            # Out of credit rather than going too fast, which the key pool has to tell apart:
+            # a rate limit lifts by itself in seconds, a spent account does not, and retrying
+            # it on that cadence for the rest of the interview wastes a request per ask.
+            # Matched off the provider's own wording, narrowly, the same way
+            # `_drop_reasoning_effort` matches its 400.
+            return AnswerError(
+                "answer_quota",
+                f"{self._provider} says this key is out of quota ({detail})",
+                status=status,
+            )
+        if status == 429:
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            suffix = f", retry in {retry_after:.0f}s" if retry_after is not None else ""
+            return AnswerError(
+                "answer_rate_limited",
+                f"{self._provider} rate limited the request{suffix}",
+                status=status,
+                retry_after=retry_after,
             )
         if status in (400, 404):
             return AnswerError(
                 "answer_bad_request",
                 f"{self._provider} rejected model {self._model!r}"
                 f" -- check {self._model_setting} ({detail})",
+                status=status,
             )
-        return AnswerError("answer_upstream", f"{self._provider} returned {status} ({detail})")
+        return AnswerError(
+            "answer_upstream", f"{self._provider} returned {status} ({detail})", status=status
+        )
 
     @staticmethod
     def _detail(response: httpx.Response) -> str:
@@ -620,28 +745,77 @@ class OpenAICompatibleAnswerEngine:
             self._http = None
 
 
+def build_key_pools(
+    settings, *, previous: Mapping[str, KeyPool] | None = None
+) -> dict[str, KeyPool]:
+    """One pool per provider that has keys, to be shared by both answer stages.
+
+    Built here rather than inside each factory because sharing is the point: two engines on the
+    same provider must see one view of which keys are cooling. ``previous`` carries health
+    across a configuration change -- a pool whose keys are unchanged is reused outright, and
+    one whose keys changed inherits the health of every key that survived (see
+    ``KeyPool.adopt``), so editing an unrelated setting cannot send the next ask back at a key
+    that was rate limited a second ago.
+    """
+    pools: dict[str, KeyPool] = {}
+    for provider in ANSWER_PROVIDER_NAMES:
+        keys = settings.provider_api_keys(provider)
+        if not keys:
+            continue
+        pool = KeyPool(
+            provider,
+            keys,
+            rate_limit_cooldown_s=settings.answer_key_rate_limit_cooldown_s,
+            auth_cooldown_s=settings.answer_key_auth_cooldown_s,
+            quota_cooldown_s=settings.answer_key_quota_cooldown_s,
+        )
+        before = (previous or {}).get(provider)
+        if before is not None and before.keys == keys and before.cooldowns == pool.cooldowns:
+            # Nothing about this provider changed, so keep the live pool rather than a copy of
+            # it: the cursor and every cooldown are state, not configuration.
+            pools[provider] = before
+            continue
+        if before is not None:
+            pool.adopt(before)
+        pools[provider] = pool
+    return pools
+
+
 def build_answer_engine(
-    settings, *, transport: httpx.AsyncBaseTransport | None = None
+    settings,
+    *,
+    pools: Mapping[str, KeyPool] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> AnswerEngine | None:
-    """The engine named by ``MS_ANSWER_PROVIDER``, or None when answers are unavailable."""
+    """The engine named by ``answer_provider``, or None when answers are unavailable.
+
+    ``pools`` is the shared key-pool registry. Omitted, a private one is built from
+    ``settings`` -- correct for a single engine, but then the two stages would each cool keys
+    the other knows nothing about, so the server passes one registry to both.
+    """
     return _build_engine(
         transport=transport,
-        setting_prefix="MS_ANSWER",
+        setting_prefix="answer",
         provider=settings.answer_provider,
         config=settings.answer_provider_config(),
+        pools=pools if pools is not None else build_key_pools(settings),
         temperature=settings.answer_temperature,
         max_tokens=settings.answer_max_tokens,
         connect_timeout_s=settings.answer_connect_timeout_s,
         stall_timeout_s=settings.answer_stall_timeout_s,
         retries=settings.answer_retries,
+        key_attempts=settings.answer_key_attempts,
         reasoning_effort=settings.answer_reasoning_effort,
     )
 
 
 def build_quick_answer_engine(
-    settings, *, transport: httpx.AsyncBaseTransport | None = None
+    settings,
+    *,
+    pools: Mapping[str, KeyPool] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> AnswerEngine | None:
-    """The pre-answer engine named by ``MS_ANSWER_QUICK_PROVIDER``, or None when it is off.
+    """The pre-answer engine named by ``answer_quick_provider``, or None when it is off.
 
     A sibling rather than a flag on ``build_answer_engine``: the two stages read disjoint
     settings and name different variables in their errors, so a stage argument threaded
@@ -649,14 +823,16 @@ def build_quick_answer_engine(
     """
     return _build_engine(
         transport=transport,
-        setting_prefix="MS_ANSWER_QUICK",
+        setting_prefix="answer_quick",
         provider=settings.answer_quick_provider,
         config=settings.answer_quick_provider_config(),
+        pools=pools if pools is not None else build_key_pools(settings),
         temperature=settings.answer_quick_temperature,
         max_tokens=settings.answer_quick_max_tokens,
         connect_timeout_s=settings.answer_quick_connect_timeout_s,
         stall_timeout_s=settings.answer_quick_stall_timeout_s,
         retries=settings.answer_quick_retries,
+        key_attempts=settings.answer_quick_key_attempts,
         reasoning_effort=settings.answer_quick_reasoning_effort,
     )
 
@@ -665,12 +841,14 @@ def _build_engine(
     *,
     setting_prefix: str,
     provider: str,
-    config: tuple[str, str | None, str],
+    config: tuple[str, tuple[str, ...], str],
+    pools: Mapping[str, KeyPool],
     temperature: float,
     max_tokens: int | None,
     connect_timeout_s: float,
     stall_timeout_s: float,
     retries: int,
+    key_attempts: int,
     reasoning_effort: str,
     #: Only a test passes this, the same way OpenAICompatibleAnswerEngine takes one: it is
     #: how a factory test can assert on the request a setting actually produces.
@@ -688,22 +866,24 @@ def _build_engine(
     if provider == "off":
         return None
     if provider not in ANSWER_PROVIDER_NAMES:
-        raise ValueError(f"unknown {setting_prefix}_PROVIDER {provider!r}")
+        raise ValueError(f"unknown {setting_prefix}_provider {provider!r}")
 
-    base_url, api_key, model = config
-    if not api_key:
+    base_url, api_keys, model = config
+    pool = pools.get(provider)
+    if not api_keys or pool is None:
         logger.warning(
-            "no API key for %s_PROVIDER=%s -- that stage is off. Set MS_%s_API_KEY, or "
-            "%s_PROVIDER=off to silence this.",
+            "no API key for %s_provider=%s -- that stage is off. Add one with "
+            "POST /v1/config/llm/keys/%s (several keys are rotated over), or set "
+            "%s_provider=off to silence this.",
             setting_prefix,
             provider,
-            provider.upper(),
+            provider,
             setting_prefix,
         )
         return None
 
     return OpenAICompatibleAnswerEngine(
-        api_key=api_key,
+        keys=pool,
         base_url=base_url,
         model=model,
         provider=provider,
@@ -712,6 +892,7 @@ def _build_engine(
         connect_timeout_s=connect_timeout_s,
         stall_timeout_s=stall_timeout_s,
         retries=retries,
+        key_attempts=key_attempts,
         reasoning_effort=reasoning_effort,
         model_setting=f"{setting_prefix}_MODEL",
         transport=transport,

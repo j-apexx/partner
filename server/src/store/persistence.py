@@ -34,6 +34,7 @@ import logging
 import time
 from typing import Protocol
 
+from store.control import NULL_CONTROL, ControlStore
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,12 @@ class SessionRecorder(Protocol):
 
 class Persistence(Protocol):
     """App-scoped persistence: connection pools, background tasks, health."""
+
+    #: The control plane -- accounts, tokens, the stored answer configuration. It lives here
+    #: only because it shares this object's connection pool and its revision check; nothing
+    #: about it is to do with meetings, and it is the one thing in this file whose methods may
+    #: raise. See ``store/control.py``.
+    control: ControlStore
 
     async def start(self) -> None:
         """Open pools and probe. Degrades rather than failing; never raises."""
@@ -156,6 +163,10 @@ class NullPersistence:
     a class rather than ``None``: the call sites stay unconditional, and "persistence is off"
     and "persistence broke at startup" are the same shape to everything downstream.
     """
+
+    #: No database means no admin API and no login -- which is the same statement twice, since
+    #: the one is reachable only through the other.
+    control = NULL_CONTROL
 
     async def start(self) -> None:
         return None

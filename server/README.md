@@ -14,14 +14,37 @@ not exposed.
 ## Endpoints
 
 - `GET /healthz` — `200` once the model is loaded, `503` with `{"status": "loading"}` before.
-  Also reports `captions`, `answers` and `answers_quick`, which are `null` when those are
-  unavailable.
+  Also reports `captions`, `answers`, `answers_quick`, `llm_config` (`db` or `env`) and
+  `answer_keys` (how many provider keys are in rotation and how many are cooling), which are
+  `null` when those are unavailable. No authentication, so no fingerprints and no names.
 - `WS /v1/stream` — the transcription session. See `protocol/README.md` for the frame format.
+
+The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Admin API** below.
+
+- `POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/auth/me`
+- `GET /v1/config/llm` — the answer settings in force, where each came from, and key health
+- `PATCH /v1/config/llm`, `DELETE /v1/config/llm/{field}`, `DELETE /v1/config/llm` — admin only
+- `POST|PUT /v1/config/llm/keys/{provider}`,
+  `DELETE /v1/config/llm/keys/{provider}/{fingerprint}[/cooldown]` — admin only
 
 ## Configuration
 
-Every setting is an environment variable prefixed `MS_` (also read from a `.env` file). The
-ones worth touching:
+Configuration comes from two places, and which place depends on what the setting is.
+
+**The environment** (`MS_`-prefixed, also read from a `.env` file) configures this machine:
+transcription, captions, segmentation, echo, the HTTP bind, the store URLs. Decided before the
+process starts, unchanged while it runs.
+
+**The database** configures how the server answers: everything in `LlmSettings`
+(`src/config.py`) — provider, model, timeouts, token caps, key rotation, `ask_context_chars` —
+and the provider API keys. No `MS_` variable sets any of them; they are written through the
+admin API and take effect on the next ask. `MS_ANSWER_MODEL` or `GROQ_API_KEY` left in a `.env`
+configures nothing, and the server says so at startup rather than leaving you to wonder.
+
+So `MS_DATABASE_URL` is the hinge: without it there is no stored configuration, hence no API
+keys and no answers. Transcription is unaffected and still entirely local.
+
+The environment settings worth touching:
 
 | variable                   | default | notes                                                      |
 | -------------------------- | ------- | ---------------------------------------------------------- |
@@ -40,26 +63,14 @@ ones worth touching:
 | `MS_MAX_UTTERANCE_MS`      | `7000`  | hard cut, bounds latency during a monologue                 |
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
 | `MS_PENDING_PER_SOURCE`    | `3`     | queued utterances before the oldest is dropped (with a warning) |
-| `MS_ANSWER_PROVIDER`       | `groq`  | `groq` / `openrouter` / `gemini` / `off` — see below        |
-| `MS_GROQ_API_KEY`          | unset   | plain `GROQ_API_KEY` works too; no key means answers are off |
-| `MS_ANSWER_MODEL`          | unset   | empty means the provider's default                          |
-| `MS_ANSWER_MAX_TOKENS`     | unset   | omitted from the request, so the model's own ceiling applies; set it only to bound spend |
-| `MS_ANSWER_STALL_TIMEOUT_S`| `25`    | per-read on the stream, so this is the stall detector — and thinking is silence on it |
-| `MS_ANSWER_TOTAL_TIMEOUT_S`| `120`   | wall clock for one answer; a backstop, not a patience budget |
-| `MS_ANSWER_QUICK_PROVIDER` | `groq`  | the ~2s pre-answer; `off` for one answer only — see below   |
-| `MS_ANSWER_QUICK_MODEL`    | unset   | empty means `openai/gpt-oss-20b` on groq                      |
-| `MS_ANSWER_QUICK_MAX_TOKENS`| `384`  | a real cap, unlike the answer's: this stage must stay short  |
-| `MS_ANSWER_QUICK_REASONING_EFFORT`| `low` | the default model reasons; unbounded it thinks instead of answering |
-| `MS_ANSWER_QUICK_TOTAL_TIMEOUT_S`| `3` | also how long the full answer may be held back behind the bridge |
-| `MS_ANSWER_QUICK_CONTEXT_CHARS`| `2000` | how much transcript the bridge is sent, from the end; 0 sends all of it |
-| `MS_ANSWER_QUICK_CAN_FINISH`| `true` | let a bridge that reports it finished cancel the full answer (small talk, single facts) |
-| `MS_DATABASE_URL`          | unset   | `postgresql://…`; unset means nothing is stored — see below  |
+| `MS_DATABASE_URL`          | unset   | `postgresql://…`; also where the answer configuration lives — see below |
 | `MS_REDIS_URL`             | unset   | the live transcript; unset means the client keeps owning it  |
-| `MS_ASK_CONTEXT_CHARS`     | `12000` | transcript sent to the answer proper; takes over from the client's own cap |
 | `MS_TRANSCRIPT_MAX_TURNS`  | `200`   | turns read from the end at ask time, before character trimming |
 | `MS_TRANSCRIPT_READ_TIMEOUT_S` | `0.5` | hard bound on resolving a transcript; falls back to the client's |
 | `MS_TRANSCRIPT_FLUSH_TURNS`| `20`    | snapshot cadence, so a `SIGKILL` costs seconds not a meeting   |
 | `MS_PERSIST_DISCARDED`     | `true`  | record echo-suppressed, filtered and dropped utterances        |
+| `MS_LLM_CONFIG_RELOAD_INTERVAL_S` | `60` | how often the stored answer configuration is re-read; 0 reads it once at startup |
+| `MS_AUTH_TOKEN_TTL_S`      | `43200` | how long a login token lasts; 12 hours is a working day        |
 
 `MS_WHISPER_LOCAL_FILES_ONLY=true` and `MS_WHISPER_DOWNLOAD_ROOT=/path` are available for
 air-gapped or pre-seeded deployments.
@@ -76,6 +87,12 @@ All paths below are under `src/`.
 | `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
 | `captions.py`   | the caption engines: streaming transducer, and the whisper fallback      |
 | `answers.py`    | "what should I say?": SSE decoding, one engine for all three providers, and the two output contracts |
+| `keypool.py`    | several keys per provider: rotation order, per-key cooldown, and the health an operator reads |
+| `llm_config.py` | which answer settings the database may override, and how a stored row becomes a `Settings` |
+| `runtime.py`    | the live configuration: one immutable snapshot per ask, and the engine swap |
+| `auth.py`       | login, bearer tokens, the throttle, and the guards on the admin routes   |
+| `adduser.py`    | creates the accounts that can use the admin API                         |
+| `routes/auth.py`, `routes/config.py` | the admin API                                      |
 | `fetch_models.py` | downloads the streaming caption model                                 |
 | `stabilizer.py` | LocalAgreement-2; needed only by the whisper caption engine              |
 | `session.py`    | one session per connection, holding both sources                        |
@@ -136,14 +153,56 @@ square brackets as style tags, which silently deleted `[p90]` from an answer and
 
 Groq, OpenRouter and Gemini all speak the OpenAI chat-completions dialect, so
 `OpenAICompatibleAnswerEngine` drives all three and the provider is a base URL plus a model
-name. `MS_ANSWER_BASE_URL` overrides the base URL, for an OpenAI-compatible proxy or a local
-stand-in during testing.
+name. The `answer_base_url` setting overrides the base URL, for an OpenAI-compatible proxy or a
+local stand-in during testing.
+
+### Key rotation
+
+A provider takes **several** keys, added one at a time:
+
+```bash
+curl -sX POST localhost:8000/v1/config/llm/keys/groq -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"key":"gsk_..."}'
+```
+
+One key was a single point of failure on the one path a candidate is watching — a free-tier key
+has a per-key rate limit, and a 429 is not retryable on the key that just hit it, so the ask
+simply failed.
+
+Two mechanisms, and the difference between them is the design (see `keypool.py`):
+
+**Rotation** hands out the keys round-robin, one per ask. It is preventative — spreading asks is
+what keeps a per-key limit at a distance — and it is free: every key talks to the same host
+through the same connection pool, so rotating never costs a TLS handshake.
+
+**Failover** happens inside a single ask. A 429, a 401/403 or an exhausted quota is the *key's*
+fault, so that key is put on a cooldown and the ask is retried on the next one, up to
+`answer_key_attempts` keys. This is a separate budget from `answer_retries`, which re-sends to
+the *same* key after a transient fault — which is why failover still works for the bridge,
+where retries are deliberately 0.
+
+Cooldowns differ by what the failure means: a 429 lifts by itself
+(`answer_key_rate_limit_cooldown_s`, 20s, or whatever `Retry-After` asked for), while a rejected
+key (300s) or a spent account (900s) needs a human and is logged as a warning. Anything that is *not* the key's fault — a 5xx, a wrong model name,
+a stall — cools nothing, because it would fail identically on every key and cooling one would
+throw away a working key for nothing.
+
+Both stages share one pool per provider, so a limit the bridge ran into is one the answer proper
+does not walk straight back into. When every key is cooling the pool still hands back the one
+whose cooldown expires soonest rather than refusing: a cooldown is a guess built from one failed
+request, and spending a request to find out it was wrong beats going silent mid-interview. When
+rotation has been tried and still failed, the error says so (`tried 3 of 4 groq keys`), so
+nobody goes hunting for the one bad key.
+
+`/healthz` reports `answer_keys` as counts per provider — `{"groq": {"ok": 2, "cooling": 1}}` —
+and deliberately no fingerprints: that endpoint takes no credentials, and the list of keys is an
+inventory of somebody's provider accounts.
 
 ### Two stages, sometimes one
 
 A good answer takes about five seconds to be worth reading, and the candidate has to start
 talking within two. So each ask fires **two** requests in parallel: a small, fast *pre-answer*
-(`MS_ANSWER_QUICK_*`, groq by default) and the answer proper. The pre-answer's two or three
+(`answer_quick_*`, groq by default) and the answer proper. The pre-answer's two or three
 sentences are a bridge to start speaking from; the answer streams in underneath it.
 
 Each stage composes its own contract from the *same* client role prompt —
@@ -151,13 +210,13 @@ Each stage composes its own contract from the *same* client role prompt —
 inverts two of `OUTPUT_CONTRACT`'s decisions on purpose: it names a length, and it asks for
 less than the model would volunteer. A token cap cannot do that job, because the provider cuts
 the stream wherever the budget runs out and mid-sentence is unreadable aloud —
-`MS_ANSWER_QUICK_MAX_TOKENS` bounds spend, and the prompt is what keeps the bridge short. The
+`answer_quick_max_tokens` bounds spend, and the prompt is what keeps the bridge short. The
 bridge is also forbidden from promising what comes next: whatever it says has been spoken by
 the time the full answer exists, so it must not commit the candidate to a shape that answer
 never agreed to.
 
 The bridge is also sent **less**: `recent_transcript` trims the client's transcript to
-`MS_ANSWER_QUICK_CONTEXT_CHARS` from the end, whole turns at a time. It is answering the last
+`answer_quick_context_chars` from the end, whole turns at a time. It is answering the last
 turn, so every character beyond that is paid for in time to first token — while the answer
 proper, which reasons over the interview, still gets all of it.
 
@@ -165,7 +224,7 @@ Each delta is tagged `stage: "quick"` or `stage: "primary"` (absent means `prima
 stages never interleave: the answer's deltas are **held** until the pre-answer stage is
 finished, so the candidate reads one region top to bottom instead of watching two answers
 race. Holding costs the answer nothing — its request was in flight the whole time — and is
-bounded by `MS_ANSWER_QUICK_TOTAL_TIMEOUT_S`, which is therefore a display deadline as much as
+bounded by `answer_quick_total_timeout_s`, which is therefore a display deadline as much as
 a request one.
 
 **Sometimes the bridge is the whole answer.** Its first line is a verdict — `COMPLETE` or
@@ -177,7 +236,7 @@ dropped was never on screen, and the verdict is always known before the hold ope
 is asymmetric — a hard question wrongly called `COMPLETE` leaves the candidate with two
 sentences and nothing behind them — so the bar in the contract is high, the verdict is
 disbelieved unless the bridge finished cleanly and actually said something
-(`Session._bridge_was_enough`), and `MS_ANSWER_QUICK_CAN_FINISH=false` turns it off entirely.
+(`Session._bridge_was_enough`), and `answer_quick_can_finish=false` turns it off entirely.
 `answer_end` says `quick_only: true` so the client can tell the candidate nothing more is
 coming. An abandoned answer is still billed for the tokens it generated before the cancel.
 
@@ -194,7 +253,7 @@ Four things in `session.py` are load-bearing:
   **drops** when the outbound queue is full. That is right for disposable captions and wrong
   for an answer, where a lost delta silently mangles the middle of a sentence someone is about
   to read out loud;
-- deltas are coalesced on a `MS_ANSWER_DELTA_FLUSH_MS` window. Providers emit a chunk per
+- deltas are coalesced on a `answer_delta_flush_ms` window. Providers emit a chunk per
   token, and one WebSocket frame each would swamp that same queue;
 - that same coalescing buffer doubles as the hold buffer, and the gate on it is an explicit
   `show` event set **only by the orchestrator, after it has decided**. Not the pre-answer's
@@ -215,8 +274,8 @@ whose "thinking" indicator never clears is the worst failure this feature can ha
 invariant with a test rather than a hope. The pre-answer stage never contributes one.
 
 Hosted model ids are retired on short notice. A dead one returns 404, which is reported as
-`answer_bad_request` naming the setting for the stage that used it — `MS_ANSWER_MODEL` or
-`MS_ANSWER_QUICK_MODEL`.
+`answer_bad_request` naming the setting for the stage that used it — `answer_model` or
+`answer_quick_model`.
 
 ## Persistence
 
@@ -297,7 +356,7 @@ Three things are recorded that the pipeline used to destroy, and they are the re
   audio was never transcribed — but the hole it leaves in the transcript was otherwise invisible.
 - **the abandoned answer** — `answer_stages.shown = false`. When a pre-answer's `COMPLETE`
   verdict cancels the answer proper, that answer was already partly generated and already
-  billed. Storing it is the only way to find out whether `MS_ANSWER_QUICK_CAN_FINISH` is making
+  billed. Storing it is the only way to find out whether `answer_quick_can_finish` is making
   good calls, by reading the bridge next to the essay it replaced.
 - **the quick stage's hidden fields** — `verdict`, `clean`, `received_chars` — and
   `first_token_at` on both stages, which turns every hand-measured latency claim in `config.py`
@@ -334,10 +393,93 @@ acceptable the moment `meetings.user_id` is actually populated: the key then has
 `(user_id, client_session_id)`, with `user_id` `NOT NULL`, since Postgres treats NULLs as
 distinct in a unique index. There is a migration attached to that decision.
 
-The `users` table ships with the schema but nothing authenticates yet. It stores
-`password_hash` (argon2id) and has no `password` column; `passwords.py` notes that both hashing
-functions must move to a thread when a login flow arrives, since argon2 is 50-100 ms of CPU on
-the loop that also runs the audio path.
+The `users` table now does authenticate — for the admin API below, not for the WebSocket, which
+is still identified by nothing but the `session_id` in its hello. So the warning above stands
+unchanged, and is one step closer to mattering.
+
+## Admin API
+
+`MS_DATABASE_URL` is where the answer settings and the provider keys live, and this API is how
+they are changed. A change takes effect on the **next ask** — no restart, and no reconnect for a
+meeting that is already running; an ask already in flight finishes under the configuration it
+started with.
+
+Until a key is stored, the ask key does nothing: `/healthz` reports `"answers": null` and
+`"llm_config": "defaults"`, and an ask is refused with `answer_unavailable`. That is the price
+of one source of truth, and it is the first thing to set up on a new deployment.
+
+Three steps to turn it on:
+
+```bash
+export MS_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support
+uv run alembic -c server/alembic.ini upgrade head
+uv run python server/src/adduser.py --email you@example.com --name You --role admin
+```
+
+Then:
+
+```bash
+TOKEN=$(curl -s -X POST localhost:8000/v1/auth/login -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"..."}' | jq -r .token)
+curl -s localhost:8000/v1/config/llm -H "authorization: Bearer $TOKEN" | jq '.effective, .sources, .keys'
+curl -sX PATCH localhost:8000/v1/config/llm -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"answer_model":"openai/gpt-oss-20b"}' | jq '.engines, .warnings'
+```
+
+**The row stores an override map, not a configuration.** A field absent from it takes the
+default in `LlmSettings`, so changing one setting changes one setting, and
+`DELETE /v1/config/llm/answer_model` restores exactly the default. That is also why `null` is
+never the "unset" marker: it is a real value for `answer_max_tokens`. `GET /v1/config/llm`
+reports each field as `db` or `default`.
+
+**Only the answer settings are editable** — every field of `LlmSettings`. Whisper, captions,
+VAD, echo, the bind address and the store URLs belong to the environment and are *refused* with
+a 422 that says so, rather than accepted and ignored.
+
+**Keys are write-only and addressed by fingerprint.** `GET` returns
+`{"fingerprint": "ab12cd34", "state": "rate_limited", "cooling_for_s": 12.4, ...}` and never key
+material, so there are separate routes to add one, replace the list, or delete the one that
+keeps 401ing — a GET-edit-PUT round trip would otherwise store the redaction token as somebody's
+API key. Adding a key to a provider whose keys came from the environment keeps those keys in
+rotation (the response says the `MS_*` variable is no longer the authority), because silently
+dropping a working key mid-interview is the worse surprise by far.
+`DELETE .../{fingerprint}/cooldown` puts a cooling key back now, for when the billing is fixed.
+Adding a key adds it to the list already in rotation rather than replacing it, so an existing
+key is never dropped by a command that reads like "add".
+
+**Keys are stored in plaintext**, in their own column so that exactly one column in the schema
+is a credential: one to keep out of a log line, one to deny a reporting role, one to think about
+before a dump leaves the building. The database, its backups, `pg_dump` output and any logical
+replication stream carry live provider keys, and since the environment is no longer a source
+there is no longer an option that avoids that — encrypting the column (a key from the
+environment, `cryptography`) is the change to make if it matters.
+
+**Reading needs an account, writing needs `role = 'admin'`.** Tokens are opaque, only their
+SHA-256 is stored, and logout revokes. `POST /v1/auth/login` is throttled per (email, peer) and
+caps concurrent hashing, because argon2 is 50-100 ms of CPU by design and an unauthenticated
+endpoint that burns a core per request is a denial of service against *transcription*, not just
+against an account.
+
+**Changes this server did not make are picked up too.** The row is re-read every
+`MS_LLM_CONFIG_RELOAD_INTERVAL_S` (60s; 0 turns it off), so a row edited in `psql`, restored
+from a backup, or written by a second deployment against the same database takes effect without
+a restart — measured at under five seconds with the interval at five. A write through this
+server's own API still applies immediately and does not wait for the tick.
+
+An unchanged row costs one indexed `SELECT` and nothing else: no log line, no revision, no
+engine rebuilt, and in particular no key pool rebuilt — that last one is what would otherwise
+forget which keys are cooling and send the next ask straight back at a rate-limited one. A
+*failed* read is not an empty configuration either: a database hiccup leaves the running
+configuration alone, because the alternative is answers stopping mid-interview over a dropped
+connection. An empty read from a healthy store is honoured, so `DELETE FROM llm_config` works
+as an out-of-band reset.
+
+Two limits worth knowing. If Postgres is unreachable or unmigrated at startup the server begins
+on the defaults — no keys, so no answers — and the log says exactly that; the reload loop then
+recovers it on a later tick, but a store that was *unusable* (`needs_migration`) stays that way
+until a restart, because that half is decided once when the pools open. And the throttle and the
+key health are per process, which is exact today because the server is always a single worker
+(above) and would need revisiting if that ever changed.
 
 ## Things that look like details but are not
 

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
+import uuid
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
 
 from meeting_protocol import SAMPLE_RATE
+from passwords import hash_password
+from store.control import NULL_CONTROL, Account, Credentials, StoredLlmConfig
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 from transcriber import TranscriptResult, TranscriptSegment
 from transcript import Turn, render_transcript
@@ -285,8 +290,12 @@ class FakeRecorder:
 class FakePersistence:
     """Hands out one `FakeRecorder`, so a test can inspect it afterwards."""
 
-    def __init__(self, recorder=None, **recorder_kwargs) -> None:
+    def __init__(self, recorder=None, control=None, **recorder_kwargs) -> None:
         self.recorder = recorder if recorder is not None else FakeRecorder(**recorder_kwargs)
+        # No control plane unless a test asks for one: a store configured for transcripts says
+        # nothing about whether the admin API is usable, and `NULL_CONTROL` is what a server
+        # with no database carries.
+        self.control = control if control is not None else NULL_CONTROL
         self.started = False
 
     async def start(self) -> None:
@@ -301,6 +310,118 @@ class FakePersistence:
 
     def status(self) -> dict:
         return {"database": "ok", "transcript_store": "ok"}
+
+
+#: One password for every fake account. Hashed once and cached, because argon2 at its default
+#: parameters is 50-100ms of deliberate CPU and these tests would otherwise pay it per case.
+FAKE_PASSWORD = "correct-horse-battery-staple"
+
+
+@functools.cache
+def fake_password_hash() -> str:
+    return hash_password(FAKE_PASSWORD)
+
+
+def fake_accounts() -> dict[str, Credentials]:
+    """One admin and one ordinary user, which is what the authorisation tests need."""
+    return {
+        account.email: Credentials(account=account, password_hash=fake_password_hash())
+        for account in (
+            Account(id=uuid.uuid4(), email="admin@example.com", name="Admin", role="admin"),
+            Account(id=uuid.uuid4(), email="viewer@example.com", name="Viewer", role="user"),
+        )
+    }
+
+
+class FakeControlStore:
+    """An in-memory `ControlStore`, so the admin API can be tested without Postgres.
+
+    Deliberately not a mock: the merge semantics (patch merges, delete drops, keys replace
+    wholesale) are the contract `control_db.py` implements in SQL, and reimplementing them here
+    in four lines is what lets the route tests assert on behaviour rather than on calls.
+    """
+
+    available = True
+    unavailable_reason = None
+
+    def __init__(self, overrides=None, api_keys=None, accounts=None) -> None:
+        self.overrides = dict(overrides or {})
+        self.api_keys = dict(api_keys or {})
+        self.accounts = accounts if accounts is not None else fake_accounts()
+        self.written = overrides is not None or api_keys is not None
+        self.updated_at: datetime | None = None
+        self.updated_by: str | None = None
+        self.tokens: dict[str, tuple[uuid.UUID, datetime]] = {}
+        self.rehashed: dict[uuid.UUID, str] = {}
+
+    def _touch(self, by) -> None:
+        self.written = True
+        self.updated_at = datetime.now(UTC)
+        found = [c.account.email for c in self.accounts.values() if c.account.id == by]
+        self.updated_by = found[0] if found else None
+
+    def _stored(self) -> StoredLlmConfig:
+        return StoredLlmConfig(
+            overrides=dict(self.overrides),
+            api_keys=dict(self.api_keys),
+            updated_at=self.updated_at,
+            updated_by=self.updated_by,
+        )
+
+    async def load_llm_config(self):
+        return self._stored() if self.written else None
+
+    async def patch_llm_config(self, overrides, *, by, now=None):
+        self.overrides.update(overrides)
+        self._touch(by)
+        return self._stored()
+
+    async def clear_llm_overrides(self, fields=None, *, by, now=None):
+        if fields is None:
+            self.overrides.clear()
+            self.api_keys.clear()
+        else:
+            for field in fields:
+                self.overrides.pop(field, None)
+                self.api_keys.pop(field, None)
+        self._touch(by)
+        return self._stored()
+
+    async def set_provider_keys(self, field_name, keys, *, by, now=None):
+        self.api_keys[field_name] = list(keys)
+        self._touch(by)
+        return self._stored()
+
+    async def credentials_for(self, email):
+        return self.accounts.get(email.strip().lower())
+
+    async def store_password_hash(self, user_id, password_hash) -> None:
+        self.rehashed[user_id] = password_hash
+
+    async def issue_token(self, user_id, *, token_hash, expires_at, now=None) -> None:
+        self.tokens[token_hash] = (user_id, expires_at)
+
+    async def account_for_token(self, token_hash, *, now=None):
+        entry = self.tokens.get(token_hash)
+        if entry is None:
+            return None
+        user_id, expires_at = entry
+        if expires_at <= (now or datetime.now(UTC)):
+            return None
+        for credentials in self.accounts.values():
+            if credentials.account.id == user_id:
+                return credentials.account
+        return None
+
+    async def revoke_token(self, token_hash) -> None:
+        self.tokens.pop(token_hash, None)
+
+    async def prune_expired_tokens(self, *, now=None) -> int:
+        now = now or datetime.now(UTC)
+        stale = [h for h, (_, expires_at) in self.tokens.items() if expires_at <= now]
+        for token_hash in stale:
+            del self.tokens[token_hash]
+        return len(stale)
 
 
 class BoomRecorder(FakeRecorder):

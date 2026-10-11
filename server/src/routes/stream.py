@@ -91,6 +91,8 @@ async def stream(ws: WebSocket) -> None:
             return
 
     settings = state.settings
+    #: For the `ready` frame below only. The session takes the holder, not this snapshot.
+    run = state.llm.current()
     # Opened before the session and closed after it, by this route: the recorder outlives
     # `Session.close()` on purpose, because that cancels the session's own tasks before the
     # drain loop has produced the meeting's last finals -- and those are exactly the turns the
@@ -107,8 +109,9 @@ async def stream(ws: WebSocket) -> None:
         settings=settings,
         transcriber=state.transcriber,
         caption_engine=state.caption_engine,
-        answer_engine=state.answer_engine,
-        quick_answer_engine=state.quick_answer_engine,
+        # The holder rather than the engines: the answer configuration can be changed while
+        # this meeting is connected, and the session reads it per ask.
+        llm=state.llm,
         sources=sources,
         recorder=recorder,
     )
@@ -130,13 +133,13 @@ async def stream(ws: WebSocket) -> None:
             "captions": (
                 state.caption_engine.description if state.caption_engine is not None else None
             ),
-            "answers": (
-                state.answer_engine.description if state.answer_engine is not None else None
-            ),
+            # What this connection would answer with *right now*. A later configuration change
+            # takes effect on the next ask without a reconnect, so a client that shows these
+            # in a status line can be out of date -- which beats either of the alternatives:
+            # a reconnect to pick up a setting, or no capability flag at all.
+            "answers": (run.answer_engine.description if run.answer_engine is not None else None),
             "answers_quick": (
-                state.quick_answer_engine.description
-                if state.quick_answer_engine is not None
-                else None
+                run.quick_answer_engine.description if run.quick_answer_engine is not None else None
             ),
             # Which end is the authority on the transcript for this connection. A capability
             # flag rather than something the client can infer: from the outside, "the server

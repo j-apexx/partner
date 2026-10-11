@@ -1,20 +1,21 @@
 """Password hashing for the ``users`` table.
 
-There is no login flow yet -- nothing in the protocol carries a user identifier and
-``meetings.user_id`` is nullable -- so this module exists to make sure the *storage* side is
-right from the first migration. A schema with a plaintext password column is the kind of thing
-that survives for years, and the table is being created now.
+Used by the login flow in ``auth.py``, which guards the admin API, and by ``adduser.py``, which
+creates the accounts it lets in. Nothing on the audio path touches this.
 
 argon2id at the library's defaults. Its encoded hash is self-describing
 (``$argon2id$v=19$m=...``), which is why there is no ``password_algo`` column: the parameters
 travel with the hash, so raising them later leaves old hashes verifiable, and a bcrypt
 (``$2b$``) hash would be recognised by its own prefix if one ever arrived from elsewhere.
 
-**When the login flow arrives, both of these must move off the event loop.** Argon2id at
-default parameters is 50-100ms of deliberate CPU burn, and this is a single-process server with
-a real-time audio path on the same loop: one login would stall transcription and the caption
-decoder for every live session. Wrap them in ``asyncio.to_thread`` at the call site -- the same
-reasoning that puts whisper in a thread pool (see ``transcriber.py``).
+**Neither of these may be called on the event loop.** Argon2id at default parameters is
+50-100ms of deliberate CPU burn, and this is a single-process server with a real-time audio
+path on the same loop: one login would stall transcription and the caption decoder for every
+live session. ``auth.login`` wraps both in ``asyncio.to_thread`` -- the same reasoning that puts
+whisper in a thread pool (see ``transcriber.py``) -- and bounds how many can run at once,
+because an unauthenticated endpoint that burns a core per request is a denial of service
+against transcription. ``adduser.py`` calls ``hash_password`` directly, which is fine: it is a
+one-shot CLI with no loop to stall.
 """
 
 from __future__ import annotations
