@@ -1,9 +1,20 @@
 """The interview so far, as text for a language model.
 
-The client accumulates this rather than the server. It receives every final and every
-partial anyway, so the transcript it builds is exactly what the candidate can see on screen
--- which makes a bad answer debuggable -- and it survives a reconnect, where the server would
-build a fresh session and lose the interview context at the worst possible moment.
+This used to be the only transcript there was. A server with a transcript store now keeps its
+own, keyed by the ``session_id`` this client mints once per process, and says so in ``ready``
+as ``transcript_owner`` -- so the buffer here has been *demoted* rather than replaced, and it
+still has three jobs:
+
+1. the model for what is on screen, which is what the renderer draws from;
+2. the answer to "has anything been said yet?", checked on the ask hotkey before bothering the
+   server -- still correct even when the server owns the transcript, because ``session_id`` is
+   minted once per *process*, so this buffer is never emptier than the server's;
+3. the fallback sent with an ``ask`` when the server has no transcript of its own: an older
+   server, or one whose store is unreachable.
+
+The third is why deleting it would be wrong even though the server usually wins. Dropping it
+would break a *new* client against an *old* server, which is the mirror image of the
+compatibility the optional ``Ask.transcript`` field exists to preserve.
 
 The live partial matters more than it looks. VAD hangover is 600ms and whisper-small takes
 several seconds, so a question's accurate final lands ~4s after the interviewer stops

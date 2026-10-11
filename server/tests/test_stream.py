@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
-from conftest import FakeAnswerEngine, FakeCaptionEngine, FakeTranscriber, silence, speech
+from conftest import (
+    BoomRecorder,
+    FakeAnswerEngine,
+    FakeCaptionEngine,
+    FakePersistence,
+    FakeTranscriber,
+    HangingRecorder,
+    silence,
+    speech,
+)
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -45,6 +56,7 @@ def make_client(
     caption_engine=None,
     answer_engine=None,
     quick_answer_engine=None,
+    persistence=None,
     **overrides,
 ) -> TestClient:
     # `_env_file=None`: Settings otherwise reads `.env` from the working directory, so a
@@ -56,6 +68,10 @@ def make_client(
         caption_engine=caption_engine,
         answer_engine=answer_engine,
         quick_answer_engine=quick_answer_engine,
+        # Left as None by almost every test in this file, which is the point: with no store
+        # configured the server must behave exactly as it did before persistence existed, and
+        # every assertion here is the regression gate for that.
+        persistence=persistence,
     )
     return TestClient(app)
 
@@ -625,20 +641,30 @@ def test_an_ask_with_no_usable_id_is_warned_about(payload):
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "code"),
     [
-        {"type": "ask", "ask_id": "a1", "transcript": "t"},  # no prompt
-        {"type": "ask", "ask_id": "a1", "system_prompt": "p"},  # no transcript
-        {"type": "ask", "ask_id": "a1", "system_prompt": "p", "transcript": "   "},
+        # No prompt: still malformed, and still caught synchronously in `on_ask`.
+        ({"type": "ask", "ask_id": "a1", "transcript": "t"}, "bad_ask"),
+        # No transcript, or a blank one, is no longer malformed -- the field is an optional
+        # fallback now, and a client told the server owns the transcript stops sending it. So
+        # these are refused one step later, by `_run_ask`, once it knows that neither the
+        # server nor the client has anything to answer from.
+        ({"type": "ask", "ask_id": "a1", "system_prompt": "p"}, "no_transcript"),
+        (
+            {"type": "ask", "ask_id": "a1", "system_prompt": "p", "transcript": "   "},
+            "no_transcript",
+        ),
     ],
 )
-def test_a_malformed_ask_is_rejected_but_still_ends(payload):
+def test_a_malformed_ask_is_rejected_but_still_ends(payload, code):
+    """Whichever gate refuses it, the invariant is the same: one warning, one answer_end, and
+    no provider request."""
     engine = FakeAnswerEngine()
     with make_client(answer_engine=engine) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
             ws.send_json(payload)
-            assert next_of(ws, "warning")["code"] == "bad_ask"
+            assert next_of(ws, "warning")["code"] == code
             assert next_of(ws, "answer_end")["reason"] == "error"
     assert engine.calls == []
 
@@ -1195,3 +1221,226 @@ def test_flushing_an_unknown_source_does_not_kill_the_session():
             ws.send_json({"type": "flush", "source": 99})
             send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
             assert next_of(ws, "final")["text"] == "survived"
+
+
+# ------------------------------------------------------------------ persistence, turned off
+
+# The rest of this file runs with no store configured, so these pin down what that means.
+# Everything about the *recording* path is tested in test_persistence.py and the store's own
+# tests; what matters here is that an unconfigured server is indistinguishable from the one
+# that existed before persistence did.
+
+
+def test_an_unconfigured_server_says_the_client_owns_the_transcript():
+    """The client needs to know before it decides whether to keep sending one, and it cannot
+    infer it: "kept nothing" and "kept it and will use it" look identical from outside."""
+    with make_client() as client, client.websocket_connect("/v1/stream") as ws:
+        ready = hello(ws)
+        assert ready["transcript_owner"] == "client"
+        ws.send_json({"type": "bye"})
+
+
+def test_healthz_reports_both_stores_as_unavailable():
+    """`null`, the same convention as `captions` and `answers` -- and readiness does not
+    depend on either, so a server with no database is still green."""
+    with make_client() as client:
+        body = client.get("/healthz").json()
+        assert body["status"] == "ok"
+        assert body["database"] is None
+        assert body["transcript_store"] is None
+
+
+def test_an_ask_is_still_answered_from_the_clients_transcript():
+    """The fallback path, which is what every existing client uses."""
+    engine = FakeAnswerEngine(pieces=["fine"])
+    with make_client(answer_engine=engine) as client, client.websocket_connect("/v1/stream") as ws:
+        hello(ws)
+        ws.send_json(
+            {
+                "type": "ask",
+                "ask_id": "a1",
+                "system_prompt": "you are a candidate",
+                "transcript": "They: what is a VPC?",
+            }
+        )
+        assert next_of(ws, "answer_start")["ask_id"] == "a1"
+        assert next_of(ws, "answer_end")["reason"] == "stop"
+        # The transcript the client sent is the transcript that was answered.
+        assert "what is a VPC?" in engine.calls[0][1]
+
+
+def test_a_repeat_hello_for_a_different_session_id_is_ignored(caplog):
+    """It now selects which meeting's transcript a connection appends to, so honouring a change
+    mid-socket would splice two interviews together."""
+    with make_client() as client, client.websocket_connect("/v1/stream") as ws:
+        hello(ws)
+        with caplog.at_level(logging.WARNING):
+            ws.send_json({"type": "hello", "session_id": "someone-else", "sample_rate": 16000})
+            # Round-trip something to be sure the control frame was processed.
+            ws.send_json({"type": "flush"})
+            ws.send_json({"type": "bye"})
+    assert "different session_id" in caplog.text
+
+
+# ------------------------------------------------------------------ persistence, turned on
+
+# A fake store rather than a real one: what matters here is what the *server* does with a
+# transcript it owns, and the interesting cases -- empty, broken, hanging -- are inconvenient
+# to arrange with a real database. The store's own behaviour is covered against real
+# PostgreSQL and Redis in test_store_integration.py.
+
+
+def test_a_server_with_a_store_says_it_owns_the_transcript():
+    with make_client(persistence=FakePersistence()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["transcript_owner"] == "server"
+            ws.send_json({"type": "bye"})
+
+
+def test_an_ask_with_no_transcript_is_answered_from_the_recorded_finals():
+    """The point of the whole change: the client need not send a transcript at all."""
+    engine = FakeAnswerEngine(pieces=["say this"])
+    persistence = FakePersistence(
+        turns=[(SOURCE_SPEAKER, "What is a VPC?"), (SOURCE_MIC, "A virtual network.")]
+    )
+    with make_client(answer_engine=engine, persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            # No `transcript` key whatsoever.
+            ws.send_json({"type": "ask", "ask_id": "a1", "system_prompt": "p"})
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.calls[0][1] == "They: What is a VPC?\nYou: A virtual network."
+
+
+def test_the_servers_transcript_beats_one_the_client_sent():
+    engine = FakeAnswerEngine(pieces=["ok"])
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "what the server heard")])
+    with make_client(answer_engine=engine, persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, transcript="They: what the client sent")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert "what the server heard" in engine.calls[0][1]
+    assert "client sent" not in engine.calls[0][1]
+
+
+def test_an_empty_store_falls_back_to_the_clients_transcript():
+    """Every meeting starts here, and a store that has never seen this session stays here."""
+    engine = FakeAnswerEngine(pieces=["ok"])
+    persistence = FakePersistence(turns=[])
+    with make_client(answer_engine=engine, persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, transcript="They: only the client has this")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.calls[0][1] == "They: only the client has this"
+    assert persistence.recorder.asks[0].transcript.source == "client"
+
+
+def test_a_broken_store_costs_durability_and_nothing_else():
+    """The degradation test with teeth. Every recorder method raises, and the session must
+    still transcribe, still caption, and still answer -- from the client's fallback."""
+    engine = FakeAnswerEngine(pieces=["still works"])
+    persistence = FakePersistence(recorder=BoomRecorder())
+    with make_client(
+        answer_engine=engine,
+        caption_engine=FakeCaptionEngine(texts=["half a sent"]),
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            send_audio(ws, SOURCE_SPEAKER, speech(400) + silence(400))
+            assert next_of(ws, "final")["text"]
+            ask(ws, transcript="They: a question")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.calls[0][1] == "They: a question"
+
+
+def test_a_hanging_store_does_not_hang_the_ask():
+    """`resolve_transcript` sleeping forever must cost `MS_TRANSCRIPT_READ_TIMEOUT_S` at most,
+    because that wait sits in the seconds the candidate has to start speaking."""
+    engine = FakeAnswerEngine(pieces=["fallback answer"])
+    persistence = FakePersistence(recorder=HangingRecorder())
+    with make_client(
+        answer_engine=engine, persistence=persistence, transcript_read_timeout_s=0.05
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, transcript="They: a question")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.calls[0][1] == "They: a question"
+
+
+def test_finals_are_recorded_in_the_order_they_were_sent():
+    """Stored order has to be wire order, which is why the append sits next to the send."""
+    persistence = FakePersistence(turns=[])
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            send_audio(ws, SOURCE_SPEAKER, speech(400) + silence(400))
+            first = next_of(ws, "final")["text"]
+            send_audio(ws, SOURCE_MIC, speech(400, f0=160) + silence(400))
+            second = next_of(ws, "final")["text"]
+    assert [text for _, text in persistence.recorder.appended] == [first, second]
+
+
+def test_an_overload_drop_is_recorded_even_though_it_has_no_text():
+    """The gap it leaves is otherwise invisible, and it is the one thing that makes "the model
+    answered the wrong question" diagnosable afterwards.
+
+    Same shape as `test_overload_is_reported_rather_than_silently_dropped` above, including
+    advancing `index`: without that the sample timeline restarts on every frame, no utterance
+    ever closes, and the test waits out `idle_flush_ms` instead of overflowing anything.
+    """
+    persistence = FakePersistence(turns=[])
+    slow = FakeTranscriber(delay=0.4)
+    with make_client(slow, persistence=persistence, pending_per_source=1) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            index = 0
+            for _ in range(8):
+                index = send_audio(ws, SOURCE_MIC, speech(400) + silence(400), start=index)
+            assert next_of(ws, "warning")["code"] == "overload"
+
+    overloads = [r for r in persistence.recorder.discarded if r.kind == "overload"]
+    assert overloads, "an utterance dropped under load left no record"
+    # No text, because the audio was never transcribed -- but the timing is known, which is
+    # what locates the hole in the transcript.
+    assert overloads[0].text is None
+    assert overloads[0].end >= overloads[0].start
+
+
+def test_an_ask_is_recorded_with_its_stages():
+    engine = FakeAnswerEngine(pieces=["the answer"])
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "a question")])
+    with make_client(answer_engine=engine, persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    record = persistence.recorder.asks[0]
+    assert record.ask_id == "a1"
+    assert record.end_reason == "stop"
+    assert record.transcript.source == "server"
+    primary = next(s for s in record.stages if s.stage == "primary")
+    assert primary.shown is True
+    assert primary.text == "the answer"
+    # The latency number every claim in config.py rests on.
+    assert primary.first_token_at is not None
+
+
+def test_the_recorder_is_closed_with_how_the_connection_ended():
+    persistence = FakePersistence(turns=[])
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ws.send_json({"type": "bye"})
+    assert persistence.recorder.closed == "bye"
+    assert persistence.recorder.primed is True
+
+
+def test_healthz_reports_the_stores_when_they_are_configured():
+    with make_client(persistence=FakePersistence()) as client:
+        body = client.get("/healthz").json()
+        assert body["database"] == "ok"
+        assert body["transcript_store"] == "ok"

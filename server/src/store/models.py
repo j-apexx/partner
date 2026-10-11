@@ -1,0 +1,461 @@
+"""The durable schema. One definition, which Alembic's ``--autogenerate`` reads.
+
+No I/O in this module and no engine: it is imported by ``migrations/env.py`` as well as by the
+server, so it must be importable without a database being reachable or configured.
+
+Three things here are load-bearing rather than stylistic, and all three come out of how
+identity works on the wire:
+
+**A meeting and a connection are different things.** ``session_id`` is a uuid4 the *client*
+mints once per process and re-sends on every reconnect, but each reconnect builds a brand-new
+``Session`` with its per-source ``seq`` restarting at 0. So the thing the client calls a session
+spans many WebSockets: :class:`Meeting` is that span, :class:`Connection` is one socket, and the
+wire's per-source ``seq`` is recorded against the connection it counted in.
+
+**Ordering is ``turn_no`` and nothing else.** There is no ``ORDER BY start_s`` anywhere in this
+design and there must never be. The two sources have independent sample timelines, both restart
+at 0 when a capture device is reopened, and ``source_restart`` resets them again -- so
+``(source, start)`` collides and cross-source timestamps are not comparable at all. ``turn_no``
+is a monotonic per-meeting append counter, allocated by Redis, and it *is* arrival order, which
+is the order the candidate saw. The client reached the same conclusion for the same reason
+(see ``client_cli/src/transcript.py``).
+
+**``Meeting.id`` is derived, not random.** It is ``uuid5(MEETING_NAMESPACE,
+client_session_id)``, so the meeting id can be computed without touching Postgres -- which is
+what lets Redis work when ``MS_DATABASE_URL`` is unset -- Redis keys never contain
+client-supplied text, and get-or-create across a reconnect is one ``INSERT ... ON CONFLICT DO
+NOTHING`` with no SELECT and no race.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Double,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+#: Namespace for the uuid5 above. A fixed, arbitrary uuid -- it only has to never change, since
+#: changing it would orphan every meeting already stored and every key already in Redis.
+MEETING_NAMESPACE = uuid.UUID("6f2a1e3c-9b5d-4f7a-8c21-0d4e6a8b3f15")
+
+
+def meeting_id_for(client_session_id: str) -> uuid.UUID:
+    """The meeting uuid for a client-supplied ``session_id``.
+
+    Pure and total, which is the point: it needs no database, so a Redis-only deployment can
+    build its keys, and an arbitrary string from a hello can never end up *in* a key.
+    """
+    return uuid.uuid5(MEETING_NAMESPACE, client_session_id)
+
+
+#: Stable constraint and index names.
+#:
+#: Mandatory, not cosmetic. Without a convention SQLAlchemy leaves most constraints unnamed,
+#: Postgres invents a name, and `--autogenerate` then emits `op.drop_constraint(None, ...)`
+#: which fails at runtime -- so every migration after the first would need hand-editing.
+NAMING_CONVENTION = {
+    "ix": "%(table_name)s_%(column_0_N_name)s_idx",
+    "uq": "%(table_name)s_%(column_0_N_name)s_key",
+    "ck": "%(table_name)s_%(constraint_name)s_check",
+    "fk": "%(table_name)s_%(column_0_name)s_fkey",
+    "pk": "%(table_name)s_pkey",
+}
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
+
+#: Every timestamp in this schema is timezone-aware and supplied by Python at the moment of the
+#: event, *not* by `now()`. The background writer lags the event it describes by seconds, so a
+#: server-side default would record when the row was written rather than when the thing
+#: happened. The defaults below are a backstop for hand-written SQL only.
+_TS = DateTime(timezone=True)
+
+
+class User(Base):
+    """An account. Nothing authenticates yet; the table exists so the schema is right from the
+    first migration rather than bolted on later.
+
+    There is no ``password`` column and there never will be -- see ``passwords.py``.
+    """
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    #: Stored lowercased, enforced by the CHECK below, and indexed with a *plain* unique index
+    #: rather than `UNIQUE (lower(email))`: functional indexes round-trip badly through
+    #: autogenerate and would show up as a spurious diff on every `alembic check`.
+    email: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    #: Text plus a CHECK rather than a native enum: widening this later is a one-line
+    #: migration, whereas `ALTER TYPE ... ADD VALUE` cannot run inside Alembic's transaction.
+    role: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'user'"))
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        _TS, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        # No explicit `name=` on a UniqueConstraint: that would override NAMING_CONVENTION's
+        # `uq` pattern and lose the stable, derivable name autogenerate needs.
+        UniqueConstraint("email"),
+        CheckConstraint("role IN ('admin', 'user')", name="role"),
+        CheckConstraint("email = lower(email)", name="email_lower"),
+    )
+
+
+class Meeting(Base):
+    """One interview, spanning however many WebSocket connections it took.
+
+    Keyed by the client's ``session_id``, which is what makes a reconnect resume rather than
+    start over -- the whole reason the transcript can live on the server at all.
+    """
+
+    __tablename__ = "meetings"
+
+    #: uuid5 of `client_session_id`; see `meeting_id_for`.
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    client_session_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    #: Nullable because nothing authenticates yet. SET NULL rather than CASCADE: deleting a
+    #: user must not destroy transcripts.
+    #:
+    #: When auth arrives the meeting key becomes `(user_id, client_session_id)` -- which needs
+    #: this column to be NOT NULL by then, since Postgres treats NULLs as distinct in a unique
+    #: index. There is a migration attached to that decision.
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    #: High-water `turn_no`. Not decoration: it reseeds the Redis counter at connect time, so a
+    #: counter that expired or was evicted resumes *above* everything already persisted.
+    #: Without it a restarted counter would renumber from 1 and the flusher's ON CONFLICT DO
+    #: NOTHING would silently drop new turns as duplicates.
+    turn_count: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    started_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    #: When the most recent connection closed. Moves forward on each reconnect, so a meeting
+    #: that resumes is not "ended" -- an honest column with a slightly surprising name.
+    ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+
+    connections: Mapped[list[Connection]] = relationship(
+        back_populates="meeting", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("client_session_id"),
+        CheckConstraint(
+            "char_length(client_session_id) BETWEEN 1 AND 200", name="client_session_id_len"
+        ),
+        Index("meetings_user_id_started_at_idx", "user_id", started_at.desc()),
+    )
+
+
+class Connection(Base):
+    """One WebSocket -- what the protocol calls a session.
+
+    Exists so the reconnect story is legible: the wire's per-source ``seq`` restarts here, and
+    model/engine metadata belongs to the connection that used it rather than to the meeting.
+    """
+
+    __tablename__ = "connections"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), nullable=False
+    )
+    #: 1-based, per meeting. Which reconnect this was.
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    #: The only wall-clock value the protocol carries (`Hello.t0_epoch_ms`), and it belongs at
+    #: connection scope: each reconnect brings a new one, and `source_restart` resets each
+    #: source's offsets again. So `t0_epoch_ms + start_s` is an approximation at best, and
+    #: `TranscriptTurn.at` is the comparable time.
+    t0_epoch_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    client: Mapped[str | None] = mapped_column(Text, nullable=True)
+    language: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sources: Mapped[list[int]] = mapped_column(
+        ARRAY(SmallInteger), nullable=False, server_default=text("'{}'")
+    )
+    whisper_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    whisper_device: Mapped[str | None] = mapped_column(Text, nullable=True)
+    whisper_compute_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: bye | disconnected | error | shutdown
+    close_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    meeting: Mapped[Meeting] = relationship(back_populates="connections")
+
+    __table_args__ = (
+        UniqueConstraint("meeting_id", "seq"),
+        CheckConstraint("seq >= 1", name="seq_positive"),
+        Index("connections_meeting_id_started_at_idx", "meeting_id", "started_at"),
+    )
+
+
+class TranscriptTurn(Base):
+    """One final utterance, in meeting-wide arrival order.
+
+    The composite primary key is the design, not a shortcut: ``turn_no`` *is* the ordering, it
+    is the idempotency key the incremental flusher needs for ``ON CONFLICT DO NOTHING``, and
+    nothing references an individual turn (an ask references a range). So the PK index alone
+    serves the only query there is -- ``WHERE meeting_id = $1 ORDER BY turn_no``.
+
+    ``turn_no`` may have **gaps**: a successful Redis ``INCR`` followed by a failed ``XADD``
+    burns a number, and an eviction burns a run of them. Nothing depends on density, only on
+    monotonicity, and a gap is the honest record of something having been lost.
+
+    Only finals land here. Partials are superseded and disposable -- but the partial that
+    mattered at ask time is captured verbatim in ``Ask.transcript``.
+    """
+
+    __tablename__ = "transcript_turns"
+
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), primary_key=True
+    )
+    turn_no: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("connections.id", ondelete="SET NULL"), nullable=True
+    )
+    source: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    text_: Mapped[str] = mapped_column("text", Text, nullable=False)
+    #: Offsets into *this source's own* audio timeline, in seconds. Diagnostic only -- never an
+    #: ordering key. See the module docstring.
+    start_s: Mapped[float | None] = mapped_column(Double, nullable=True)
+    end_s: Mapped[float | None] = mapped_column(Double, nullable=True)
+    #: The wire's per-source counter, which restarts at 0 on every reconnect. Meaningful only
+    #: together with `connection_id`.
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: Why the segmenter cut here: silence | soft | max | flush | gap | idle.
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("char_length(text) > 0", name="text_not_empty"),
+        # Postgres does not index a foreign key for you, and ON DELETE SET NULL would
+        # otherwise sequentially scan this table on every connection delete.
+        Index("transcript_turns_connection_id_idx", "connection_id"),
+    )
+
+
+class DiscardedTurn(Base):
+    """Something the pipeline deleted on purpose, kept so the heuristic can be tuned.
+
+    Four paths currently destroy speech with no trace: echo suppression, the hallucination
+    filter, the whisper prompt-echo guard, and the overload drop. Each is a threshold that,
+    when wrong, removes something a human actually said -- and none of them is tunable without
+    the text it removed.
+
+    Deliberately *not* a ``kind`` column on :class:`TranscriptTurn`: burning a ``turn_no`` on a
+    line the model never saw would make that dense sequence lie about the transcript. A
+    surrogate key here instead, for the same reason.
+
+    ``text`` is nullable because one of the four has none: an overload drop happens before
+    transcription, so only the event and its timing exist.
+    """
+
+    __tablename__ = "discarded_turns"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), nullable=False
+    )
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("connections.id", ondelete="SET NULL"), nullable=True
+    )
+    #: echo | hallucination | prompt_echo | overload
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    text_: Mapped[str | None] = mapped_column("text", Text, nullable=True)
+    start_s: Mapped[float | None] = mapped_column(Double, nullable=True)
+    end_s: Mapped[float | None] = mapped_column(Double, nullable=True)
+    #: Whatever the rule that fired knows: echo scores and the line it matched, or whisper's
+    #: no_speech_prob / avg_logprob / compression_ratio. Schemaless on purpose -- these are
+    #: diagnostics for tuning thresholds, and they will change as the thresholds do.
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('echo', 'hallucination', 'prompt_echo', 'overload')", name="kind"
+        ),
+        Index("discarded_turns_meeting_id_at_idx", "meeting_id", "at"),
+    )
+
+
+class Ask(Base):
+    """One press of the ask key, and what it was answered from."""
+
+    __tablename__ = "asks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), nullable=False
+    )
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("connections.id", ondelete="SET NULL"), nullable=True
+    )
+    #: `uuid4().hex[:12]`, minted per keypress by the client. **Not** unique: it is 12 hex
+    #: characters from a different process on every run, so it is a lookup key, not an identity.
+    client_ask_id: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The client's prompt -- who the candidate is. The *composed* system prompt lives on the
+    #: stage, because the two stages compose different ones from this same text.
+    role_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The rendered, trimmed transcript exactly as sent to the answer proper.
+    #:
+    #: Not redundant with the turn range, and not optional. The README justifies the old
+    #: client-owned design partly because its transcript "is exactly what the candidate can see
+    #: on screen -- which makes a bad answer debuggable", and server ownership destroys that
+    #: property unless the prompt is recorded verbatim. The range cannot reconstruct it either:
+    #: folded-in live partials never become turns.
+    transcript: Mapped[str] = mapped_column(Text, nullable=False)
+    #: server | client | empty -- which transcript actually answered. Keeps the fallback
+    #: honest, and makes "how often is the store missing?" a query.
+    transcript_source: Mapped[str] = mapped_column(Text, nullable=False)
+    transcript_turns: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    transcript_first_turn_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    transcript_last_turn_no: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    transcript_omitted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    #: Which live captions were folded in, and from which source. A few hundred bytes, and the
+    #: only record that they existed -- they are never turns.
+    partials: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    started_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    #: The `answer_end` reason: stop | length | empty | superseded | timeout | stalled | error |
+    #: unavailable, plus `bad_ask` for one rejected before any request went out.
+    end_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    #: True when the pre-answer turned out to be the whole answer and the answer proper was
+    #: deliberately abandoned.
+    quick_only: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+
+    stages: Mapped[list[AnswerStage]] = relationship(
+        back_populates="ask", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "transcript_source IN ('server', 'client', 'empty')", name="transcript_source"
+        ),
+        CheckConstraint(
+            "transcript_first_turn_no IS NULL "
+            "OR transcript_last_turn_no >= transcript_first_turn_no",
+            name="turn_range",
+        ),
+        Index("asks_meeting_id_started_at_idx", "meeting_id", started_at.desc()),
+        Index("asks_client_ask_id_idx", "client_ask_id"),
+    )
+
+
+class AnswerStage(Base):
+    """One of an ask's two stages: the pre-answer bridge, or the answer proper.
+
+    Most of these columns exist nowhere else in the system. ``verdict``, ``clean``,
+    ``received_chars`` and the quick stage's ``finish_reason`` are computed, acted on, and then
+    dropped -- they reach no client and, until now, no store, surviving only in a log line. Same
+    for the answer proper's text when ``_abandon_primary`` discards it.
+
+    ``shown`` is the point of that. An abandoned primary was already partly generated and
+    already billed for, and recording it with ``shown = false`` is the only way to find out
+    whether ``answer_quick_can_finish`` makes good calls: you can read the bridge that claimed
+    ``COMPLETE`` next to the answer that was thrown away, on real interviews. The failure it
+    guards against is asymmetric and currently invisible.
+
+    ``first_token_at`` is the other one. Every latency claim in ``config.py`` and the README is
+    a one-off hand measurement; one assignment per stream loop turns the parameter the whole
+    two-stage design is built on into something queryable.
+    """
+
+    __tablename__ = "answer_stages"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    ask_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("asks.id", ondelete="CASCADE"), nullable=False
+    )
+    #: quick | primary
+    stage: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The composed prompt: the client's role text plus this stage's own output contract.
+    system_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    #: How much transcript this stage was sent, when it was less than all of it. Quick only --
+    #: the answer proper gets `Ask.transcript` entire, so storing it twice would be waste.
+    context_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    text_: Mapped[str] = mapped_column("text", Text, nullable=False, server_default=text("''"))
+    produced_chars: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    #: Quick only, and deliberately different from `produced_chars`: it counts what arrived
+    #: including what the verdict parser held back and stripped.
+    received_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: The provider's own finish reason for this stage's stream.
+    finish_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Primary only: the `answer_end` reason this stage produced.
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Quick only. True for COMPLETE, False for MORE, NULL when the bridge never said -- which
+    #: is not an error: an older prompt, a model that ignored the instruction, and a stream
+    #: that died inside its first line all land here.
+    verdict: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: Quick only: whether the bridge finished cleanly, which is what makes its verdict
+    #: believable (see Session._bridge_was_enough).
+    clean: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: Whether any of this stage's text reached the client. False for an abandoned primary.
+    shown: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(_TS, nullable=False)
+    first_token_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    ask: Mapped[Ask] = relationship(back_populates="stages")
+
+    __table_args__ = (
+        # The real invariant: at most one of each stage per ask.
+        UniqueConstraint("ask_id", "stage"),
+        CheckConstraint("stage IN ('quick', 'primary')", name="stage"),
+        CheckConstraint(
+            "stage = 'quick' OR (verdict IS NULL AND clean IS NULL "
+            "AND received_chars IS NULL AND context_chars IS NULL)",
+            name="quick_only_columns",
+        ),
+    )

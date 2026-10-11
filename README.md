@@ -37,7 +37,9 @@ meeting-support/
 │   └── tests/
 ├── server/
 │   ├── pyproject.toml      dependencies only
-│   ├── src/                app.py, config.py, session.py, segmenter.py, ...
+│   ├── alembic.ini         migrations; run from the repo root, see server/README.md
+│   ├── migrations/         env.py + versions/
+│   ├── src/                app.py, config.py, session.py, segmenter.py, store/, ...
 │   └── tests/
 └── client_cli/
     ├── pyproject.toml      dependencies only

@@ -1,0 +1,553 @@
+"""The working persistence backend: Redis for the live transcript, Postgres for the record.
+
+The design decision worth understanding before editing this file is **the mirror**.
+
+Redis is the only store and the only authority across a reconnect, but every ask resolves its
+transcript from an in-process copy of the turns, not from Redis. That is not a cache for
+performance's sake alone -- though it does mean the common-case ask does no I/O at all, and the
+resolve sits immediately before the line in ``_run_ask`` that the README defends as the one that
+must not be delayed. It is also what makes the feature *safe*: once the client has been told the
+server owns the transcript, it stops sending one, so a Redis that dies mid-interview would
+otherwise leave an ask with nothing at all to answer from. With the mirror, a store that fails
+after the handshake costs durability and the pre-reconnect history, never the interview in
+progress.
+
+So Redis is read exactly twice per connection: once at ``prime`` to recover what earlier
+connections said, and repeatedly by the background flusher, which nobody is waiting for.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+import uuid
+from datetime import UTC, datetime
+
+import redis.asyncio as aioredis
+
+from config import Settings
+from store.db import Database, create_engine
+from store.persistence import NULL_RECORDER, SessionRecorder, WriteQueue
+from store.records import AskRecord, DiscardRecord, ResolvedTranscript, TurnRecord
+from store.redis_store import TranscriptStore
+from transcript import Turn, render_transcript
+
+logger = logging.getLogger(__name__)
+
+
+def build_persistence(settings: Settings) -> StorePersistence:
+    """Construct the backend. Opens no sockets -- that is ``start``'s job."""
+    return StorePersistence(settings)
+
+
+class _Flush:
+    """Queue marker: snapshot this meeting's pending turns."""
+
+    __slots__ = ("recorder",)
+
+    def __init__(self, recorder: StoreRecorder) -> None:
+        self.recorder = recorder
+
+
+class _Write:
+    """Queue marker: one durable write, as a coroutine factory."""
+
+    __slots__ = ("run",)
+
+    def __init__(self, run) -> None:
+        self.run = run
+
+
+class StorePersistence:
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._db: Database | None = None
+        self._store: TranscriptStore | None = None
+        self._queue = WriteQueue(self._handle, maxsize=settings.persist_queue_size)
+        self._status: dict[str, str | None] = {"database": None, "transcript_store": None}
+        self._recorders: set[StoreRecorder] = set()
+        self._tasks: list[asyncio.Task] = []
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def start(self) -> None:
+        """Open pools and probe. Logs and degrades; never raises.
+
+        Each half is brought up independently, because they fail independently and either is
+        useful alone: Redis without Postgres gives a transcript that survives a reconnect but
+        not a restart, and Postgres without Redis records asks, answers and connections.
+        """
+        if self._settings.transcript_store_enabled():
+            try:
+                client = aioredis.from_url(
+                    self._settings.redis_url,
+                    decode_responses=True,
+                    socket_timeout=self._settings.redis_socket_timeout_s,
+                    socket_connect_timeout=self._settings.redis_connect_timeout_s,
+                )
+                store = TranscriptStore(client, self._settings)
+                await store.ping()
+                await store.warn_about_eviction()
+                self._store = store
+                self._status["transcript_store"] = "ok"
+                logger.info("live transcript store ready")
+            except Exception:
+                logger.exception(
+                    "could not reach Redis; the client keeps ownership of the transcript"
+                )
+                self._status["transcript_store"] = "unavailable"
+
+        if self._settings.persistence_enabled():
+            try:
+                db = Database(create_engine(self._settings))
+                await db.ping()
+                await self._check_revision(db)
+                logger.info("database ready: %s", self._settings.database_url_safe())
+            except Exception:
+                logger.exception("could not reach the database; nothing will be recorded")
+                self._status["database"] = "unavailable"
+
+        self._queue.start()
+        self._tasks.append(asyncio.create_task(self._probe_loop(), name="persist-probe"))
+        self._tasks.append(asyncio.create_task(self._flush_loop(), name="persist-flush"))
+
+    async def _check_revision(self, db: Database) -> None:
+        """Refuse to write against a schema the models do not match.
+
+        Nobody remembers to run ``alembic upgrade head``, and the failure mode if we just carry
+        on is an exception per write -- or worse, a successful write to a column that means
+        something else now. Deliberately *not* an auto-upgrade: migrating a database as a side
+        effect of starting a server is how two processes end up migrating it at once.
+        """
+        applied = await db.applied_revision()
+        head = _alembic_head()
+        if head is not None and applied != head:
+            logger.error(
+                "database schema is at %s but this server expects %s, so nothing will be "
+                "recorded. Run: uv run alembic -c server/alembic.ini upgrade head",
+                applied or "no revision",
+                head,
+            )
+            self._status["database"] = "needs_migration"
+            return
+        self._db = db
+        self._status["database"] = "ok"
+
+    async def shutdown(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._tasks.clear()
+        await self._queue.stop(drain_timeout=self._settings.persist_close_timeout_s)
+        if self._db is not None:
+            with contextlib.suppress(Exception):
+                await self._db.close()
+        if self._store is not None:
+            with contextlib.suppress(Exception):
+                await self._store.close()
+
+    def status(self) -> dict[str, str | None]:
+        return dict(self._status)
+
+    # ------------------------------------------------------------------ sessions
+
+    async def open_session(
+        self,
+        *,
+        session_id: str,
+        sources: list[int],
+        client: str | None = None,
+        language: str | None = None,
+        t0_epoch_ms: int | None = None,
+    ) -> SessionRecorder:
+        """A recorder for one connection. Never raises; degrades to the null recorder.
+
+        Bounded by ``MS_DB_CONNECT_TIMEOUT_S``: this is the one persistence call a client is
+        actually waiting on, since it sits between the hello and the ready frame.
+        """
+        if self._store is None and self._db is None:
+            return NULL_RECORDER
+
+        meeting_id = None
+        connection_id = None
+        turn_count = 0
+        if self._db is not None:
+            try:
+                async with asyncio.timeout(self._settings.db_connect_timeout_s):
+                    meeting_id, turn_count, connection_id = await self._db.open_meeting(
+                        session_id=session_id,
+                        sources=sources,
+                        client=client,
+                        language=language,
+                        t0_epoch_ms=t0_epoch_ms,
+                        whisper_model=self._settings.whisper_model,
+                        whisper_device=self._settings.whisper_device,
+                        whisper_compute_type=self._settings.whisper_compute_type,
+                    )
+            except Exception:
+                logger.exception("could not open a meeting row for session %s", session_id)
+
+        if meeting_id is None:
+            # Redis-only, or Postgres unavailable. The meeting id is derived, so it needs
+            # neither -- which is exactly why it is a uuid5 rather than a sequence.
+            from store.models import meeting_id_for
+
+            meeting_id = meeting_id_for(session_id)
+
+        recorder = StoreRecorder(
+            persistence=self,
+            settings=self._settings,
+            store=self._store,
+            meeting_id=meeting_id,
+            connection_id=connection_id,
+            turn_count=turn_count,
+        )
+        self._recorders.add(recorder)
+        return recorder
+
+    def _release(self, recorder: StoreRecorder) -> None:
+        self._recorders.discard(recorder)
+
+    @property
+    def db(self) -> Database | None:
+        return self._db
+
+    def submit(self, item) -> bool:
+        return self._queue.submit(item)
+
+    async def drain(self, timeout: float) -> None:
+        await self._queue.drain(timeout)
+
+    # ------------------------------------------------------------------ the writer
+
+    async def _handle(self, item) -> None:
+        if isinstance(item, _Flush):
+            await item.recorder.flush_now()
+        elif isinstance(item, _Write):
+            await item.run()
+
+    async def _flush_loop(self) -> None:
+        """Snapshot every open meeting on a timer.
+
+        The other trigger is a turn count, in ``StoreRecorder.append_final``. Between them a
+        SIGKILL costs seconds of transcript instead of the whole meeting, which is the entire
+        reason the snapshot is not a close-time-only write.
+        """
+        interval = self._settings.transcript_flush_interval_s
+        while True:
+            await asyncio.sleep(interval)
+            for recorder in list(self._recorders):
+                self._queue.submit(_Flush(recorder))
+
+    async def _probe_loop(self) -> None:
+        """Keep ``/healthz``'s view of the stores fresh without ``/healthz`` doing any I/O."""
+        while True:
+            await asyncio.sleep(self._settings.health_probe_interval_s)
+            if self._store is not None:
+                try:
+                    await self._store.ping()
+                    self._status["transcript_store"] = "ok"
+                except Exception:
+                    self._status["transcript_store"] = "unavailable"
+            if self._db is not None:
+                try:
+                    await self._db.ping()
+                    self._status["database"] = "ok"
+                except Exception:
+                    self._status["database"] = "unavailable"
+
+
+class StoreRecorder:
+    """One connection's view of persistence.
+
+    Holds the mirror -- see the module docstring -- and is the only thing ``session.py`` ever
+    talks to. Every method swallows its own failures: the policy that a store must not break a
+    live interview is implemented here, once, rather than at each of the six call sites.
+    """
+
+    def __init__(
+        self,
+        *,
+        persistence: StorePersistence,
+        settings: Settings,
+        store: TranscriptStore | None,
+        meeting_id: uuid.UUID,
+        connection_id: uuid.UUID | None,
+        turn_count: int,
+    ) -> None:
+        self._persistence = persistence
+        self._settings = settings
+        self._store = store
+        self._meeting_id = meeting_id
+        self._connection_id = connection_id
+        self._turn_count = turn_count
+        #: The mirror: this meeting's turns as far as we know them, in append order.
+        self._turns: list[TurnRecord] = []
+        #: Older turns exist that the mirror does not hold, so the prompt says so.
+        self._omitted = False
+        #: Newest live caption per source, with the monotonic time it arrived. In process
+        #: rather than in Redis: a partial is inherently connection-scoped, nothing older than
+        #: the TTL is worth having, and this keeps the caption feed free of I/O.
+        self._partials: dict[int, tuple[str, float]] = {}
+        self._primed = asyncio.Event()
+        self._since_flush = 0
+        self._closed = False
+
+    enabled = True
+
+    @property
+    def owns_transcript(self) -> bool:
+        # Only Redis makes the server the authority across a reconnect. With Postgres alone
+        # there is no live transcript, so the client must keep sending one.
+        return self._store is not None
+
+    @property
+    def meeting_id(self) -> uuid.UUID:
+        return self._meeting_id
+
+    # ------------------------------------------------------------------ priming
+
+    async def prime(self) -> None:
+        """Recover what earlier connections of this meeting said.
+
+        Always sets the primed event, including on failure: ``resolve_transcript`` waits on it
+        with a timeout, and a store that is never coming back must not turn every ask into a
+        half-second pause.
+        """
+        try:
+            if self._store is None:
+                return
+            await self._store.seed_counter(self._meeting_id, turn_count=self._turn_count)
+            turns, omitted = await self._store.read_tail(
+                self._meeting_id, count=self._settings.transcript_max_turns
+            )
+            # In front of anything this connection has already appended while we were loading,
+            # which is the whole point of keeping the mirror in append order.
+            known = {t.turn_no for t in self._turns}
+            self._turns = [t for t in turns if t.turn_no not in known] + self._turns
+            self._omitted = self._omitted or omitted
+            if turns:
+                logger.info(
+                    "meeting %s resumed with %d earlier turn(s)", self._meeting_id, len(turns)
+                )
+        except Exception:
+            logger.exception("could not load the transcript for meeting %s", self._meeting_id)
+        finally:
+            self._primed.set()
+
+    # ------------------------------------------------------------------ the ask path
+
+    async def resolve_transcript(self, fallback: str | None) -> ResolvedTranscript:
+        """The transcript to answer from. Cannot raise, and cannot block for long.
+
+        Both properties are load-bearing. ``_run_ask`` owns the exactly-one-``answer_end``
+        invariant, so an exception escaping here would hang a client's thinking indicator
+        forever; and every millisecond spent here is one the candidate spends in silence.
+        """
+        try:
+            # The only wait on this path, and only for a prime still in flight -- the ask
+            # immediately after a reconnect. Bounded, then we answer from whatever we have.
+            if not self._primed.is_set():
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(self._settings.transcript_read_timeout_s):
+                        await self._primed.wait()
+
+            turns = list(self._turns)
+            partials = self._live_partials()
+            if not turns and not partials:
+                return await self._from_fallback(fallback)
+
+            text = render_transcript(
+                [Turn(source=t.source, text=t.text, turn_no=t.turn_no) for t in turns],
+                partials,
+                omitted=self._omitted,
+            )
+            if not text.strip():
+                return await self._from_fallback(fallback)
+            return ResolvedTranscript(
+                text=text,
+                source="server",
+                turns=len(turns),
+                first_turn_no=turns[0].turn_no if turns else None,
+                last_turn_no=turns[-1].turn_no if turns else None,
+                omitted=self._omitted,
+                partials=tuple(partials),
+            )
+        except Exception:
+            logger.exception("could not resolve the transcript; falling back to the client's")
+            return await self._from_fallback(fallback)
+
+    async def _from_fallback(self, fallback: str | None) -> ResolvedTranscript:
+        if fallback and fallback.strip():
+            return ResolvedTranscript(text=fallback, source="client")
+        return ResolvedTranscript(text="", source="empty")
+
+    def _live_partials(self) -> list[Turn]:
+        """In-flight captions that have not gone stale, oldest arrival first.
+
+        Ordered by arrival to match the client's renderer, which sorts its own by the same
+        thing -- the two must agree, because the prompts were tuned against that text.
+        """
+        now = time.monotonic()
+        ttl = self._settings.transcript_partial_ttl_s
+        fresh = [
+            (at, Turn(source=source, text=text))
+            for source, (text, at) in self._partials.items()
+            if now - at <= ttl
+        ]
+        fresh.sort(key=lambda pair: pair[0])
+        return [turn for _, turn in fresh]
+
+    # ------------------------------------------------------------------ recording
+
+    async def append_final(
+        self, *, source: int, text: str, start: float, end: float, seq: int, reason: str
+    ) -> None:
+        """Record one final and give it its ``turn_no``.
+
+        Called from a per-source worker that has just spent seconds inside whisper, and *after*
+        the final has been handed to the outbound queue -- so a slow store delays the record,
+        never the text reaching the screen.
+        """
+        # A final supersedes the caption it was transcribed from, exactly as the renderer drops
+        # that source's live caption. Without this the same sentence appears twice in a prompt.
+        self._partials.pop(source, None)
+        if self._store is None:
+            return
+        try:
+            record = await self._store.append(
+                self._meeting_id,
+                connection_id=self._connection_id,
+                source=source,
+                text=text,
+                start=start,
+                end=end,
+                seq=seq,
+                reason=reason,
+            )
+        except Exception:
+            logger.exception("could not record a transcript turn; it stays in memory only")
+            # Still mirrored, so this connection's own ask is unaffected. `turn_no` 0 marks it
+            # as never having been given one.
+            self._turns.append(
+                TurnRecord(
+                    turn_no=0,
+                    source=source,
+                    text=text,
+                    start=start,
+                    end=end,
+                    seq=seq,
+                    reason=reason,
+                    at=datetime.now(UTC),
+                )
+            )
+            return
+
+        self._turns.append(record)
+        self._since_flush += 1
+        if self._since_flush >= self._settings.transcript_flush_turns:
+            self._since_flush = 0
+            self._persistence.submit(_Flush(self))
+
+    def note_partial(self, source: int, text: str) -> None:
+        text = text.strip()
+        if not text:
+            self._partials.pop(source, None)
+            return
+        self._partials[source] = (text, time.monotonic())
+
+    def discard(self, record: DiscardRecord) -> None:
+        if self._persistence.db is None or not self._settings.persist_discarded:
+            return
+        db, meeting_id, connection_id = self._persistence.db, self._meeting_id, self._connection_id
+
+        async def write() -> None:
+            await db.record_discard(
+                meeting_id=meeting_id, connection_id=connection_id, record=record
+            )
+
+        self._persistence.submit(_Write(write))
+
+    def record_ask(self, record: AskRecord) -> None:
+        if self._persistence.db is None:
+            return
+        db, meeting_id, connection_id = self._persistence.db, self._meeting_id, self._connection_id
+
+        async def write() -> None:
+            await db.record_ask(meeting_id=meeting_id, connection_id=connection_id, record=record)
+
+        self._persistence.submit(_Write(write))
+
+    # ------------------------------------------------------------------ the snapshot
+
+    async def flush_now(self) -> None:
+        """Copy everything Redis holds past the cursor into Postgres.
+
+        The cursor is advanced only after the commit, so a crash in between re-copies a few
+        turns into an idempotent upsert rather than losing them.
+        """
+        store, db = self._store, self._persistence.db
+        if store is None or db is None:
+            return
+        try:
+            cursor = await store.flushed_through(self._meeting_id)
+            pending = await store.read_after(self._meeting_id, after_turn_no=cursor)
+            if not pending:
+                return
+            highest = await db.flush_turns(
+                meeting_id=self._meeting_id,
+                connection_id=self._connection_id,
+                turns=pending,
+            )
+            if highest:
+                await store.mark_flushed(self._meeting_id, highest)
+        except Exception:
+            logger.exception("could not snapshot meeting %s", self._meeting_id)
+
+    async def close(self, reason: str) -> None:
+        """Final snapshot, then end-of-connection bookkeeping.
+
+        Called by the route *after* ``Session.close()``, so the meeting's last finals exist by
+        the time we get here. Bounded by ``MS_PERSIST_CLOSE_TIMEOUT_S``, which has to stay well
+        inside uvicorn's graceful shutdown -- the drain loop has already spent some of it.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._persistence._release(self)
+        try:
+            async with asyncio.timeout(self._settings.persist_close_timeout_s):
+                await self.flush_now()
+                if self._persistence.db is not None and self._connection_id is not None:
+                    await self._persistence.db.close_connection(
+                        meeting_id=self._meeting_id,
+                        connection_id=self._connection_id,
+                        reason=reason,
+                    )
+        except Exception:
+            logger.exception("could not close out meeting %s", self._meeting_id)
+
+
+def _alembic_head() -> str | None:
+    """The revision the migration scripts on disk end at, or ``None`` if unreadable.
+
+    Read through Alembic's own API rather than by globbing ``versions/``, so a branch or a
+    merge revision is resolved the way ``alembic upgrade head`` would resolve it.
+    """
+    try:
+        from pathlib import Path
+
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        ini = Path(__file__).resolve().parents[2] / "alembic.ini"
+        if not ini.exists():
+            return None
+        return ScriptDirectory.from_config(Config(str(ini))).get_current_head()
+    except Exception:
+        logger.debug("could not determine the expected schema revision", exc_info=True)
+        return None

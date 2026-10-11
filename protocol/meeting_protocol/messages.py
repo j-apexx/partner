@@ -39,16 +39,27 @@ class SourceRestart(TypedDict):
 class Ask(TypedDict):
     """ "What should I say?" -- answer the interview from the transcript so far.
 
-    The prompt and the transcript both travel per-ask. The server therefore holds no
-    conversation state: an ask is unaffected by a reconnect (which builds a fresh session),
-    and the client stays the single authority on what was said and what to do about it.
+    The server owns the transcript when it has somewhere to keep one. It receives every final
+    and every partial anyway, so it accumulates them against the ``session_id`` from the hello
+    -- which the client mints once per process and re-sends on every reconnect, and which is
+    therefore a stable name for the meeting rather than for the socket.
+    ``Ready.transcript_owner`` says which end is the authority on this connection.
+
+    ``transcript`` is therefore an optional **fallback**, used only when the server has nothing
+    for this session: no store is configured, the store is unreachable, or this ``session_id``
+    is one it has never seen. A client that always sends it keeps working against every server,
+    which is why it is still here; a client told ``transcript_owner: "server"`` can stop
+    sending twelve kilobytes on every keypress.
+
+    When neither end has a transcript the ask is refused, with a ``no_transcript`` warning and
+    the one ``answer_end`` every ask gets.
     """
 
     type: Literal["ask"]
     #: Correlates the answer stream. The client ignores messages for any other ask.
     ask_id: str
     system_prompt: str
-    transcript: str
+    transcript: NotRequired[str]
 
 
 class Bye(TypedDict):
@@ -82,6 +93,20 @@ class Ready(TypedDict):
     #: which costs the bridge but not the answer -- and is worth knowing at connect time for
     #: the same reason as `answers`.
     answers_quick: NotRequired[str | None]
+    #: Which end is the authority on the transcript for this connection.
+    #:
+    #: ``server`` means the server is accumulating it against this hello's ``session_id``, so
+    #: an ``ask`` need not carry one and a reconnect resumes with the interview intact.
+    #: ``client`` -- or absent, which is what an older server sends -- means the client must
+    #: keep sending its own.
+    #:
+    #: A capability flag rather than something to infer, because the inference is impossible in
+    #: both directions: from the outside, "the server kept nothing" and "the server kept it and
+    #: will use it" look identical. Guessing wrong either way fails an interview rather than a
+    #: request -- drop the transcript against a server that keeps none and every ask is
+    #: refused; keep sending it to one that has its own and nothing breaks, which is why this
+    #: is safe to ignore entirely.
+    transcript_owner: NotRequired[Literal["server", "client"]]
 
 
 class Transcript(TypedDict):

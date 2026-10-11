@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from meeting_protocol import SAMPLE_RATE
+from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 from transcriber import TranscriptResult, TranscriptSegment
+from transcript import Turn, render_transcript
 
 
 def speech(ms: float, f0: float = 140.0, amplitude: int = 12000, seed: int = 0) -> bytes:
@@ -215,3 +217,119 @@ class FakeCaptionEngine:
 
     def shutdown(self) -> None:
         return None
+
+
+# ---------------------------------------------------------------- persistence
+
+
+class FakeRecorder:
+    """A recorder that keeps everything in a list, for the stream tests.
+
+    Deliberately not a mock: the interesting assertions are about what the *server* does with a
+    transcript it owns, and those read much better against a store you can pre-load with turns.
+    """
+
+    enabled = True
+
+    def __init__(self, turns=(), *, owns_transcript=True, omitted=False) -> None:
+        self.owns_transcript = owns_transcript
+        self._turns = [Turn(source=s, text=t, turn_no=i + 1) for i, (s, t) in enumerate(turns)]
+        self._omitted = omitted
+        self._partials: dict[int, str] = {}
+        self.primed = False
+        self.appended: list[tuple[int, str]] = []
+        self.discarded: list[DiscardRecord] = []
+        self.asks: list[AskRecord] = []
+        self.closed: str | None = None
+
+    async def prime(self) -> None:
+        self.primed = True
+
+    async def resolve_transcript(self, fallback):
+        partials = [Turn(source=s, text=t) for s, t in self._partials.items()]
+        if not self._turns and not partials:
+            if fallback and fallback.strip():
+                return ResolvedTranscript(text=fallback, source="client")
+            return ResolvedTranscript(text="", source="empty")
+        return ResolvedTranscript(
+            text=render_transcript(self._turns, partials, omitted=self._omitted),
+            source="server",
+            turns=len(self._turns),
+            first_turn_no=self._turns[0].turn_no if self._turns else None,
+            last_turn_no=self._turns[-1].turn_no if self._turns else None,
+            omitted=self._omitted,
+            partials=tuple(partials),
+        )
+
+    async def append_final(self, *, source, text, start, end, seq, reason) -> None:
+        self._partials.pop(source, None)
+        self._turns.append(Turn(source=source, text=text, turn_no=len(self._turns) + 1))
+        self.appended.append((source, text))
+
+    def note_partial(self, source: int, text: str) -> None:
+        if text.strip():
+            self._partials[source] = text.strip()
+        else:
+            self._partials.pop(source, None)
+
+    def discard(self, record) -> None:
+        self.discarded.append(record)
+
+    def record_ask(self, record) -> None:
+        self.asks.append(record)
+
+    async def close(self, reason: str) -> None:
+        self.closed = reason
+
+
+class FakePersistence:
+    """Hands out one `FakeRecorder`, so a test can inspect it afterwards."""
+
+    def __init__(self, recorder=None, **recorder_kwargs) -> None:
+        self.recorder = recorder if recorder is not None else FakeRecorder(**recorder_kwargs)
+        self.started = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def shutdown(self) -> None:
+        return None
+
+    async def open_session(self, **kwargs):
+        self.opened = kwargs
+        return self.recorder
+
+    def status(self) -> dict:
+        return {"database": "ok", "transcript_store": "ok"}
+
+
+class BoomRecorder(FakeRecorder):
+    """Every method raises. A store this broken must cost durability and nothing else."""
+
+    async def prime(self) -> None:
+        raise RuntimeError("boom")
+
+    async def resolve_transcript(self, fallback):
+        raise RuntimeError("boom")
+
+    async def append_final(self, **kwargs) -> None:
+        raise RuntimeError("boom")
+
+    def note_partial(self, source: int, text: str) -> None:
+        raise RuntimeError("boom")
+
+    def discard(self, record) -> None:
+        raise RuntimeError("boom")
+
+    def record_ask(self, record) -> None:
+        raise RuntimeError("boom")
+
+    async def close(self, reason: str) -> None:
+        raise RuntimeError("boom")
+
+
+class HangingRecorder(FakeRecorder):
+    """`resolve_transcript` never returns. The ask must not wait for it."""
+
+    async def resolve_transcript(self, fallback):
+        await asyncio.sleep(3600)

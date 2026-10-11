@@ -1,0 +1,57 @@
+"""Password hashing for the ``users`` table.
+
+There is no login flow yet -- nothing in the protocol carries a user identifier and
+``meetings.user_id`` is nullable -- so this module exists to make sure the *storage* side is
+right from the first migration. A schema with a plaintext password column is the kind of thing
+that survives for years, and the table is being created now.
+
+argon2id at the library's defaults. Its encoded hash is self-describing
+(``$argon2id$v=19$m=...``), which is why there is no ``password_algo`` column: the parameters
+travel with the hash, so raising them later leaves old hashes verifiable, and a bcrypt
+(``$2b$``) hash would be recognised by its own prefix if one ever arrived from elsewhere.
+
+**When the login flow arrives, both of these must move off the event loop.** Argon2id at
+default parameters is 50-100ms of deliberate CPU burn, and this is a single-process server with
+a real-time audio path on the same loop: one login would stall transcription and the caption
+decoder for every live session. Wrap them in ``asyncio.to_thread`` at the call site -- the same
+reasoning that puts whisper in a thread pool (see ``transcriber.py``).
+"""
+
+from __future__ import annotations
+
+from argon2 import PasswordHasher
+from argon2.exceptions import Argon2Error, InvalidHashError
+
+#: One shared hasher. It is stateless and thread-safe, and holds only the cost parameters.
+_HASHER = PasswordHasher()
+
+
+def hash_password(password: str) -> str:
+    """The encoded argon2id hash of ``password``, for ``users.password_hash``."""
+    return _HASHER.hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    """Whether ``password`` matches ``password_hash``.
+
+    Returns ``False`` rather than raising for every kind of failure, including a malformed or
+    truncated hash. A caller deciding whether to let someone in has exactly two useful answers,
+    and an exception type that distinguishes "wrong password" from "corrupt hash" is one an
+    attacker can read off a response.
+    """
+    try:
+        return _HASHER.verify(password_hash, password)
+    except (Argon2Error, InvalidHashError):
+        return False
+
+
+def needs_rehash(password_hash: str) -> bool:
+    """Whether ``password_hash`` was made with weaker parameters than the current defaults.
+
+    For the login flow to call after a successful verify: argon2's cost parameters are expected
+    to rise over time, and this is how an existing user's stored hash gets upgraded.
+    """
+    try:
+        return _HASHER.check_needs_rehash(password_hash)
+    except (Argon2Error, InvalidHashError):
+        return False

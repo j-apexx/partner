@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -346,6 +347,112 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("MS_GEMINI_API_KEY", "GEMINI_API_KEY")
     )
 
+    # ------------------------------------------------------------------ persistence
+    # Both URLs are unset by default, and unset means off: no store is configured, the server
+    # keeps no transcript, and every path behaves exactly as it did before this section
+    # existed -- an ask answers from the transcript the client sent, /healthz reports `null`
+    # for both, and nothing here can fail a session. The same policy as answers and captions,
+    # for the same reason: a store is an enhancement, and an enhancement that can take down a
+    # live interview is not one.
+    #
+    # The two are independent. Redis alone gives a transcript that survives a reconnect but
+    # not a restart; Postgres alone records meetings, asks and answers but no transcript
+    # turns, because the snapshot is written *from* the Redis stream.
+
+    #: `postgresql+asyncpg://user:pass@host:5432/meetings`. A bare `postgresql://` or
+    #: `postgres://` is rewritten to the asyncpg driver below, because that is what every other
+    #: tool prints and nobody remembers the suffix. Note that asyncpg does not speak libpq's
+    #: query parameters: `?sslmode=require` is ignored and you want `?ssl=true`. Never logged
+    #: as-is -- see `database_url_safe`.
+    database_url: str | None = None
+
+    #: `redis://host:6379/0`. The live transcript lives here and only here across a reconnect,
+    #: which is what makes the server rather than the client the owner of the interview. Run it
+    #: with `maxmemory-policy noeviction`: a 3-hour meeting is well under a megabyte, and an
+    #: evicted transcript is a silently truncated prompt rather than an error. The server
+    #: probes the policy at startup and warns.
+    redis_url: str | None = None
+
+    #: Namespace for every key, so a shared Redis is safe. Keys are
+    #: `<prefix>:m:<meeting uuid>:...` and never contain client-supplied text -- the meeting
+    #: uuid is a uuid5 of the client's session_id, so an arbitrary string from a hello can
+    #: never become part of a key.
+    redis_prefix: str = "ms"
+
+    #: Small on purpose: one process, one meeting at a time, and two of these are for the
+    #: background writer. A large pool here would only delay discovering the database is gone.
+    db_pool_size: int = 5
+    #: Bounds the connect at the start of a meeting, which is the one place a client waits on
+    #: us. Fail fast and degrade instead of holding the handshake open.
+    db_connect_timeout_s: float = 5.0
+    #: Passed to asyncpg as a server setting, so a pathological query cannot pin a connection
+    #: the writer needs. Every write here is a single-row insert; 5s is already absurd.
+    db_statement_timeout_ms: int = 5000
+
+    #: How long the live transcript survives in Redis after the last turn, refreshed on every
+    #: append. A day, so a laptop that slept through lunch still finds its interview. The
+    #: durable copy is in Postgres and does not expire.
+    transcript_ttl_s: int = 86400
+
+    #: How long a live caption counts as "still speaking" when a prompt is rendered. Mirrors
+    #: the client's ASK_PARTIAL_TTL_S. Named `transcript_partial_*` to keep it clear of
+    #: `partial_model` and friends, which belong to the whisper caption engine.
+    transcript_partial_ttl_s: float = 8.0
+
+    #: Turns read from the end of the stream at ask time, before any character trimming.
+    #: Mirrors the client's ASK_CONTEXT_TURNS. A bound on the *read*, not on what is stored:
+    #: every turn is stored untrimmed, and a long meeting should not be fully deserialised and
+    #: rendered only for `recent_transcript` to discard most of it.
+    transcript_max_turns: int = 200
+
+    #: Characters of transcript the answer proper is sent, from the end, whole turns at a time.
+    #: The client's own cap was ASK_CONTEXT_CHARS = 12000 and this replaces it, so the prompt
+    #: is the size it has always been. 0 does *not* mean unlimited here: `recent_transcript`
+    #: treats <= 0 as "no trim", and a server-owned transcript has no other bound -- unlike the
+    #: client's, which `answer_max_request_chars` policed on the way in. The resolved text is
+    #: clamped to that limit regardless, as a backstop.
+    ask_context_chars: int = 12000
+
+    #: Hard bound on resolving a transcript at ask time. The resolve sits immediately before
+    #: the pre-answer task is spawned, and every millisecond there is one the candidate spends
+    #: in silence (see Session._run_ask), so a slow or blackholed store falls back to whatever
+    #: the client sent rather than being waited for. With the in-process mirror warm this never
+    #: fires; it is here for the ask right after a reconnect, and for a dead store.
+    transcript_read_timeout_s: float = 0.5
+
+    #: The incremental snapshot: turns are copied from Redis into Postgres every this many
+    #: appends, or every `transcript_flush_interval_s`, whichever comes first, plus once at
+    #: close. So a SIGKILL costs seconds of transcript rather than the whole meeting, which is
+    #: the entire reason this is not a close-time-only write.
+    transcript_flush_turns: int = 20
+    transcript_flush_interval_s: float = 15.0
+
+    #: Bounds the close-time flush. uvicorn's graceful shutdown is 10s and the drain loop has
+    #: already spent some of it, so this has to stay well under that -- otherwise the last
+    #: turns are lost anyway, which is the exact failure the incremental flush prevents.
+    persist_close_timeout_s: float = 5.0
+
+    #: Writes queued for the background writer before the oldest is dropped. Nothing on the
+    #: audio or answer path may block on a database, so every write from those paths is a
+    #: put_nowait and this is the overflow bound -- the same policy, and the same reasoning, as
+    #: `_send` and the caption frame queue in session.py.
+    persist_queue_size: int = 512
+
+    #: Record what the pipeline throws away: echo-suppressed mic finals, hallucination-filtered
+    #: text, prompt echoes, and utterances dropped under overload. All four are heuristic
+    #: decisions that delete something a human actually said, and none of them is tunable
+    #: without the data. Turn it off if you would rather not keep it.
+    persist_discarded: bool = True
+
+    #: Per-command and connect bounds on Redis. Low on purpose: the alternative to failing
+    #: fast here is a hung ask, and a hung ask is worse than a transcript read that falls back.
+    redis_socket_timeout_s: float = 1.0
+    redis_connect_timeout_s: float = 1.0
+
+    #: How often the background probe refreshes what /healthz reports about the two stores.
+    #: /healthz never does I/O itself: it is polled, and a blackholed Redis must not hang it.
+    health_probe_interval_s: float = 30.0
+
     def _provider_config(
         self, provider: str, *, base_url: str, model: str, default_model: str = ""
     ) -> tuple[str, str | None, str]:
@@ -387,6 +494,35 @@ class Settings(BaseSettings):
     def quick_answers_enabled(self) -> bool:
         return bool(self.answer_quick_provider_config()[1])
 
+    def persistence_enabled(self) -> bool:
+        """Whether the durable half (Postgres) is configured."""
+        return bool(self.database_url)
+
+    def transcript_store_enabled(self) -> bool:
+        """Whether the live half (Redis) is configured, and so whether the server owns the
+        transcript on this build. The client is told, in `ready`: it cannot infer it, because
+        "the server kept nothing" and "the server kept it and will use it" look identical from
+        the outside.
+        """
+        return bool(self.redis_url)
+
+    def database_url_safe(self) -> str | None:
+        """The URL with the password replaced, for the one log line that mentions it.
+
+        A connection string is the one setting in this file that is a credential, and it ends
+        up in startup logs, error paths and `/healthz` debugging. Redact it once, here, rather
+        than hope every call site remembers.
+        """
+        if not self.database_url:
+            return None
+        split = urlsplit(self.database_url)
+        if split.password is None:
+            return self.database_url
+        host = split.hostname or ""
+        if split.port:
+            host = f"{host}:{split.port}"
+        return urlunsplit(split._replace(netloc=f"{split.username or ''}:***@{host}"))
+
     def caption_model_path(self) -> Path:
         return Path(self.caption_model_dir) / self.caption_model
 
@@ -410,6 +546,29 @@ class Settings(BaseSettings):
         # string fails validation and the server will not start.
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("database_url", "redis_url", mode="before")
+    @classmethod
+    def _blank_is_off(cls, value: object) -> object:
+        # `MS_DATABASE_URL=` in a .env has to mean "off", not an empty string that later fails
+        # to connect. Same reasoning as `_blank_is_no_cap` above: a commented-out line and a
+        # blank one should behave the same way.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _asyncpg_driver(cls, value: object) -> object:
+        # Every tool, dashboard and connection string in the world prints `postgresql://`, and
+        # SQLAlchemy routes that to psycopg2 -- a *blocking* driver, on the event loop that
+        # also runs the real-time audio path. Rewrite it rather than make this a startup
+        # failure the operator has to decode.
+        if isinstance(value, str):
+            for scheme in ("postgresql://", "postgres://"):
+                if value.startswith(scheme):
+                    return f"postgresql+asyncpg://{value[len(scheme) :]}"
         return value
 
     @field_validator("vad_mode")

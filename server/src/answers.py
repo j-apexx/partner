@@ -30,6 +30,8 @@ from typing import Protocol
 
 import httpx
 
+from transcript import OMISSION_MARKER
+
 logger = logging.getLogger(__name__)
 
 #: Providers this engine can drive. Kept here rather than imported from `config` so the
@@ -234,11 +236,13 @@ def compose_system_prompt(role_prompt: str) -> str:
 
 
 #: Marks a transcript whose oldest turns were dropped, so the model knows it is looking at the
-#: tail of a longer conversation rather than the start of a short one. The same literal lives in
-#: the client, at `client_cli/src/transcript.py`, which trims for its own reasons -- duplicated
-#: rather than shared because the two applications never import each other (only `protocol`
-#: does), and a prompt convention is not wire format.
-TRANSCRIPT_OMITTED_MARKER = "[earlier conversation omitted]"
+#: tail of a longer conversation rather than the start of a short one.
+#:
+#: Defined in `transcript.py`, which is the module that renders the text this one trims, and
+#: aliased here under the name it has always had. Still duplicated in the *client*, at
+#: `client_cli/src/transcript.py` -- the two applications never import each other (only
+#: `protocol` does), and a prompt convention is not wire format.
+TRANSCRIPT_OMITTED_MARKER = OMISSION_MARKER
 
 
 def recent_transcript(transcript: str, *, max_chars: int) -> str:

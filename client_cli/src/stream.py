@@ -261,15 +261,21 @@ class TranscriptionClient:
         self.config = config
         self.renderer = renderer
         self.stats = SessionStats()
+        #: Minted once per process and re-sent on every reconnect, which is what lets a server
+        #: with a store treat all of this process's connections as one meeting.
         self.session_id = str(uuid.uuid4())
-        # The interview, kept here rather than on the server: a reconnect builds a fresh
-        # server-side session, and losing the context mid-interview is exactly the failure
-        # this feature cannot have.
+        # The interview. Still accumulated here even when the server keeps its own, because
+        # this buffer has three jobs and only one of them has moved: it is the model for what
+        # is on screen, it answers "has anything been said yet?" on the hotkey, and it is the
+        # fallback for an older server or one whose store is unreachable.
         self.transcript = TranscriptBuffer(
             max_chars=ASK_CONTEXT_CHARS,
             max_turns=ASK_CONTEXT_TURNS,
             partial_ttl_s=ASK_PARTIAL_TTL_S,
         )
+        #: Set from `ready`. False until a server says otherwise, which is also what an older
+        #: server that never sends the field leaves it as.
+        self._server_owns_transcript = False
         self._ask_id: str | None = None
         self._asked_at = 0.0
         self._stop = threading.Event()
@@ -496,16 +502,17 @@ class TranscriptionClient:
         # Opened locally rather than waiting for `answer_start`, so the candidate sees
         # something happen on the keypress instead of after a round trip.
         self.renderer.answer_start(self._ask_id)
-        self._sink.push_front(
-            ControlItem(
-                {
-                    "type": "ask",
-                    "ask_id": self._ask_id,
-                    "system_prompt": self.config.system_prompt,
-                    "transcript": transcript,
-                }
-            )
-        )
+        payload: dict = {
+            "type": "ask",
+            "ask_id": self._ask_id,
+            "system_prompt": self.config.system_prompt,
+        }
+        if not self._server_owns_transcript:
+            # Omitted when the server has its own, which saves twelve kilobytes per keypress --
+            # and more importantly means the answer is written from the server's transcript,
+            # which survived the reconnect this one may not have.
+            payload["transcript"] = transcript
+        self._sink.push_front(ControlItem(payload))
 
     def _handle(self, message: dict) -> None:
         match message.get("type"):
@@ -556,10 +563,15 @@ class TranscriptionClient:
                 # The pre-answer engine too: a misconfigured bridge is worth seeing at
                 # connect time rather than at the moment it was supposed to buy two seconds.
                 quick = message.get("answers_quick") or "off"
+                # Learned per connection, not once per process: a reconnect may land on a
+                # differently configured server, or on the same one with its store now down.
+                self._server_owns_transcript = message.get("transcript_owner") == "server"
+                transcript_owner = "server" if self._server_owns_transcript else "client"
                 self.renderer.status(
                     f"connected: {message.get('model')} on {message.get('device')}"
                     f" ({message.get('compute_type')}), language={language}"
                     f", captions={captions}, answers={answers}, quick={quick}"
+                    f", transcript={transcript_owner}"
                 )
             case "loading":
                 self.renderer.status(message.get("message", "server is loading the model"))

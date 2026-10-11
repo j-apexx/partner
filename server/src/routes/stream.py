@@ -91,6 +91,17 @@ async def stream(ws: WebSocket) -> None:
             return
 
     settings = state.settings
+    # Opened before the session and closed after it, by this route: the recorder outlives
+    # `Session.close()` on purpose, because that cancels the session's own tasks before the
+    # drain loop has produced the meeting's last finals -- and those are exactly the turns the
+    # close-time snapshot exists to save. Never raises; a dead store yields a null recorder.
+    recorder = await state.persistence.open_session(
+        session_id=session_id,
+        sources=sources,
+        client=hello.get("client"),
+        language=hello.get("language"),
+        t0_epoch_ms=hello.get("t0_epoch_ms"),
+    )
     session = Session(
         session_id=session_id,
         settings=settings,
@@ -99,8 +110,12 @@ async def stream(ws: WebSocket) -> None:
         answer_engine=state.answer_engine,
         quick_answer_engine=state.quick_answer_engine,
         sources=sources,
+        recorder=recorder,
     )
     await session.start()
+    # Loading this meeting's existing turns, if it has any. Off the critical path: a reconnect
+    # must not wait for it, and the first ask is bounded separately.
+    prime = asyncio.create_task(recorder.prime(), name=f"prime-{session_id[:8]}")
     writer = asyncio.create_task(_writer(ws, session), name=f"writer-{session_id[:8]}")
 
     await ws.send_json(
@@ -123,6 +138,11 @@ async def stream(ws: WebSocket) -> None:
                 if state.quick_answer_engine is not None
                 else None
             ),
+            # Which end is the authority on the transcript for this connection. A capability
+            # flag rather than something the client can infer: from the outside, "the server
+            # kept nothing" and "the server kept it and will use it" look identical, and
+            # guessing wrong in either direction fails an interview rather than a request.
+            "transcript_owner": "server" if recorder.owns_transcript else "client",
         }
     )
     logger.info(
@@ -132,17 +152,26 @@ async def stream(ws: WebSocket) -> None:
         hello.get("client", "unknown"),
     )
 
+    close_reason = "disconnected"
     try:
-        await _receive_loop(ws, session)
+        close_reason = await _receive_loop(ws, session)
     except _DISCONNECTS:
         logger.info("session %s disconnected", session_id)
     except Exception:
+        close_reason = "error"
         logger.exception("session %s failed", session_id)
     finally:
         # Flush and drain before killing the writer, so the last sentence still gets sent.
         await session.close()
         with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
             await asyncio.wait_for(session.out.join(), timeout=5.0)
+        # After session.close(), so the meeting's last finals exist to be snapshotted, and
+        # before the socket goes: this is the only place that records how it ended.
+        prime.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await prime
+        with contextlib.suppress(Exception):
+            await recorder.close(close_reason)
         writer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await writer
@@ -153,18 +182,22 @@ async def stream(ws: WebSocket) -> None:
         logger.info("session %s closed", session_id)
 
 
-async def _receive_loop(ws: WebSocket, session: Session) -> None:
-    """Read frames until the client goes away.
+async def _receive_loop(ws: WebSocket, session: Session) -> str:
+    """Read frames until the client goes away, and say how it went.
 
     Uses the raw ASGI message rather than ``receive_bytes``/``receive_json``: those assume
     which kind of frame arrived and raise ``KeyError`` when the client interleaves a text
     control frame into the binary audio stream, which this protocol explicitly allows.
+
+    Returns the close reason, recorded against the connection: ``bye`` for a client that said
+    goodbye, ``disconnected`` for one that just went away. The difference is worth keeping --
+    a meeting full of `disconnected` connections is a flaky network, not a tidy exit.
     """
     while True:
         message = await ws.receive()
         kind = message.get("type")
         if kind == "websocket.disconnect":
-            return
+            return "disconnected"
         if kind != "websocket.receive":
             continue
 
@@ -182,7 +215,7 @@ async def _receive_loop(ws: WebSocket, session: Session) -> None:
         if text is None:
             continue
         if not await _handle_control(ws, session, text):
-            return
+            return "bye"
 
 
 async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
@@ -216,7 +249,21 @@ async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
             # every ask ends with an answer_end.
             session.on_ask(msg)
         case "hello":
-            pass  # re-hello after a reconnect on the same socket: nothing to do
+            # Re-hello on a live socket: still nothing to do, but no longer a pure no-op
+            # decision. The session_id now selects which meeting's transcript this connection
+            # appends to, so honouring a change would re-key a session mid-flight and splice
+            # two interviews together. Ignoring it is the safe answer; saying so is the point.
+            if (
+                isinstance(sent := msg.get("session_id"), str)
+                and sent
+                and sent != session.session_id
+            ):
+                logger.warning(
+                    "session %s: ignoring a repeat hello for a different session_id (%s). "
+                    "The transcript stays with the id this socket opened with.",
+                    session.session_id,
+                    sent,
+                )
         case other:
             session.warn("unknown_control", f"ignoring control message {other!r}")
     return True

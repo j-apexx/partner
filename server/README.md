@@ -53,6 +53,13 @@ ones worth touching:
 | `MS_ANSWER_QUICK_TOTAL_TIMEOUT_S`| `3` | also how long the full answer may be held back behind the bridge |
 | `MS_ANSWER_QUICK_CONTEXT_CHARS`| `2000` | how much transcript the bridge is sent, from the end; 0 sends all of it |
 | `MS_ANSWER_QUICK_CAN_FINISH`| `true` | let a bridge that reports it finished cancel the full answer (small talk, single facts) |
+| `MS_DATABASE_URL`          | unset   | `postgresql://…`; unset means nothing is stored — see below  |
+| `MS_REDIS_URL`             | unset   | the live transcript; unset means the client keeps owning it  |
+| `MS_ASK_CONTEXT_CHARS`     | `12000` | transcript sent to the answer proper; takes over from the client's own cap |
+| `MS_TRANSCRIPT_MAX_TURNS`  | `200`   | turns read from the end at ask time, before character trimming |
+| `MS_TRANSCRIPT_READ_TIMEOUT_S` | `0.5` | hard bound on resolving a transcript; falls back to the client's |
+| `MS_TRANSCRIPT_FLUSH_TURNS`| `20`    | snapshot cadence, so a `SIGKILL` costs seconds not a meeting   |
+| `MS_PERSIST_DISCARDED`     | `true`  | record echo-suppressed, filtered and dropped utterances        |
 
 `MS_WHISPER_LOCAL_FILES_ONLY=true` and `MS_WHISPER_DOWNLOAD_ROOT=/path` are available for
 air-gapped or pre-seeded deployments.
@@ -72,6 +79,9 @@ All paths below are under `src/`.
 | `fetch_models.py` | downloads the streaming caption model                                 |
 | `stabilizer.py` | LocalAgreement-2; needed only by the whisper caption engine              |
 | `session.py`    | one session per connection, holding both sources                        |
+| `transcript.py` | renders turns into the text a model sees; pure, and byte-identical to the client's |
+| `passwords.py`  | argon2id hashing for the users table                                    |
+| `store/`        | persistence: Redis for the live transcript, Postgres for the record     |
 | `echo.py`       | correlates the two channels to catch speaker-to-mic bleed               |
 | `filters.py`    | text normalisation and the hallucination filter                         |
 | `routes/stream.py` | the WebSocket endpoint: receive loop, single writer task             |
@@ -94,11 +104,18 @@ caption lines would stop lining up with the finals that replace them.
 
 ## Answers
 
-`ask` arrives on the same WebSocket as the audio and carries both its own system prompt and its
-own transcript, so **the server holds no conversation state.** That is deliberate: there is no
-session registry, a reconnect builds a fresh `Session`, and a transcript kept here would be
-wiped mid-interview. The client already receives every final and partial, so it accumulates one
-that survives the socket. See `client_cli/src/transcript.py`.
+`ask` arrives on the same WebSocket as the audio and carries its own system prompt. Whether it
+also carries a transcript depends on which end owns one — see **Persistence** below. With
+`MS_REDIS_URL` set the server accumulates the interview itself and `ask` needs only the prompt;
+without it, the client sends its own transcript exactly as it always did, and the server holds
+no conversation state at all.
+
+The reasoning for the original arrangement is worth keeping, because it is what the store had
+to answer: a `Session` dies with its socket, so a transcript kept *on the session* would be
+wiped by the reconnect it is most needed across. The fix is not to keep it on the session. It
+is keyed by the `session_id` from the hello — which the client mints once per process and
+re-sends on every reconnect — in a store that outlives the connection, so a reconnect now
+*gains* the interview instead of losing it.
 
 The prompt is two layers, and the split is the point. The client's text says *what* to answer —
 the role, the seniority, the domain. `OUTPUT_CONTRACT` in `answers.py` says *how*: plain
@@ -201,6 +218,127 @@ Hosted model ids are retired on short notice. A dead one returns 404, which is r
 `answer_bad_request` naming the setting for the stage that used it — `MS_ANSWER_MODEL` or
 `MS_ANSWER_QUICK_MODEL`.
 
+## Persistence
+
+Off by default. Unset `MS_DATABASE_URL` and `MS_REDIS_URL` and the server behaves exactly as it
+did before any of this existed: nothing is stored, an ask answers from the transcript the client
+sent, `/healthz` reports `null` for both, and no failure here can touch a session. Same policy
+as answers and captions, for the same reason.
+
+The two halves are independent:
+
+- **Redis** holds the live transcript, and is what makes the *server* the owner of the
+  interview. Set it and `ready` carries `transcript_owner: "server"`, after which the client
+  stops sending 12 KB on every keypress.
+- **PostgreSQL** holds the durable record: users, meetings and their connections, the transcript
+  snapshot, the lines the pipeline discarded, and every ask with both its answer stages.
+
+Redis alone gives a transcript that survives a reconnect but not a restart. Postgres alone
+records meetings, asks and answers but no transcript turns, because the snapshot is written
+*from* the Redis stream.
+
+```bash
+createdb meeting_support
+export MS_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support
+export MS_REDIS_URL=redis://127.0.0.1:6379/0
+uv run alembic -c server/alembic.ini upgrade head
+```
+
+Run Alembic from the **repository root**, where `.env` lives — `server/.env` is never read. The
+URL comes from `MS_DATABASE_URL` rather than `alembic.ini`, so no credential is committed and
+the server and its migrations cannot disagree about which database they mean. If you edit
+`store/models.py`, `uv run alembic -c server/alembic.ini check` tells you whether a migration is
+missing; the server itself compares its applied revision against head at startup and **disables
+the Postgres half with a loud log line** rather than writing against a schema it does not match.
+
+Run Redis with `maxmemory-policy noeviction`. Under any evicting policy the live transcript can
+be thrown away mid-meeting and the model then reads a silently shortened one, with no error
+anywhere. A three-hour meeting is roughly half a megabyte, so this costs nothing to get right;
+the server probes the policy at startup and warns.
+
+### Two identities, and one ordering
+
+`session_id` is a uuid4 the **client** mints once per process and re-sends on every reconnect,
+but each reconnect builds a brand-new `Session` whose per-source `seq` restarts at 0. So what
+the protocol calls a session splits in two: a `meetings` row, which spans reconnects, and a
+`connections` row per socket. `meetings.id` is a `uuid5` of the client's `session_id`, which
+means the meeting id needs no database round trip (so Redis works without Postgres) and
+client-supplied text never ends up in a Redis key.
+
+Ordering is `turn_no`, a dense monotonic per-meeting counter allocated by Redis, and **nothing
+else**. Never sort a transcript by `start_s`: those are offsets into one source's own audio
+timeline, the two sources' timelines are not comparable, and `source_restart` resets them to 0
+mid-meeting — so `(source, start)` collides. `turn_no` is arrival order, which is also the order
+the candidate saw. `client_cli/src/transcript.py` reached the same conclusion independently.
+
+`turn_no` is also why `meetings.turn_count` exists. The counter lives in Redis and can expire or
+be evicted; if it restarted from 1 while Postgres still held rows, the snapshot's
+`ON CONFLICT DO NOTHING` would discard every new turn as a duplicate of an old one — silent data
+loss. So the counter is reseeded from `turn_count` whenever a connection opens.
+
+### What gets written, and when
+
+Finals go to Redis the moment they go to the socket. The snapshot into Postgres runs every
+`MS_TRANSCRIPT_FLUSH_TURNS` turns or `MS_TRANSCRIPT_FLUSH_INTERVAL_S` seconds, plus once at
+close, so a `SIGKILL` costs seconds of transcript rather than a whole meeting. The Redis cursor
+advances only after Postgres commits, so a crash in between re-copies a few turns into an
+idempotent upsert instead of losing them.
+
+Everything else is queued to a single background writer with a bounded queue that **drops** when
+full — the same policy as `Session._send`, because nothing on the audio or answer path may block
+on a database.
+
+Three things are recorded that the pipeline used to destroy, and they are the reason
+`discarded_turns` and a couple of `answer_stages` columns exist at all:
+
+- **echo-suppressed finals, filtered hallucinations, prompt echoes and overload drops**
+  (`MS_PERSIST_DISCARDED`). Each is a threshold that, when wrong, deletes something a human
+  said; none was tunable without the text it removed. An overload drop has no text, because the
+  audio was never transcribed — but the hole it leaves in the transcript was otherwise invisible.
+- **the abandoned answer** — `answer_stages.shown = false`. When a pre-answer's `COMPLETE`
+  verdict cancels the answer proper, that answer was already partly generated and already
+  billed. Storing it is the only way to find out whether `MS_ANSWER_QUICK_CAN_FINISH` is making
+  good calls, by reading the bridge next to the essay it replaced.
+- **the quick stage's hidden fields** — `verdict`, `clean`, `received_chars` — and
+  `first_token_at` on both stages, which turns every hand-measured latency claim in `config.py`
+  into a query.
+
+### Where it must not get in the way
+
+The ask path is the one that matters. A transcript is resolved from an **in-process mirror** of
+the turns, not from Redis — filled once at connect time, off the critical path — so the common
+case does no I/O at all before the line in `Session._run_ask` that spawns the pre-answer. That
+is not only about latency: once the client has been told the server owns the transcript it stops
+sending one, so a Redis that dies mid-interview would otherwise leave an ask with nothing to
+answer from. With the mirror, a store that fails after the handshake costs durability and the
+pre-reconnect history, never the interview in progress.
+
+`Session._resolve_transcript` can neither raise nor exceed `MS_TRANSCRIPT_READ_TIMEOUT_S`, and
+the timeout is applied **there rather than inside the store**: a bound that only exists in the
+implementation covers the blocking this version knows about, not the kind nobody predicted. It
+sits in front of the exactly-one-`answer_end` invariant, so it falls back to the client's
+transcript on anything at all.
+
+The recorder's lifecycle belongs to the **route**, not the session: `Session.close()` cancels its
+own tasks before the drain loop has produced the meeting's last finals, which are exactly the
+turns the close-time snapshot exists to save.
+
+### One thing to know before populating `user_id`
+
+`session_id` is client-chosen and unvalidated, and the meeting key is unique on it. Two clients
+that pick the same value share a meeting and interleave transcripts — which means one person's
+interview can appear in another's prompt, and a reconnect is indistinguishable from a collision
+on the wire. That is an accepted risk for a single-user local server, and the server logs a
+warning when a hello joins a meeting that already has an open connection. It stops being
+acceptable the moment `meetings.user_id` is actually populated: the key then has to become
+`(user_id, client_session_id)`, with `user_id` `NOT NULL`, since Postgres treats NULLs as
+distinct in a unique index. There is a migration attached to that decision.
+
+The `users` table ships with the schema but nothing authenticates yet. It stores
+`password_hash` (argon2id) and has no `password` column; `passwords.py` notes that both hashing
+functions must move to a thread when a login flow arrives, since argon2 is 50-100 ms of CPU on
+the loop that also runs the audio path.
+
 ## Things that look like details but are not
 
 **`transcribe()` returns a lazy generator.** Only feature extraction happens when you call it;
@@ -236,6 +374,24 @@ still loading.
 
 **The route closes the socket explicitly.** Starlette does not close it when the handler
 returns, so a client that keeps reading would wait forever.
+
+**A transcript is ordered by `turn_no`, never by a timestamp.** `start_s` and `end_s` are
+offsets into one source's *own* audio timeline. The two sources' timelines are not comparable,
+and `source_restart` resets one to 0 mid-meeting, so `(source, start)` collides and a sort by
+either silently interleaves one part of the conversation into another. `turn_no` is a dense
+per-meeting append counter and is the only ordering in the system. There is a test that fails if
+this is forgotten.
+
+**The server-side renderer must match the client's byte for byte.** Both output contracts were
+tuned against that exact text, and `recent_transcript` trims it line by line assuming one line
+is one merged turn. `server/tests/test_transcript_render.py` and
+`client_cli/tests/test_transcript.py` assert the same golden string from both sides.
+
+**Live captions belong in the prompt.** Whisper's final lands ~4 s after the interviewer stops
+talking and the candidate presses the key well inside that window, so at ask time the question
+frequently exists *only* as a caption partial. Only finals are stored, so a transcript rendered
+from stored turns alone drops the question being asked — which is a severe regression that no
+test built from completed utterances would catch.
 
 **Audio frames are not compressed.** uvicorn and the `websockets` client both enable
 permessage-deflate by default; zlib-compressing PCM 25 times a second burns the CPU the model

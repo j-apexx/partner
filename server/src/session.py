@@ -14,9 +14,31 @@ Concurrency shape:
 * everything outbound goes onto :attr:`out`, drained by a single writer task in the route,
   because Starlette's ``WebSocket`` is not safe for concurrent sends.
 
-The session holds no transcript. The client accumulates one (it receives every final and
-partial anyway) and sends it with each ask, so an ask is unaffected by a reconnect -- which
-builds a fresh session and would otherwise wipe the interview context mid-conversation.
+The session holds no transcript *itself*, and that part has not changed -- a ``Session`` dies
+with its socket, so anything kept here would be wiped by the reconnect it is most needed
+across. What changed is that there is now somewhere else to put it: a :class:`SessionRecorder`,
+owned by the route rather than by this object, keyed by the ``session_id`` from the hello --
+which the client mints once per process and re-sends on every reconnect. So the server
+accumulates the interview across connections, and an ``ask`` no longer has to carry one.
+
+The client still sends its transcript when the server has no store, and the server still
+prefers one over refusing an ask, so both arrangements work. ``ready`` says which is in force,
+as ``transcript_owner``.
+
+Six places talk to the recorder, and each is placed rather than convenient:
+
+* :meth:`_transcribe_final` appends the turn immediately *after* sending the final, so stored
+  order is wire order and a slow store never delays the text;
+* :meth:`_caption_feed` retains the live caption, in memory, because at ask time the question
+  often exists only as one;
+* :meth:`_enqueue` and :meth:`_transcribe_final` record what the pipeline discards;
+* :meth:`_run_ask` resolves the transcript, under a timeout it cannot exceed, and records the
+  finished ask and both its stages.
+
+Every one of those is wrapped. A store is an enhancement, like captions and answers, and the
+thing it must never do is break a live interview -- so none of them can raise into the audio
+path, and :meth:`_resolve_transcript` can neither raise nor hang, because it sits in front of
+the exactly-one-``answer_end`` invariant.
 """
 
 from __future__ import annotations
@@ -27,6 +49,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -44,6 +67,8 @@ from echo import EchoSuppressor
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
 from segmenter import Utterance, VadSegmenter
+from store.persistence import NULL_RECORDER, SessionRecorder
+from store.records import AskRecord, DiscardRecord, ResolvedTranscript, StageRecord
 from transcriber import Transcriber, pcm_to_float32
 
 logger = logging.getLogger(__name__)
@@ -52,6 +77,25 @@ OUT_QUEUE_SIZE = 256
 #: Audio frames that may wait for the caption decoder (~2s at 20ms frames).
 CAPTION_QUEUE_FRAMES = 100
 _WATCHDOG_INTERVAL = 0.5
+
+
+def _filter_detail(result) -> dict:
+    """The whisper metrics behind a filtered-out utterance.
+
+    These are computed on every final, consulted by ``HallucinationFilter`` and then thrown
+    away -- they never reach the client and have never been stored. Recording them next to the
+    text they rejected is what makes the three thresholds in ``filters.py`` tunable against
+    real meetings rather than by feel. Worst segment only: that is the one the filter judged.
+    """
+    if not result.segments:
+        return {}
+    worst = max(result.segments, key=lambda s: s.no_speech_prob)
+    return {
+        "no_speech_prob": round(worst.no_speech_prob, 4),
+        "avg_logprob": round(worst.avg_logprob, 4),
+        "compression_ratio": round(worst.compression_ratio, 4),
+        "segments": len(result.segments),
+    }
 
 
 @dataclass(slots=True)
@@ -93,6 +137,18 @@ class _QuickStage:
     #: Set only on the one path where the stream ran to its end without raising. A bridge that
     #: died mid-sentence stops mid-sentence, whatever its first line promised.
     clean: bool = False
+    #: Everything this stage sent, accumulated for the record only -- the deltas themselves are
+    #: already gone down the socket. Appended to only when something is recording, so a server
+    #: with no store allocates nothing here.
+    text: list[str] = field(default_factory=list)
+    #: Timings. `first_token` is the number every latency claim in config.py and the README
+    #: rests on, and until now it has only ever been measured by hand.
+    started_at: datetime | None = None
+    first_token_at: datetime | None = None
+    ended_at: datetime | None = None
+    #: What was actually asked for, so the record names the model that wrote the text rather
+    #: than the one configured now.
+    model: str | None = None
 
 
 @dataclass(slots=True)
@@ -119,6 +175,23 @@ class _PrimaryStage:
     #: the candidate has to stop and interpret mid-sentence, about a request that no longer has
     #: anything to do with what is on their screen.
     frames: list[dict] = field(default_factory=list)
+    #: Everything this stage generated, kept separately from `buffer` because that is drained
+    #: as it flushes. This is the record, and on the abandoned path it is the *only* record:
+    #: `_abandon_primary` throws away text that was generated and billed for, which is text
+    #: nobody could previously look at to find out whether dropping it was the right call.
+    text: list[str] = field(default_factory=list)
+    #: False once the stage has been abandoned. The single most useful column in the schema:
+    #: it is what makes `answer_quick_can_finish` measurable instead of a hope.
+    shown: bool = True
+    started_at: datetime | None = None
+    first_token_at: datetime | None = None
+    ended_at: datetime | None = None
+    model: str | None = None
+    #: The provider's own finish reason, which is not the same thing as `reason` above.
+    finish_reason: str | None = None
+    #: Set when this stage produced an error frame, so a failure is queryable rather than only
+    #: visible in whatever the candidate saw.
+    error_code: str | None = None
 
 
 @dataclass
@@ -162,6 +235,7 @@ class Session:
         caption_engine: CaptionEngine | None = None,
         answer_engine: AnswerEngine | None = None,
         quick_answer_engine: AnswerEngine | None = None,
+        recorder: SessionRecorder | None = None,
     ) -> None:
         self.session_id = session_id
         self.settings = settings
@@ -171,6 +245,12 @@ class Session:
         self.quick_answer_engine = quick_answer_engine
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
+        #: Where finals, asks and answers are recorded, and where a reconnect's transcript
+        #: comes back from. Defaults to a shared no-op rather than `None` so the six call
+        #: sites below stay unconditional: an `if` at each of them would put a branch on the
+        #: audio path for a feature that is turned off. Its lifecycle belongs to the route
+        #: that opened it, not to this session -- see `close`.
+        self._recorder: SessionRecorder = recorder or NULL_RECORDER
 
         self._filter = HallucinationFilter(
             max_no_speech_prob=settings.max_no_speech_prob,
@@ -377,10 +457,16 @@ class Session:
         if not isinstance(prompt, str) or not prompt.strip():
             self._reject(ask_id, "bad_ask", "ask needs a non-empty system_prompt")
             return
-        if not isinstance(transcript, str) or not transcript.strip():
-            self._reject(ask_id, "bad_ask", "ask needs a non-empty transcript")
-            return
-        if len(prompt) + len(transcript) > self.settings.answer_max_request_chars:
+        # `transcript` is now an optional *fallback*: the server has its own, and a client told
+        # so in `ready` stops sending one. So there is no transcript check here any more --
+        # which would reject every ask from such a client. The real gate moved into `_run_ask`,
+        # after resolution, where what is actually going to be answered is known. It is still a
+        # gate: without it a buggy client's empty ask would fire two provider requests at
+        # nothing and show the candidate a confident hallucination mid-interview.
+        fallback = transcript if isinstance(transcript, str) and transcript.strip() else None
+        if len(prompt) + len(fallback or "") > self.settings.answer_max_request_chars:
+            # Bounds the *client-supplied* part, which is all this ever did. A server-owned
+            # transcript is bounded by MS_ASK_CONTEXT_CHARS instead, at render time.
             self._reject(ask_id, "bad_ask", "ask is larger than MS_ANSWER_MAX_REQUEST_CHARS")
             return
 
@@ -401,7 +487,7 @@ class Session:
             return
 
         self._ask = asyncio.create_task(
-            self._run_ask(ask_id, prompt, transcript), name=f"ask-{ask_id[:8]}"
+            self._run_ask(ask_id, prompt, fallback), name=f"ask-{ask_id[:8]}"
         )
 
     # ------------------------------------------------------------------ outbound
@@ -433,16 +519,53 @@ class Session:
             payload["source"] = source
         self._send(payload)
 
+    def _record_discard(
+        self,
+        kind: str,
+        state: SourceState,
+        utterance: Utterance,
+        *,
+        text: str | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        """Note something the pipeline deleted on purpose.
+
+        Synchronous and fire-and-forget, because one of its callers is ``_enqueue`` on the
+        WebSocket receive loop. ``text`` is None for an overload drop, which happened before
+        there was any text to have.
+        """
+        # Guarded for the same reason as `append_final`: one caller is `_enqueue` on the
+        # WebSocket receive loop, where an exception would take the whole session down over a
+        # diagnostic nobody asked for.
+        try:
+            self._recorder.discard(
+                DiscardRecord(
+                    kind=kind,  # type: ignore[arg-type]
+                    source=state.source,
+                    at=datetime.now(UTC),
+                    text=text,
+                    start=utterance.start,
+                    end=utterance.end,
+                    detail=detail or {},
+                )
+            )
+        except Exception:
+            logger.exception("session %s: could not record a discarded turn", self.session_id)
+
     def _enqueue(self, state: SourceState, utterance: Utterance) -> None:
         if len(state.pending) == state.pending.maxlen:
             # Dropping the oldest keeps the transcript close to real time; dropping silently
             # would just look like the server losing words, so tell the client.
-            state.pending.popleft()
+            dropped = state.pending.popleft()
             self.warn(
                 "overload",
                 "server is behind: dropped an utterance. Try a smaller MS_WHISPER_MODEL.",
                 state.source,
             )
+            # No text: this audio was never transcribed, and never will be. But the hole it
+            # leaves in the transcript is otherwise completely invisible, and it is the single
+            # thing that makes "the model answered the wrong question" diagnosable afterwards.
+            self._record_discard("overload", state, dropped)
         state.pending.append(utterance)
         state.wake.set()
 
@@ -495,12 +618,25 @@ class Session:
         text = self._filter.clean(state.source, result)
         if text and self._is_prompt_echo(state, text):
             logger.debug("source %s: dropping prompt echo: %s", state.source, text)
+            self._record_discard("prompt_echo", state, utterance, text=text)
             text = ""
         if not text:
+            # The filter rejected it. Recorded rather than simply dropped: every threshold it
+            # applies is tuned against text exactly like this, and until now the evidence was
+            # destroyed at the moment it was produced.
+            if result.text.strip():
+                self._record_discard(
+                    "hallucination",
+                    state,
+                    utterance,
+                    text=result.text,
+                    detail=_filter_detail(result),
+                )
             return
 
         if state.source == SOURCE_MIC and self._echo is not None:
             if await self._maybe_suppress_echo(state, utterance, text):
+                self._record_discard("echo", state, utterance, text=text)
                 return
         if state.source == SOURCE_SPEAKER and self._echo is not None:
             self._echo.note_speaker_final(utterance.start, utterance.end, text)
@@ -519,6 +655,30 @@ class Session:
                 "reason": utterance.reason,
             }
         )
+        # Immediately after the send, and never before it. Two reasons, and both matter:
+        # `_send` is a `put_nowait` so this cannot delay the line reaching the screen, and
+        # keeping the two adjacent is what guarantees the stored order is the order the
+        # candidate saw. Move this and the transcript starts disagreeing with the transcript.
+        #
+        # Guarded here as well as inside the recorder, and not out of tidiness. This runs
+        # inside `_worker`, whose own handler reports a failure to the client as
+        # `transcribe_failed` -- so an exception escaping would tell the candidate that
+        # transcription broke, about a line that is already on their screen, because a database
+        # was unreachable. A store failure has to be invisible, and that cannot depend on every
+        # present and future recorder being perfectly defensive.
+        try:
+            await self._recorder.append_final(
+                source=state.source,
+                text=text,
+                start=utterance.start,
+                end=utterance.end,
+                seq=seq,
+                reason=utterance.reason,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("session %s: could not record a transcript turn", self.session_id)
 
     async def _await_speaker_catchup(self, speaker: SourceState, until: float) -> None:
         """Block until the speaker channel has been transcribed up to ``until`` seconds.
@@ -662,10 +822,74 @@ class Session:
                 "end": round(end, 3),
             }
         )
+        # Retained for the ask path, which needs it more than it looks. Whisper's final lands
+        # ~4s after the interviewer stops talking and the candidate presses the key well inside
+        # that window, so at ask time the question often exists *only* as this caption. The
+        # client has always folded it into the prompt; now the server has to as well.
+        # Synchronous and in-memory -- the caption decoder must be drained promptly, so this
+        # path takes no I/O. Guarded because the caption loop drops captions entirely on an
+        # unexpected error, and losing live captions to a bookkeeping failure would be a poor
+        # trade.
+        try:
+            self._recorder.note_partial(state.source, update.text)
+        except Exception:
+            logger.exception("session %s: could not note a live caption", self.session_id)
 
     # ------------------------------------------------------------------ answers
 
-    async def _run_ask(self, ask_id: str, system_prompt: str, transcript: str) -> None:
+    def _clamp_transcript(self, text: str, system_prompt: str) -> str:
+        """Trim the transcript to the answer proper's budget, and to a hard ceiling.
+
+        Two limits, because neither alone is enough now. ``MS_ASK_CONTEXT_CHARS`` takes over
+        from the cap the client used to apply, so the prompt stays the size it has always been.
+        ``MS_ANSWER_MAX_REQUEST_CHARS`` is the backstop: it used to bound this path implicitly,
+        since the transcript arrived in a message it was checked against, and a server-owned
+        transcript bypasses that entirely. Note that ``recent_transcript`` treats a limit of 0
+        or less as "no trim", so a budget of 0 would otherwise ship a six-hour meeting.
+        """
+        budget = self.settings.ask_context_chars
+        ceiling = self.settings.answer_max_request_chars - len(system_prompt)
+        if ceiling > 0:
+            budget = min(budget, ceiling) if budget > 0 else ceiling
+        return recent_transcript(text, max_chars=budget)
+
+    async def _resolve_transcript(self, fallback: str | None) -> ResolvedTranscript:
+        """What this ask will be answered from. **Cannot raise, and cannot hang.**
+
+        That is the whole contract, and both halves are load-bearing. ``_run_ask`` is the
+        single owner of the exactly-one-``answer_end`` invariant and this is the first thing it
+        does, so an exception escaping here -- or a store that simply never answers -- would
+        leave a client's "thinking" indicator spinning forever, which is the worst failure this
+        feature has.
+
+        The timeout lives *here*, not in the store. A recorder is free to bound its own waits
+        and the real one does, but a bound that only exists inside the implementation is no
+        bound at all: it covers the blocking this version happens to know about, and the one
+        that matters is the blocking nobody predicted. Wrapping the call means every recorder
+        is bounded, including a future one and including the real one on a path where its own
+        socket timeout fails to fire.
+
+        And it is the right length for the reason the wait exists at all: this sits in the two
+        seconds the candidate has to start speaking, so a slow store is not worth waiting for
+        when the client's own transcript is right there.
+        """
+        try:
+            async with asyncio.timeout(self.settings.transcript_read_timeout_s):
+                return await self._recorder.resolve_transcript(fallback)
+        except TimeoutError:
+            logger.warning(
+                "session %s: the transcript store did not answer within %.2fs; using the "
+                "client's transcript",
+                self.session_id,
+                self.settings.transcript_read_timeout_s,
+            )
+        except Exception:
+            logger.exception("transcript resolution failed; using the client's transcript")
+        if fallback and fallback.strip():
+            return ResolvedTranscript(text=fallback, source="client")
+        return ResolvedTranscript(text="", source="empty")
+
+    async def _run_ask(self, ask_id: str, system_prompt: str, fallback: str | None) -> None:
         """Answer one ask in one or two stages, and end it exactly once whatever happens.
 
         Two requests go out together: a small, fast *pre-answer* -- two or three sentences the
@@ -696,6 +920,23 @@ class Session:
         """
         engine = self.answer_engine
         assert engine is not None  # on_ask refuses the ask when there is no engine
+
+        # First, and before any request is built: the transcript is the one input both stages
+        # need. Bounded and non-raising, so a slow or dead store costs a fraction of a second
+        # and falls back rather than failing the ask.
+        resolved = await self._resolve_transcript(fallback)
+        if not resolved.usable:
+            # Neither the server nor the client has anything to answer from. This is the gate
+            # that replaces on_ask's old transcript check -- answering here would mean two
+            # provider requests against an empty conversation.
+            self._reject(
+                ask_id,
+                "no_transcript",
+                "nothing has been transcribed for this session yet",
+            )
+            return
+        transcript = self._clamp_transcript(resolved.text, system_prompt)
+
         quick = _QuickStage()
         primary = _PrimaryStage()
         #: `answer_start` has to be first on the wire; the pre-answer waits on this.
@@ -732,6 +973,7 @@ class Session:
 
         reason = "stop"
         quick_only = False
+        asked_at = datetime.now(UTC)
         try:
             await self._send_async(start)
             # Only now may the pre-answer send. Relying on `Queue.put` happening not to yield
@@ -769,6 +1011,12 @@ class Session:
                 if task is not None:
                     task.cancel()
             self._send({"type": "answer_end", "ask_id": ask_id, "reason": "superseded"})
+            # Recorded here too, not just on the happy path: a superseded ask is how you find
+            # out the candidate pressed the key again because the first answer was no use.
+            # Synchronous by necessity -- awaiting anything while cancelled raises again.
+            self._record_ask(
+                ask_id, system_prompt, resolved, asked_at, "superseded", False, quick, primary
+            )
             raise
         except Exception:  # pragma: no cover - both children swallow their own failures
             # The backstop under the headline invariant. Both stages report their troubles on
@@ -796,6 +1044,90 @@ class Session:
             # on the wire rather than left to be inferred; see AnswerEnd in the protocol.
             end["quick_only"] = True
         await self._send_async(end)
+        self._record_ask(
+            ask_id, system_prompt, resolved, asked_at, reason, quick_only, quick, primary
+        )
+
+    def _record_ask(
+        self,
+        ask_id: str,
+        system_prompt: str,
+        resolved: ResolvedTranscript,
+        asked_at: datetime,
+        reason: str,
+        quick_only: bool,
+        quick: _QuickStage,
+        primary: _PrimaryStage,
+    ) -> None:
+        """Hand a finished ask to persistence. Synchronous and fire-and-forget.
+
+        It has to be: one of its two callers is the ``CancelledError`` handler above, which
+        cannot await anything. So this builds the record and enqueues it, and a full queue
+        drops it with a log rather than holding up a cancellation.
+
+        Both stages are recorded whatever happened to them, including a primary that was
+        abandoned before anything of it reached the screen -- that one with ``shown=False``,
+        which is the only way to tell afterwards whether dropping it was the right call.
+        """
+        if not self._recorder.enabled:
+            return
+        stages: list[StageRecord] = []
+        if quick.task is not None:
+            stages.append(
+                StageRecord(
+                    stage="quick",
+                    system_prompt=compose_quick_system_prompt(system_prompt),
+                    started_at=quick.started_at or asked_at,
+                    shown=True,
+                    model=quick.model,
+                    provider=self.settings.answer_quick_provider,
+                    text="".join(quick.text),
+                    produced_chars=quick.produced,
+                    received_chars=quick.received,
+                    context_chars=self.settings.answer_quick_context_chars,
+                    finish_reason=quick.finish_reason,
+                    verdict=quick.verdict,
+                    clean=quick.clean,
+                    first_token_at=quick.first_token_at,
+                    ended_at=quick.ended_at,
+                )
+            )
+        if primary.task is not None:
+            stages.append(
+                StageRecord(
+                    stage="primary",
+                    system_prompt=compose_system_prompt(system_prompt),
+                    started_at=primary.started_at or asked_at,
+                    shown=primary.shown,
+                    model=primary.model,
+                    provider=self.settings.answer_provider,
+                    text="".join(primary.text),
+                    produced_chars=primary.produced,
+                    finish_reason=primary.finish_reason,
+                    reason=primary.reason,
+                    first_token_at=primary.first_token_at,
+                    ended_at=primary.ended_at,
+                    error_code=primary.error_code,
+                )
+            )
+        # One of this method's two callers is the `CancelledError` handler in `_run_ask`, and
+        # the other runs just after the terminal `answer_end`. An exception from either would
+        # surface as a failed ask task over an already-answered ask.
+        try:
+            self._recorder.record_ask(
+                AskRecord(
+                    ask_id=ask_id,
+                    role_prompt=system_prompt,
+                    started_at=asked_at,
+                    ended_at=datetime.now(UTC),
+                    end_reason=reason,
+                    quick_only=quick_only,
+                    transcript=resolved,
+                    stages=tuple(stages),
+                )
+            )
+        except Exception:
+            logger.exception("session %s: could not record ask %s", self.session_id, ask_id)
 
     def _bridge_was_enough(self, quick: _QuickStage) -> bool:
         """True when the pre-answer said it was the whole answer, and is believable.
@@ -869,6 +1201,12 @@ class Session:
         task = primary.task
         if task is None:
             return
+        # Recorded as unshown before anything is cleared. This is the flag that makes
+        # `answer_quick_can_finish` measurable: afterwards you can read the bridge that claimed
+        # COMPLETE next to the answer that was thrown away, on real interviews, and find out
+        # how often the verdict was right. Until now this text simply vanished -- generated,
+        # billed for, and unexaminable.
+        primary.shown = False
         task.cancel()
         await self._join(task, "answer")
         primary.frames.clear()
@@ -951,13 +1289,24 @@ class Session:
         # actually sent instead of taking the guardrail on faith. The pre-answer composes its
         # own from the same client role prompt; see _run_quick.
         prompt = compose_system_prompt(system_prompt)
+        recording = self._recorder.enabled
+        primary.started_at = datetime.now(UTC)
+        primary.model = getattr(engine, "model", None) or engine.description
         try:
             async with asyncio.timeout(self.settings.answer_total_timeout_s):
                 async for piece in engine.stream(
                     system_prompt=prompt, transcript=transcript, outcome=outcome
                 ):
+                    if primary.first_token_at is None:
+                        # One branch per stage, on the first piece only. This is the number
+                        # every latency claim in config.py rests on.
+                        primary.first_token_at = datetime.now(UTC)
                     primary.produced += len(piece)
                     primary.buffer.append(piece)
+                    if recording:
+                        # Separate from `buffer`, which is drained as it flushes. Guarded so a
+                        # server with no store does not accumulate a copy of every answer.
+                        primary.text.append(piece)
                     # Coalesce: the provider emits a chunk per token, and one frame each would
                     # swamp the outbound queue. Break early on a newline so the client can
                     # commit whole lines to scrollback as they finish. (Before `show`, `flush`
@@ -967,6 +1316,7 @@ class Session:
             await flush()
             # The provider's own verdict, so a truncated answer does not look complete.
             primary.reason = outcome.get("finish_reason") or "stop"
+            primary.finish_reason = outcome.get("finish_reason")
             if not primary.produced:
                 # A stream that ends having said nothing is the hardest failure to diagnose
                 # from the outside: the candidate sees "thinking..." and then nothing at all.
@@ -1003,10 +1353,12 @@ class Session:
         except AnswerError as exc:
             await flush()
             primary.reason = "stalled" if exc.code == "answer_stalled" else "error"
+            primary.error_code = exc.code
             primary.frames.append({"type": "error", "code": exc.code, "message": str(exc)})
         except Exception:
             await flush()
             primary.reason = "error"
+            primary.error_code = "answer_failed"
             logger.exception("session %s: answer %s failed", self.session_id, ask_id)
             primary.frames.append(
                 {
@@ -1015,6 +1367,10 @@ class Session:
                     "message": "generating an answer failed",
                 }
             )
+        finally:
+            # Every path, cancellation included: the record wants to know when this stage
+            # stopped even when the orchestrator threw its output away.
+            primary.ended_at = datetime.now(UTC)
 
     async def _run_quick(
         self,
@@ -1060,6 +1416,8 @@ class Session:
             # `_bridge_was_enough` read: a stage that claimed to be a complete answer and
             # emitted nothing is not one, and that falls out of counting *sent* characters.
             quick.produced += len(text)
+            if self._recorder.enabled:
+                quick.text.append(text)
             await self._send_async(
                 {"type": "answer_delta", "ask_id": ask_id, "text": text, "stage": "quick"}
             )
@@ -1082,6 +1440,8 @@ class Session:
 
         def take(piece: str) -> None:
             nonlocal prefix
+            if quick.first_token_at is None:
+                quick.first_token_at = datetime.now(UTC)
             quick.received += len(piece)
             if decided:
                 buffer.append(piece)
@@ -1093,6 +1453,8 @@ class Session:
         # The bridge answers the last turn, so it is sent the tail rather than the interview:
         # every character here is paid for in time to first token. See recent_transcript.
         recent = recent_transcript(transcript, max_chars=self.settings.answer_quick_context_chars)
+        quick.started_at = datetime.now(UTC)
+        quick.model = getattr(engine, "model", None) or engine.description
         try:
             async with asyncio.timeout(self.settings.answer_quick_total_timeout_s):
                 async for piece in engine.stream(
@@ -1156,6 +1518,8 @@ class Session:
                 decide(final=True)
             await flush()
             logger.exception("session %s: pre-answer %s failed", self.session_id, ask_id)
+        finally:
+            quick.ended_at = datetime.now(UTC)
 
     # ------------------------------------------------------------------ watchdog
 

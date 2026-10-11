@@ -7,6 +7,10 @@ A session is a **single** WebSocket connection carrying **both** audio sources:
 - source `0` = microphone, rendered as `You:`
 - source `1` = system output / speaker loopback, rendered as `They:`
 
+The `session_id` in the hello names something longer-lived than one connection, though: the
+client mints one per process and re-sends it on every reconnect, so a server with a transcript
+store treats all of those connections as a single meeting.
+
 ## Handshake
 
 1. Client sends a `hello` text frame.
@@ -20,8 +24,19 @@ server reads the raw ASGI message rather than `receive_bytes`/`receive_json`.
 
 ## Asking for an answer
 
-`ask` carries its own `system_prompt` and its own `transcript`, so the server keeps no
-conversation state and an ask is unaffected by a reconnect. It is answered with one
+`ask` carries its own `system_prompt`. The `transcript` is **optional**: a server with a
+transcript store accumulates one itself, against the `session_id` from the hello — which the
+client mints once per process and re-sends on every reconnect — and says so in `ready` as
+`transcript_owner: "server"`. A client told that can stop sending one; one that keeps sending it
+works against every server, and the field is used as a fallback whenever the server has nothing
+for that session. If neither end has a transcript the ask is refused, with a `no_transcript`
+warning and the usual single `answer_end`.
+
+Absent `transcript_owner` means `client`, which is what an older server sends. Guessing rather
+than reading it is unsafe in both directions: from the outside, "the server kept nothing" and
+"the server kept it and will use it" look identical.
+
+It is answered with one
 `answer_start`, zero or more `answer_delta` (incremental — append, never replace), and
 **exactly one** `answer_end`, on every path including every failure. All four carry the
 client's `ask_id`; a second `ask` supersedes the first, so a client must discard messages for

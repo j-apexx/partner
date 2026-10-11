@@ -113,6 +113,32 @@ def test_no_omission_marker_when_nothing_was_dropped():
     assert OMISSION_MARKER not in buf.render()
 
 
+def test_renders_the_same_text_as_the_server():
+    """The parity contract. The server owns the transcript now, and the text a model sees must
+    not have changed when ownership moved -- both output contracts were tuned against this
+    shape, and the server's `recent_transcript` trims it line by line assuming one line is one
+    merged turn.
+
+    The same literal is asserted from the other side in
+    `server/tests/test_transcript_render.py` -- `test_matches_the_clients_renderer`. Two pinned
+    copies rather than one shared constant because the two projects never import each other
+    (only `protocol` does), which is the same reason OMISSION_MARKER is duplicated.
+    """
+    buf = buffer()
+    buf.add_final(SOURCE_SPEAKER, "So tell me about a system you designed.")
+    buf.add_final(SOURCE_MIC, "Sure.")
+    buf.add_final(SOURCE_MIC, "I built the ingest pipeline at my last job.")
+    buf.add_final(SOURCE_SPEAKER, "What did it run on?")
+    buf.note_partial(SOURCE_SPEAKER, "And how did you test")
+
+    assert buf.render() == (
+        "They: So tell me about a system you designed.\n"
+        "You: Sure. I built the ingest pipeline at my last job.\n"
+        "They: What did it run on?\n"
+        "They (still speaking): And how did you test"
+    )
+
+
 def _monotonic_plus(buf: TranscriptBuffer, offset: float) -> float:
     """The arrival time the buffer stamped, plus an offset."""
     partial = next(iter(buf._partials.values()))

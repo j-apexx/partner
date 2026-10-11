@@ -11,6 +11,7 @@ from answers import build_answer_engine, build_quick_answer_engine
 from captions import build_engine
 from config import Settings
 from routes import health_router, stream_router
+from store.persistence import NullPersistence
 from transcriber import FasterWhisperTranscriber
 
 logger = logging.getLogger(__name__)
@@ -23,11 +24,14 @@ def create_app(
     caption_engine: object | None = None,
     answer_engine: object | None = None,
     quick_answer_engine: object | None = None,
+    persistence: object | None = None,
 ) -> FastAPI:
     """Build the app.
 
     The engines are injectable so the protocol and session layers can be tested without
-    loading a model or calling out to a provider.
+    loading a model or calling out to a provider. ``persistence`` is injectable for the same
+    reason, and for one more: the interesting cases are a store that is slow, empty or broken,
+    and none of those are convenient to arrange with a real database.
     """
     settings = settings or Settings()
 
@@ -36,6 +40,9 @@ def create_app(
         # Load up front rather than on the first connection: a cold install downloads
         # several hundred MB, and we would otherwise hang the first client.
         preload = asyncio.create_task(_preload(app), name="preload-model")
+        # Opens pools and probes the stores. Logs and degrades rather than raising: a database
+        # that is down must not stop a server whose transcription is entirely local.
+        await app.state.persistence.start()
         try:
             yield
         finally:
@@ -51,6 +58,11 @@ def create_app(
                 if engine is not None:
                     with contextlib.suppress(Exception):
                         await engine.shutdown()
+            # Last, after the engines: a connection still closing is draining its final
+            # snapshot through here, and tearing the pools down underneath it would lose
+            # exactly the turns the close-time flush exists to save.
+            with contextlib.suppress(Exception):
+                await app.state.persistence.shutdown()
 
     app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
@@ -61,6 +73,7 @@ def create_app(
     app.state.quick_answer_engine = quick_answer_engine or _build_quick_answer_engine(
         settings, answer_engine=app.state.answer_engine
     )
+    app.state.persistence = persistence or _build_persistence(settings)
     app.include_router(health_router)
     app.include_router(stream_router)
     return app
@@ -151,6 +164,28 @@ def _build_quick_answer_engine(settings: Settings, *, answer_engine: object | No
     except Exception:
         logger.exception("could not build the pre-answer engine; answers stay single-stage")
         return None
+
+
+def _build_persistence(settings: Settings):
+    """Pick the persistence backend, degrading rather than failing.
+
+    Neither store configured is the default and means off: the server keeps no transcript, an
+    ask answers from whatever the client sent, and every path behaves as it did before any of
+    this existed. A `NullPersistence` rather than `None` so the call sites stay unconditional,
+    and so "turned off" and "failed to build" are the same shape downstream.
+    """
+    if not (settings.persistence_enabled() or settings.transcript_store_enabled()):
+        return NullPersistence()
+    try:
+        # Imported lazily: a server with no stores configured should not pay to import
+        # SQLAlchemy and redis-py, and more importantly should not fail to start if one of
+        # them is missing from the environment.
+        from store.backend import build_persistence
+
+        return build_persistence(settings)
+    except Exception:
+        logger.exception("could not build persistence; sessions and transcripts are not stored")
+        return NullPersistence()
 
 
 async def _preload(app: FastAPI) -> None:
