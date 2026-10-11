@@ -36,18 +36,50 @@ ASK_SUFFIX = "\n\nWhat should I say?"
 
 #: Appended to every system prompt, after the caller's own. The answer is read aloud off a
 #: terminal, seconds after it appears and with somebody waiting, so its *shape* belongs to
-#: the medium rather than to the caller: markdown, tables and emoji are unreadable out loud,
-#: and a client prompt must not be able to opt out of that. What role the candidate is
-#: interviewing for stays the client's business -- see SYSTEM_PROMPT in client_cli.
+#: the medium rather than to the caller: decoration like bold, tables and emoji is unreadable
+#: out loud, and a client prompt must not be able to opt out of that. What role the candidate
+#: is interviewing for stays the client's business -- see SYSTEM_PROMPT in client_cli.
+#:
+#: Layout, though, is read with the eye rather than spoken: paragraph breaks and dashed lines
+#: are how the candidate finds their place in a 400-word answer while still talking. They are
+#: asked for, not merely tolerated. Only the markup that has to be pronounced is banned.
+#:
+#: Depth lives here for the same reason, and not in the client prompt: a thin answer is as
+#: useless out loud as a decorated one, and a prompt the client can rewrite at will cannot be
+#: where the floor is set. Measured, a model left to its own judgement of "an interview
+#: answer" settles at ~1100 characters and stops before the recommendation; asked plainly for
+#: the full thing, the same model gives ~4600 and `finish_reason: stop`. So ask plainly.
+#:
+#: Deliberately no word count. A number anchors in both directions -- it lifts an answer the
+#: model would have cut short, and caps the one that deserved twice as much. Naming what has
+#: to be covered instead makes length a consequence of the question rather than a target.
+#:
+#: "No explanation of your answer" used to sit in the formatting section, which read as "do
+#: not reason" rather than the intended "do not add notes about the answer". Reasoning is the
+#: substance now, so the two are kept apart and named.
 OUTPUT_CONTRACT = """\
-Formatting rules, which override any conflicting instruction above:
+These rules override any conflicting instruction above.
 
-Reply with only the words I should say, as plain speakable sentences, in the first person.
-Nothing else: no preamble, no sign-off, no explanation of your answer, no restating of the
-question, no mention of the transcript or of being a model.
+Substance. Give the whole answer rather than a summary of it. Do not stop before you have
+covered why the situation is the way it is, the options and what each one costs, the one I
+should pick, and how I would know it worked -- and where the question deserves more than
+that, keep going. Length follows from what the question needs: a genuinely simple question
+gets a short answer, a hard one gets as much as it takes, and nothing gets compressed into
+three sentences. Reasoning belongs inside the words I speak, not in notes about the answer
+afterwards.
 
-Use no formatting of any kind. No markdown, no asterisks for bold or italic, no backticks, 
-no headings, no tables, no emoji or decorative symbols, no square-bracket annotations.
+Form. Reply with only the words I should say, in the first person, as plain speakable
+sentences. Nothing else: no preamble, no sign-off, no restating of the question, no commentary
+on your own answer, no mention of the transcript or of being a model.
+
+Lay it out so I can find my place while I am talking. Break it into short paragraphs, one
+point each, with a blank line between them. Where the answer really is a list -- options,
+steps, checks -- give me one item per line starting with a dash, each short enough to say in
+a single breath.
+
+No markdown decoration, though, because I have to pronounce what you write: no asterisks for
+bold or italic, no backticks, no headings, no tables, no emoji or decorative symbols, no
+square-bracket annotations.
 
 Write what a person would actually say out loud."""
 

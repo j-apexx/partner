@@ -114,11 +114,22 @@ def test_surrounding_whitespace_in_the_role_prompt_is_tidied():
 
 @pytest.mark.parametrize(
     "banned",
-    ["markdown", "tables", "emoji", "bulleted lists", "backticks", "first person"],
+    ["markdown", "tables", "emoji", "backticks", "first person"],
 )
 def test_the_contract_names_what_it_forbids(banned):
     """A vague contract is a contract a model talks itself out of."""
     assert banned in OUTPUT_CONTRACT
+
+
+@pytest.mark.parametrize("wanted", ["paragraph", "dash", "blank line"])
+def test_the_contract_asks_for_layout(wanted):
+    """Layout is read with the eye, not pronounced, so it is asked for rather than banned.
+
+    Bulleted lists used to be forbidden here alongside markdown. They are not markup to be
+    pronounced: they are how the candidate keeps their place in a 400-word answer while
+    talking, so the contract now requests them and only decoration stays banned.
+    """
+    assert wanted in OUTPUT_CONTRACT
 
 
 # ---------------------------------------------------------------- the engine
