@@ -178,7 +178,14 @@ class Settings(BaseSettings):
     answer_base_url: str = ""
     #: Low but not zero: a steady answer rather than one rigid phrasing.
     answer_temperature: float = 0.3
-    answer_max_tokens: int = 400
+    #: A ceiling, not a target: the provider cuts the stream mid-sentence when it is hit, so
+    #: this is the one setting that must never be tight. Hidden reasoning spends from the same
+    #: budget, which is what makes a snug cap fail unpredictably -- measured against
+    #: gemini-3.1-flash-lite at `low` effort, a normal ask spends ~200 tokens on visible text
+    #: and a wordy one ~390, and an ask where the model chose to deliberate got 16 tokens into
+    #: the answer before `finish_reason: length`. Answer length belongs to the prompt
+    #: (see OUTPUT_CONTRACT in answers.py), not here.
+    answer_max_tokens: int = 2000
     #: Reasoning models think inside the same token budget as the answer, and with a detailed
     #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
     #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
