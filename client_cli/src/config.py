@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
 
 DEFAULT_SERVER = os.environ.get("MS_SERVER", "ws://127.0.0.1:8000/v1/stream")
+#: Read here rather than as the ClientConfig field default, because argparse always supplies
+#: `language` and would otherwise shadow it -- which is exactly what used to happen.
+DEFAULT_LANGUAGE = os.environ.get("MS_LANGUAGE", "en")
 
 #: What the model is told to do when the candidate asks "what should I say?". Edit this for
 #: the role being interviewed for -- it is the whole behavioural contract, so the server adds
@@ -50,7 +53,7 @@ ASK_PARTIAL_TTL_S = 8.0
 @dataclass
 class ClientConfig:
     server: str = DEFAULT_SERVER
-    language: str | None = os.environ.get("MS_LANGUAGE", "en")
+    language: str | None = DEFAULT_LANGUAGE
     backend: str = "auto"
     #: Smaller frames mean less buffering before audio leaves the machine. The streaming
     #: caption model decodes every 160ms, so 20ms frames cost nothing but latency saved.

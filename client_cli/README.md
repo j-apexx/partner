@@ -61,7 +61,7 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | flag                        | effect                                                       |
 | --------------------------- | ------------------------------------------------------------ |
 | `--server URL`              | default `ws://127.0.0.1:8000/v1/stream` (or `$MS_SERVER`)     |
-| `--language en` / `auto`    | pinning a language is faster and more stable                  |
+| `--language en` / `auto`    | pinning a language is faster and more stable (or `$MS_LANGUAGE`) |
 | `--mic-device`, `--speaker-device` | device name, substring match                          |
 | `--wav-mic`, `--wav-speaker` | replay files in real time instead of capturing               |
 | `--mic-delay`, `--mic-gain` | offset / attenuate the replayed mic (simulates echo)          |
@@ -71,11 +71,27 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--ask-after SECONDS`       | fire one ask on a timer, for runs with no terminal            |
 | `-v`                        | debug logging, plus finals/captions/asks/drops and the network round-trip |
 
+Three of these can be made sticky for a shell instead of retyped: `MS_SERVER`,
+`MS_LANGUAGE` and `MS_SYSTEM_PROMPT`. `.env.example` documents them, but note that **the
+client does not read a `.env` file itself** — it has no pydantic-settings and no dotenv
+dependency, by choice, so the file has to be exported:
+
+```bash
+cp .env.example .env     # then edit
+set -a; . ./.env; set +a
+uv run python src/main.py
+```
+
+A flag always beats the environment. The server has its own, separate `.env` — the API key
+for answers lives there, not here.
+
 ## Asking what to say
 
 Press `?` and the server answers the question you were just asked, streaming the text back.
 `SYSTEM_PROMPT` in `src/config.py` says who you are and what shape of answer you want — edit it
-for the role you are interviewing for. `MS_SYSTEM_PROMPT` overrides it without touching source.
+for the role you are interviewing for. `MS_SYSTEM_PROMPT` overrides it without touching source,
+though a prompt of any length is easier to edit in `config.py`, where it is a triple-quoted
+string rather than one shell-quoted line.
 
 The transcript lives here, in `transcript.py`, not on the server: the server builds a fresh
 session per socket, so a reconnect would wipe the interview context. It holds the finals plus

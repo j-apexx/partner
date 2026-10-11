@@ -10,7 +10,7 @@ import signal
 import sys
 
 from audio import AudioSourceError, has_hardware_capture, list_devices
-from config import DEFAULT_SERVER, ClientConfig
+from config import DEFAULT_LANGUAGE, DEFAULT_SERVER, ClientConfig
 from keys import HotkeyReader
 from render import make_renderer
 from stream import TranscriptionClient
@@ -49,8 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--language",
-        default="en",
-        help="language code, or 'auto' to detect (slower, and can flip between utterances)",
+        default=DEFAULT_LANGUAGE,
+        help="language code, or 'auto' to detect (slower, and can flip between utterances)"
+        f" (default: {DEFAULT_LANGUAGE})",
     )
     parser.add_argument(
         "--backend",
