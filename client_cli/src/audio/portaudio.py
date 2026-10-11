@@ -30,8 +30,7 @@ def _pyaudio():
         import pyaudiowpatch
     except Exception as exc:  # pragma: no cover - platform dependent
         raise AudioSourceError(
-            "the portaudio backend needs pyaudiowpatch: install with "
-            "`uv sync --extra portaudio` on Windows"
+            f"the portaudio backend needs pyaudiowpatch, which only ships on Windows: {exc}"
         ) from exc
     return pyaudiowpatch
 

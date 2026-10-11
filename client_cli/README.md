@@ -14,23 +14,39 @@ uv run python client_cli/src/main.py --plain > out.txt    # one line per final, 
 
 ## Capture backends
 
-| backend      | `--backend`  | when                                                   |
-| ------------ | ------------ | ------------------------------------------------------ |
-| soundcard    | `soundcard`  | default on Windows                                     |
-| pyaudiowpatch | `portaudio` | fallback for drivers soundcard rejects (`uv sync --extra portaudio`) |
-| WAV replay   | `wav`        | testing, any platform; selected automatically by `--wav-*` |
+| backend       | `--backend` | when                                                       |
+| ------------- | ----------- | ---------------------------------------------------------- |
+| soundcard     | `soundcard` | first choice on Windows                                    |
+| pyaudiowpatch | `portaudio` | tried automatically when soundcard cannot open the device  |
+| WAV replay    | `wav`       | testing, any platform; selected automatically by `--wav-*` |
 
-`soundcard` is the default because it opens the WASAPI stream with `AUTOCONVERTPCM` and
+`--backend auto` (the default) tries soundcard and falls back to PortAudio **per source**, so a
+machine where only one of them can open a given device still works without you diagnosing it.
+Both ship on Windows; pass `--backend` explicitly to pin one.
+
+soundcard is tried first because it opens the WASAPI stream with `AUTOCONVERTPCM` and
 `RATEADJUST`, so the driver does the 48 kHz → 16 kHz resample and the channel downmix for us.
 It also synthesises silence when the render endpoint is idle, which matters more than it
 sounds: without silence reaching the server's VAD, the last utterance before a pause never gets
-closed. PortAudio does not do that, so the fallback backend manufactures the silence itself.
+closed. PortAudio does neither, so that backend resamples in-process and manufactures the
+silence itself.
+
+Its limitation is that it asserts the device's mix format is extensible float32, which a
+fair number of USB headsets are not — that is the main reason the fallback exists.
 
 `sounddevice` is not an option — its bundled PortAudio has no loopback support at all.
 
 Both hardware backends poll every 2 seconds for a default-device change (unplugging headphones,
 switching output), since neither library offers notifications. On a change the source is
 reopened and the server is told to restart that stream.
+
+soundcard initialises COM once, at module import, so it only covers the thread that
+imported it. Each source runs on its own thread, so the backend initialises COM per thread
+itself; without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
+
+soundcard initialises COM once, at module import, so it only covers the thread that imported
+it. Each source runs on its own thread, so the backend initialises COM per thread itself;
+without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 
 ## Options worth knowing
 

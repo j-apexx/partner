@@ -16,6 +16,8 @@ Why soundcard rather than pyaudiowpatch:
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 import time
 
 from audio.base import AudioSourceError, DeviceChanged, DeviceUnavailable
@@ -27,6 +29,40 @@ logger = logging.getLogger(__name__)
 #: How often to re-check whether Windows switched the default device under us. Neither
 #: soundcard nor pyaudiowpatch offers device-change notifications.
 DEVICE_POLL_S = 2.0
+
+_com = threading.local()
+
+_FORMAT_HINT = (
+    "this driver's mix format is not supported by the soundcard backend (falling back to PortAudio)"
+)
+
+
+def _ensure_com_initialized() -> None:
+    """Initialise COM for the calling thread.
+
+    soundcard builds its ``_COMLibrary`` once, at module import, so COM gets initialised on
+    whichever thread imports the module first -- and we import it lazily, from inside a
+    capture thread. With one thread per source, the second one would then call COM APIs on a
+    thread where COM was never initialised and fail with ``CO_E_NOTINITIALIZED``
+    (``0x800401F0``), which is a bare ``RuntimeError`` out of soundcard's error check.
+
+    MTA matches what soundcard itself requests, so the two cannot disagree about the
+    apartment model.
+    """
+    if sys.platform != "win32" or getattr(_com, "ready", False):
+        return
+
+    import ctypes
+
+    COINIT_MULTITHREADED = 0x0
+    S_OK, S_FALSE, RPC_E_CHANGED_MODE = 0x0, 0x1, 0x80010106
+
+    hr = ctypes.windll.ole32.CoInitializeEx(None, COINIT_MULTITHREADED) & 0xFFFFFFFF
+    if hr not in (S_OK, S_FALSE, RPC_E_CHANGED_MODE):
+        raise AudioSourceError(f"CoInitializeEx failed for this thread (0x{hr:08x})")
+    # Flag rather than a matching CoUninitialize: a source can be reopened many times on the
+    # same thread after a device change, and we only want to initialise once.
+    _com.ready = True
 
 
 def _soundcard():
@@ -42,6 +78,7 @@ def _soundcard():
             "the soundcard backend is unavailable (run this on Windows, or use "
             f"--backend wav for offline testing): {exc}"
         ) from exc
+    _ensure_com_initialized()
     return soundcard
 
 
@@ -69,6 +106,24 @@ class SoundcardSource:
     # ------------------------------------------------------------------ device resolution
 
     def _resolve(self):
+        # Every COM failure inside soundcard surfaces as a bare RuntimeError from its
+        # check_error, so enumeration has to be wrapped or the capture thread dies with a
+        # traceback instead of a typed error the orchestrator can act on.
+        try:
+            return self._resolve_device()
+        except AudioSourceError:
+            raise
+        except AssertionError as exc:
+            raise AudioSourceError(f"{self._role()}: {_FORMAT_HINT}") from exc
+        except RuntimeError as exc:
+            raise DeviceUnavailable(
+                f"{self._role()}: Windows audio enumeration failed ({exc})"
+            ) from exc
+
+    def _role(self) -> str:
+        return "mic" if self.source == SOURCE_MIC else "loopback"
+
+    def _resolve_device(self):
         sc = _soundcard()
         if self.source == SOURCE_MIC:
             if self._device_hint:
@@ -112,17 +167,17 @@ class SoundcardSource:
             ctx = device.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=self._frames)
             recorder = ctx.__enter__()
         except AssertionError as exc:
-            # soundcard asserts on the mix format being extensible float. A driver that
-            # reports a plain WAVEFORMATEX trips this; --backend portaudio handles those.
-            raise AudioSourceError(
-                f"{label}: this driver's audio format is not supported by the soundcard "
-                "backend; retry with --backend portaudio"
-            ) from exc
+            # soundcard asserts the device's mix format is WAVE_FORMAT_EXTENSIBLE float32
+            # (mediafoundation.py, _AudioClient.__init__). Plenty of USB headsets report
+            # something else and trip it; PortAudio opens those fine.
+            raise AudioSourceError(f"{label}: {_FORMAT_HINT}") from exc
         except OSError as exc:
             raise DeviceUnavailable(
                 f"{label}: cannot open device ({exc}). If another application has it in "
                 "exclusive mode, close that application or pick a different device."
             ) from exc
+        except RuntimeError as exc:
+            raise DeviceUnavailable(f"{label}: cannot open device ({exc})") from exc
         self._ctx = ctx
         self._recorder = recorder
         self.name = label
@@ -136,8 +191,9 @@ class SoundcardSource:
         self._poll_device()
         try:
             data = self._recorder.record(numframes=self._frames)
-        except OSError as exc:
-            # AUDCLNT_E_DEVICE_INVALIDATED and friends surface as OSError.
+        except (OSError, RuntimeError) as exc:
+            # AUDCLNT_E_DEVICE_INVALIDATED and friends surface as OSError, and any other COM
+            # failure as a bare RuntimeError.
             raise DeviceChanged(f"{self.name}: device went away ({exc})") from exc
         return float_to_int16(data.reshape(-1)).tobytes()
 
@@ -160,7 +216,7 @@ class SoundcardSource:
 
 
 def list_devices() -> dict[str, list[str]]:
-    sc = _soundcard()
+    sc = _soundcard()  # also initialises COM for this thread
     return {
         "speakers (loopback source for 'They')": [
             f"{s.name}{'  [default]' if s.id == sc.default_speaker().id else ''}"

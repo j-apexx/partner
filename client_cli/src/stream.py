@@ -137,6 +137,14 @@ class CaptureWorker(threading.Thread):
             self._recorder.setframerate(SAMPLE_RATE)
         try:
             self._run()
+        except Exception as exc:
+            # Backends are thin wrappers over host audio APIs and can raise things the
+            # typed AudioSourceError hierarchy does not cover. Report it through the
+            # renderer and retire this source; never let the thread die with a traceback
+            # and leave the user staring at a client that produces nothing.
+            logger.exception("capture thread for source %s failed", self.source)
+            self._sink.push(NoticeItem("error", f"{self._src.name}: capture stopped: {exc}"))
+            self._sink.push(SourceDone(self.source))
         finally:
             with contextlib.suppress(Exception):
                 self._src.close()

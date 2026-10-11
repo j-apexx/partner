@@ -57,14 +57,12 @@ class ClientConfig:
         return self.mic_device if source == SOURCE_MIC else self.speaker_device
 
     def backend_for(self, source: int) -> str:
-        """Per-source backend: a WAV path overrides the hardware backend for that source."""
-        if self.wav_for(source):
-            return "wav"
-        if self.backend != "auto":
-            return self.backend
-        from audio import default_backend
+        """Per-source backend: a WAV path overrides the hardware backend for that source.
 
-        return default_backend()
+        ``auto`` is passed through for ``make_source`` to resolve, so there is exactly one
+        place that knows which backends exist on which platform.
+        """
+        return "wav" if self.wav_for(source) else self.backend
 
 
 @dataclass

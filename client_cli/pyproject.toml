@@ -14,11 +14,10 @@ dependencies = [
     "soxr>=0.5,<2",
     "meeting-protocol",
     "soundcard>=0.4.4,<0.5 ; sys_platform == 'win32'",
+    # Second capture backend, tried automatically when soundcard cannot open a device.
+    # Not optional: plenty of drivers only work with one of the two.
+    "pyaudiowpatch>=0.2.12,<0.3 ; sys_platform == 'win32'",
 ]
-
-[project.optional-dependencies]
-# Fallback capture backend, selected with `--backend portaudio`.
-portaudio = ["pyaudiowpatch>=0.2.12,<0.3 ; sys_platform == 'win32'"]
 
 [tool.uv]
 # An application, not a library: the code under src/ is run, never installed. Only the

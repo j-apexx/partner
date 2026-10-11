@@ -9,7 +9,7 @@ import logging
 import signal
 import sys
 
-from audio import AudioSourceError, default_backend, list_devices
+from audio import AudioSourceError, has_hardware_capture, list_devices
 from config import DEFAULT_SERVER, ClientConfig
 from render import make_renderer
 from stream import TranscriptionClient
@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=("auto", "soundcard", "portaudio", "wav"),
         default="auto",
-        help=f"capture backend (default: auto -> {default_backend()})",
+        help="capture backend (default: auto, which tries soundcard then portaudio)",
     )
     parser.add_argument(
         "--frame-ms", type=int, default=40, help="audio frame size sent to the server"
@@ -107,19 +107,15 @@ def config_from_args(args: argparse.Namespace) -> ClientConfig:
 
 
 def _show_devices(backend: str) -> int:
-    if backend in ("auto", "wav"):
-        backend = default_backend()
-    if backend == "wav":
-        print(
-            f"audio devices can only be enumerated on Windows (this is {sys.platform}).\n"
-            "On this platform, replay files instead: --wav-mic FILE --wav-speaker FILE",
-            file=sys.stderr,
-        )
-        return 1
     try:
-        groups = list_devices(backend)
+        groups = list_devices("auto" if backend == "wav" else backend)
     except AudioSourceError as exc:
         print(f"cannot list devices: {exc}", file=sys.stderr)
+        if not has_hardware_capture():
+            print(
+                "On this platform, replay files instead: --wav-mic FILE --wav-speaker FILE",
+                file=sys.stderr,
+            )
         return 1
     for title, items in groups.items():
         print(f"\n{title}:")

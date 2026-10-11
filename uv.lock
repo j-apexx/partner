@@ -118,15 +118,11 @@ source = { virtual = "client_cli" }
 dependencies = [
     { name = "meeting-protocol" },
     { name = "numpy" },
+    { name = "pyaudiowpatch", marker = "sys_platform == 'win32'" },
     { name = "rich" },
     { name = "soundcard", marker = "sys_platform == 'win32'" },
     { name = "soxr" },
     { name = "websockets" },
-]
-
-[package.optional-dependencies]
-portaudio = [
-    { name = "pyaudiowpatch", marker = "sys_platform == 'win32'" },
 ]
 
 [package.dev-dependencies]
@@ -140,13 +136,12 @@ dev = [
 requires-dist = [
     { name = "meeting-protocol", editable = "protocol" },
     { name = "numpy", specifier = ">=2.0,<3.0" },
-    { name = "pyaudiowpatch", marker = "sys_platform == 'win32' and extra == 'portaudio'", specifier = ">=0.2.12,<0.3" },
+    { name = "pyaudiowpatch", marker = "sys_platform == 'win32'", specifier = ">=0.2.12,<0.3" },
     { name = "rich", specifier = ">=13.9,<16.0" },
     { name = "soundcard", marker = "sys_platform == 'win32'", specifier = ">=0.4.4,<0.5" },
     { name = "soxr", specifier = ">=0.5,<2" },
     { name = "websockets", specifier = ">=14.0,<18.0" },
 ]
-provides-extras = ["portaudio"]
 
 [package.metadata.requires-dev]
 dev = [
