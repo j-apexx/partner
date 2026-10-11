@@ -42,7 +42,7 @@ ones worth touching:
 | `MS_ANSWER_PROVIDER`       | `groq`  | `groq` / `openrouter` / `gemini` / `off` — see below        |
 | `MS_GROQ_API_KEY`          | unset   | plain `GROQ_API_KEY` works too; no key means answers are off |
 | `MS_ANSWER_MODEL`          | unset   | empty means the provider's default                          |
-| `MS_ANSWER_MAX_TOKENS`     | `3000`  | hard ceiling shared with hidden reasoning; too low truncates mid-sentence |
+| `MS_ANSWER_MAX_TOKENS`     | `6000`  | hard ceiling shared with hidden reasoning; too low truncates mid-sentence |
 | `MS_ANSWER_STALL_TIMEOUT_S`| `10`    | per-read on the stream, so this is the stall detector       |
 
 `MS_WHISPER_LOCAL_FILES_ONLY=true` and `MS_WHISPER_DOWNLOAD_ROOT=/path` are available for

@@ -185,7 +185,7 @@ class Settings(BaseSettings):
     #: and a wordy one ~390, and an ask where the model chose to deliberate got 16 tokens into
     #: the answer before `finish_reason: length`. Answer length belongs to the prompt
     #: (see OUTPUT_CONTRACT in answers.py), not here.
-    answer_max_tokens: int = 3000
+    answer_max_tokens: int = 6000
     #: Reasoning models think inside the same token budget as the answer, and with a detailed
     #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
     #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
