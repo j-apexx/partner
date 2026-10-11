@@ -139,9 +139,11 @@ async def _run(config: ClientConfig) -> int:
     code = await client.run()
     if config.verbose:
         stats = client.stats
+        rtt = f"{stats.rtt * 1000:.0f}ms" if stats.rtt else "unknown"
         print(
-            f"[{stats.finals} finals, {stats.partials} partials, "
-            f"{stats.reconnects} reconnects, {stats.dropped_frames} frames dropped]",
+            f"[{stats.finals} finals, {stats.partials} captions, "
+            f"{stats.reconnects} reconnects, {stats.dropped_frames} frames dropped, "
+            f"network round-trip {rtt}]",
             file=sys.stderr,
         )
     return code

@@ -99,7 +99,9 @@ class RichRenderer:
         self._live = Live(
             self._renderable(),
             console=self._console,
-            refresh_per_second=8,
+            # Captions update every ~160ms; refreshing at 8fps would add up to 125ms of
+            # display lag on top of that.
+            refresh_per_second=20,
             transient=True,
         )
         self._live.start()

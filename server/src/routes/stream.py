@@ -95,7 +95,7 @@ async def stream(ws: WebSocket) -> None:
         session_id=session_id,
         settings=settings,
         transcriber=state.transcriber,
-        partial_transcriber=state.partial_transcriber,
+        caption_engine=state.caption_engine,
         sources=sources,
     )
     await session.start()
@@ -109,7 +109,10 @@ async def stream(ws: WebSocket) -> None:
             "device": settings.whisper_device,
             "compute_type": settings.whisper_compute_type,
             "language": session.language,
-            "partials": settings.enable_partials and state.partial_transcriber is not None,
+            "partials": state.caption_engine is not None,
+            "captions": (
+                state.caption_engine.description if state.caption_engine is not None else None
+            ),
         }
     )
     logger.info(

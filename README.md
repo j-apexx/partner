@@ -61,7 +61,11 @@ copied is what stops the wire format from drifting between the two.
 ```bash
 uv sync --all-packages
 
-# terminal 1 -- the server (first run downloads ~480 MB of model weights)
+# one-off: the streaming caption model (134 MB). Without it the server still runs,
+# and logs that captions are off.
+uv run python server/src/fetch_models.py
+
+# terminal 1 -- the server (first run also downloads ~480 MB of whisper weights)
 uv run python server/src/main.py --port 8000
 
 # terminal 2 -- the client
@@ -104,60 +108,65 @@ the two channels.
 
 Transcription runs at two speeds at once, which is what makes it feel live:
 
-* a **caption pass** re-transcribes the utterance in progress every ~1 s with a small model,
-  so text appears while someone is still talking;
-* a **final pass** transcribes each completed utterance with the accurate model and replaces
-  the caption.
+* a **caption pass** — a streaming Zipformer transducer that emits words *as they are spoken*,
+  measured at 0.24 s median;
+* a **final pass** — faster-whisper transcribes each completed utterance and replaces the
+  caption with a more accurate version.
 
-Utterances are cut by [webrtcvad] after 600 ms of silence. A long monologue is cut at the next
-short pause past 4.5 s, and hard-cut at 7 s, so output never stalls behind someone who does not
-stop talking.
+Utterances are cut by [webrtcvad] after 600 ms of silence, which is also where caption lines
+break, so a caption and the final that replaces it always describe the same span. A long
+monologue is cut at the next short pause past 4.5 s, and hard-cut at 7 s, so output never
+stalls behind someone who does not stop talking.
 
 [webrtcvad]: https://github.com/wiseman/py-webrtcvad
 
 ### Latency, measured
 
-On an 8-vCPU AVX2 machine with no GPU (`uv run python server/src/bench.py`):
+All numbers from this repo on an 8-vCPU AVX2 box with no GPU, streaming a recording in real
+time and comparing each message's arrival against its position in the audio timeline.
+
+| | time to first text | new text every |
+| - | - | - |
+| captions (streaming) | **0.24 s median, 0.28 s p90** | **160 ms** |
+| finals (`small`) | 4.0–4.8 s after the speaker stops | per utterance |
+
+Captions are genuinely incremental — words appear one at a time, with correct casing and
+punctuation, and settled text is never rewritten (verified: zero committed-prefix violations
+across a run).
+
+**Why not whisper for the captions.** Whisper is an offline encoder-decoder that pads every
+inference to a 30-second window, so cost barely depends on how much new audio arrived:
 
 | audio in | `small` | `tiny` |
 | -------- | ------- | ------ |
 | 2 s      | 3.73 s  | 0.55 s |
-| 5 s      | 3.85 s  | 0.57 s |
 | 10 s     | 4.24 s  | 0.57 s |
 
-The number that matters is how flat those columns are. Whisper always pads its encoder input to
-a 30-second window, so **utterance length barely affects cost** — a 2-second "sounds good" is
-nearly as expensive as a 10-second sentence. Everything below follows from that.
+That flatness puts a ~0.5 s floor under any whisper-based caption pass, and makes each update
+redo O(utterance) work rather than O(new audio). An earlier version of this project did exactly
+that — `tiny` re-transcribing the live utterance once a second — and it produced text in ~1 s
+clumps at ~0.5 s latency. A streaming transducer keeps per-source encoder state and emits
+tokens as frames arrive, which is what Teams and Meet do. It is also *cheaper*: same workload,
+two sources, 24 s of audio:
 
-End to end, against the same recording:
+| caption engine | server CPU | RSS | caption updates |
+| -------------- | ---------- | --- | --------------- |
+| `streaming`    | 48.4 s     | 822 MB | 100 |
+| `whisper`      | 74.1 s     | 748 MB | 22 |
+| `off`          | 21.4 s     | 548 MB | 0 |
 
-| | time to first text | new text every |
-| - | - | - |
-| captions (`tiny`) | **0.5 s** | ~0.95 s |
-| finals (`small`)  | 4.0–4.8 s after the speaker stops | per utterance |
+So streaming captions cost about half what the whisper pass did while delivering ~4.5x more
+updates at a third of the latency, in exchange for ~75 MB more RSS.
 
-~0.5 s is the floor for a whisper-based caption pass: it is one `tiny` inference, and that
-fixed 30-second encoder window is paid on every update. Going lower means a genuinely streaming
-architecture (an RNN-T/Zipformer transducer, which is what Teams and Meet use) rather than
-re-running an offline model.
-
-Design consequences:
+Other consequences of the flat-cost table, which still apply to the final pass:
 
 - Beam size defaults to 1 and the temperature fallback ladder is disabled. Whisper's default
-  ladder re-decodes a difficult clip up to six times, which is the worst tail-latency risk in
-  the system.
-- The caption model must stay small. Pointing `MS_PARTIAL_MODEL` at `small` would cost ~4 s per
-  update — slower than just waiting for the final.
-- A caption pass alone would make text visibly rewrite itself, because each pass is an
-  independent guess (`"Like your cut"` → `"What your country can do?"`). `src/stabilizer.py`
-  applies LocalAgreement-2: a word is committed once two consecutive passes agree on it, and
-  committed words never change again. Partials carry that prefix as `committed`, and the client
-  renders it as settled text with a dimmer provisional tail.
-- Captions cost CPU continuously — roughly one `tiny` inference per second per source. Turn
-  them off with `MS_ENABLE_PARTIALS=false` on a weaker host and you are back to finals only.
+  ladder re-decodes a difficult clip up to six times, the worst tail-latency risk in the system.
+- `MS_CAPTION_ENGINE=off` drops to finals only on a weak host; `whisper` is the fallback when
+  the streaming model is not downloaded.
 
-Measure your own host before trusting the defaults — `int8` is only the fastest choice on some
-CPUs:
+Measure your own host before trusting the whisper defaults — `int8` is only the fastest choice
+on some CPUs:
 
 ```bash
 uv run python server/src/bench.py --audio meeting.wav
@@ -165,6 +174,12 @@ uv run python server/src/bench.py --audio meeting.wav
 
 On this machine `int8` and `int8_float32` tied and `float32` was 35 % slower, but a CPU without
 VNNI can invert that.
+
+### If captions still feel late
+
+Everything above is server-side. The remaining budget is the network: the client reports the
+WebSocket round-trip with `-v`, and against a server in another region RTT alone can exceed the
+entire transcription latency. Check that number before tuning anything else.
 
 ## Use headphones
 

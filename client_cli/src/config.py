@@ -15,7 +15,9 @@ class ClientConfig:
     server: str = DEFAULT_SERVER
     language: str | None = os.environ.get("MS_LANGUAGE", "en")
     backend: str = "auto"
-    frame_ms: int = 40
+    #: Smaller frames mean less buffering before audio leaves the machine. The streaming
+    #: caption model decodes every 160ms, so 20ms frames cost nothing but latency saved.
+    frame_ms: int = 20
 
     enable_mic: bool = True
     enable_speaker: bool = True
@@ -71,3 +73,6 @@ class SessionStats:
     partials: int = 0
     dropped_frames: int = 0
     reconnects: int = 0
+    #: Last WebSocket keepalive round-trip, in seconds. On a remote server this can easily
+    #: dominate the transcription latency, so it is worth seeing.
+    rtt: float = 0.0

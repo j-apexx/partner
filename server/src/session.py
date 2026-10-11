@@ -21,18 +21,32 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+import numpy as np
+
+from captions import CaptionEngine, CaptionStream
 from config import Settings
 from echo import EchoSuppressor
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
 from segmenter import Utterance, VadSegmenter
-from stabilizer import LocalAgreement
 from transcriber import Transcriber, pcm_to_float32
 
 logger = logging.getLogger(__name__)
 
 OUT_QUEUE_SIZE = 256
+#: Audio frames that may wait for the caption decoder (~2s at 20ms frames).
+CAPTION_QUEUE_FRAMES = 100
 _WATCHDOG_INTERVAL = 0.5
+
+
+@dataclass(slots=True)
+class CaptionJob:
+    """Either a frame of audio for the decoder, or a cut between caption segments."""
+
+    audio: np.ndarray | None
+    speaking: bool
+    #: Sample index just past this frame. Unused on a cut.
+    at_sample: int
 
 
 @dataclass
@@ -44,11 +58,14 @@ class SourceState:
     seq: int = 0
     last_frame_at: float = 0.0
     prompt_tail: str = ""
-    partial_busy: bool = False
-    #: Start sample of the utterance the stabilizer is tracking, so its state follows the
-    #: utterance rather than the (much later) arrival of a final.
-    partial_anchor: int = -1
-    stabilizer: LocalAgreement = field(default_factory=LocalAgreement)
+    #: Stateful caption decoder for this source. Fed straight from the audio path.
+    captions: CaptionStream | None = None
+    #: Frames waiting to go into the caption decoder. A queue rather than a task per frame,
+    #: because a streaming decoder's state depends on receiving audio strictly in order.
+    caption_frames: asyncio.Queue[CaptionJob] | None = None
+    #: Sample index where the current caption segment began, for its `start` timestamp.
+    caption_start: int = 0
+    caption_drops: int = 0
     #: An utterance popped from `pending` and currently in the model. Shutdown has to wait for
     #: this too, otherwise the last sentence of the meeting is cancelled mid-transcription.
     busy: bool = False
@@ -70,12 +87,12 @@ class Session:
         settings: Settings,
         transcriber: Transcriber,
         sources: list[int],
-        partial_transcriber: Transcriber | None = None,
+        caption_engine: CaptionEngine | None = None,
     ) -> None:
         self.session_id = session_id
         self.settings = settings
         self.transcriber = transcriber
-        self.partial_transcriber = partial_transcriber
+        self.caption_engine = caption_engine
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
 
@@ -119,7 +136,18 @@ class Session:
                 max_gap_ms=s.max_gap_ms,
             ),
             pending=deque(maxlen=s.pending_per_source),
+            captions=self._new_caption_stream(),
+            caption_frames=asyncio.Queue(maxsize=CAPTION_QUEUE_FRAMES),
         )
+
+    def _new_caption_stream(self) -> CaptionStream | None:
+        if self.caption_engine is None or not self.caption_engine.loaded:
+            return None
+        try:
+            return self.caption_engine.create_stream()
+        except Exception:
+            logger.exception("could not start a caption stream; finals only for this source")
+            return None
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -130,10 +158,10 @@ class Session:
                     self._worker(state), name=f"transcribe-{SOURCE_NAMES[state.source]}"
                 )
             )
-            if self.settings.enable_partials and self.partial_transcriber is not None:
+            if state.captions is not None:
                 self._tasks.append(
                     asyncio.create_task(
-                        self._partial_loop(state), name=f"partial-{SOURCE_NAMES[state.source]}"
+                        self._caption_loop(state), name=f"captions-{SOURCE_NAMES[state.source]}"
                     )
                 )
         self._tasks.append(asyncio.create_task(self._watchdog(), name="idle-watchdog"))
@@ -153,12 +181,29 @@ class Session:
                 break
             await asyncio.sleep(0.05)
 
+        for state in self._sources.values():
+            await self._flush_captions(state)
+
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._tasks.clear()
+
+        for state in self._sources.values():
+            if state.captions is not None:
+                state.captions.close()
+                state.captions = None
+
+    async def _flush_captions(self, state: SourceState) -> None:
+        """Drain the caption decoder on the way out, so nothing is left mid-decode."""
+        if state.captions is None:
+            return
+        try:
+            await state.captions.flush()
+        except Exception:
+            logger.debug("source %s: caption flush failed", state.source, exc_info=True)
 
     # ------------------------------------------------------------------ inbound
 
@@ -173,8 +218,14 @@ class Session:
                 )
             )
         state.last_frame_at = time.monotonic()
-        for utterance in state.segmenter.feed(pcm, sample_index):
+        speaking_before = state.segmenter.in_speech
+        utterances = state.segmenter.feed(pcm, sample_index)
+        self._queue_caption_frame(state, pcm, sample_index, speaking_before)
+        for utterance in utterances:
             self._enqueue(state, utterance)
+            # Cut the caption line where the utterance was cut, so caption segments and
+            # finals describe the same span and the handoff between them is unambiguous.
+            self._queue_caption_reset(state)
 
     def on_flush(self, source: int | None = None) -> None:
         targets = self._sources.values() if source is None else [self._sources[source]]
@@ -192,6 +243,12 @@ class Session:
             self._enqueue(state, utterance)
         state.segmenter.reset(hard=True)
         state.prompt_tail = ""
+        # A fresh decoder rather than reset(): reset() is a soft one that keeps the encoder
+        # cache and a couple of decoder tokens from audio that is no longer related.
+        if state.captions is not None:
+            state.captions.close()
+            state.captions = self._new_caption_stream()
+        state.caption_start = 0
 
     # ------------------------------------------------------------------ outbound
 
@@ -345,65 +402,97 @@ class Session:
             )
         return True
 
-    # ------------------------------------------------------------------ partials
+    # ------------------------------------------------------------------ captions
 
-    async def _partial_loop(self, state: SourceState) -> None:
-        assert self.partial_transcriber is not None
-        interval = self.settings.partial_interval_ms / 1000
-        while True:
-            await asyncio.sleep(interval)
-            if state.partial_busy or state.pending:
-                continue
-            if not getattr(self.partial_transcriber, "loaded", True):
-                continue  # caption model still loading in the background
-            pending = state.segmenter.pending()
-            if pending is None:
-                continue
-            pcm, start_sample, voiced_ms = pending
-            if voiced_ms < self.settings.partial_min_speech_ms:
-                continue
-            state.partial_busy = True
-            try:
-                result = await self.partial_transcriber.transcribe(
-                    pcm_to_float32(pcm), language=self.language
+    def _queue_caption_frame(
+        self, state: SourceState, pcm: memoryview | bytes, sample_index: int, speaking: bool
+    ) -> None:
+        if state.captions is None or state.caption_frames is None:
+            return
+        job = CaptionJob(pcm_to_float32(pcm), speaking, sample_index + len(pcm) // 2)
+        try:
+            state.caption_frames.put_nowait(job)
+        except asyncio.QueueFull:
+            # The decoder has ~7x headroom at measured RTF, so this means something is badly
+            # wrong. Drop rather than grow without bound; captions are disposable.
+            state.caption_drops += 1
+            if state.caption_drops % 50 == 1:
+                logger.warning(
+                    "source %s: caption decoder behind, dropped %d frames",
+                    state.source,
+                    state.caption_drops,
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("source %s: partial transcription failed", state.source)
-                continue
-            finally:
-                state.partial_busy = False
 
-            still_current = state.segmenter.pending()
-            if still_current is None or still_current[1] != start_sample:
-                continue  # the utterance already ended; its final supersedes this
-            text = result.text.strip()
-            if not text:
-                continue
+    def _queue_caption_reset(self, state: SourceState) -> None:
+        if state.caption_frames is None:
+            return
+        with contextlib.suppress(asyncio.QueueFull):
+            state.caption_frames.put_nowait(CaptionJob(None, False, 0))
 
-            # Stabilizer state belongs to one utterance. Key it on the utterance's start
-            # sample rather than resetting when a final is emitted: that final arrives
-            # seconds late, by which time the next utterance is already producing partials.
-            if state.partial_anchor != start_sample:
-                state.partial_anchor = start_sample
-                state.stabilizer.reset()
-            stable = state.stabilizer.update(text)
-            if not stable.text:
+    async def _caption_loop(self, state: SourceState) -> None:
+        """Feed queued frames into the decoder, in order."""
+        assert state.caption_frames is not None
+        fed_through = 0
+        while True:
+            job = await state.caption_frames.get()
+            if job.audio is None:
+                if state.captions is not None:
+                    state.captions.reset()
+                # The decoder's new segment starts at the current stream position, not at
+                # the utterance's last voiced sample: the cut is only decided one VAD
+                # hangover later, and the decoder has already consumed that silence.
+                state.caption_start = fed_through
                 continue
+            fed_through = job.at_sample
+            await self._caption_feed(state, job.audio, job.speaking, job.at_sample)
 
-            # No `seq`: the utterance this describes has not been counted yet, so the final
-            # counter would be off by one. Partials are keyed by (source, start).
-            self._send(
-                {
-                    "type": "partial",
-                    "source": state.source,
-                    "text": stable.text,
-                    "committed": stable.committed,
-                    "start": round(start_sample / SAMPLE_RATE, 3),
-                    "end": round((start_sample + len(pcm) // 2) / SAMPLE_RATE, 3),
-                }
+    async def _caption_feed(
+        self, state: SourceState, audio: np.ndarray, speaking: bool, start_sample: int
+    ) -> None:
+        """Push one audio frame into the caption decoder and emit anything new.
+
+        Driven straight off the receive path rather than a polling loop: the streaming model
+        emits tokens as audio arrives, so there is nothing to poll for.
+        """
+        if state.captions is None:
+            return
+        try:
+            update = await state.captions.feed(audio, speaking=speaking)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("source %s: caption decode failed, dropping captions", state.source)
+            state.captions = None
+            self.warn(
+                "captions_failed",
+                "live captions stopped; the accurate transcript will continue",
+                state.source,
             )
+            return
+        if update is None or not update.text:
+            return
+
+        segment_start = state.caption_start / SAMPLE_RATE
+        # `end` is when the last word was *spoken*, from the model's own token timestamps,
+        # not when the message happened to be built. That is what makes caption latency
+        # measurable rather than tautological.
+        if update.last_token_time is not None:
+            end = segment_start + update.last_token_time
+        else:
+            end = start_sample / SAMPLE_RATE
+
+        # No `seq`: the utterance this describes has not been counted yet, so the final
+        # counter would be off by one. Captions are keyed by (source, start).
+        self._send(
+            {
+                "type": "partial",
+                "source": state.source,
+                "text": update.text,
+                "committed": update.committed,
+                "start": round(segment_start, 3),
+                "end": round(end, 3),
+            }
+        )
 
     # ------------------------------------------------------------------ watchdog
 

@@ -13,6 +13,13 @@ dependencies = [
     "numpy>=2.0,<3.0",
     "webrtcvad-wheels>=2.0.14,<3.0",
     "pydantic-settings>=2.5,<3.0",
+    # Streaming ASR for live captions. Bundles its own onnxruntime (1.28), which
+    # coexists with the one faster-whisper pulls in.
+    "sherpa-onnx>=1.13.8,<2",
+    # Declared explicitly: it is sherpa-onnx's own dependency and carries the native
+    # library, but uv does not pick it up transitively (it has no py3-none-any wheel),
+    # and without it `import sherpa_onnx` fails on a missing libonnxruntime.so.
+    "sherpa-onnx-core>=1.13.8,<2",
     "meeting-protocol",
 ]
 

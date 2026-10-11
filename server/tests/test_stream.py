@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from conftest import FakeTranscriber, silence, speech
+from conftest import FakeCaptionEngine, FakeTranscriber, silence, speech
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
@@ -25,18 +25,18 @@ TEST_SETTINGS = dict(
     idle_flush_ms=60000,
     echo_suppression=False,
     language="en",
-    # Off unless a test injects a fake caption model: otherwise create_app would build a
-    # real tiny whisper and the suite would download and load weights.
-    enable_partials=False,
+    # Off unless a test injects a fake engine: otherwise create_app would look for a real
+    # streaming model on disk.
+    caption_engine="off",
 )
 
 
-def make_client(transcriber=None, partial_transcriber=None, **overrides) -> TestClient:
+def make_client(transcriber=None, caption_engine=None, **overrides) -> TestClient:
     settings = Settings(**{**TEST_SETTINGS, **overrides})
     app = create_app(
         settings,
         transcriber=transcriber or FakeTranscriber(),
-        partial_transcriber=partial_transcriber,
+        caption_engine=caption_engine,
     )
     return TestClient(app)
 
@@ -253,71 +253,55 @@ def test_genuine_cross_talk_is_not_suppressed():
 
 def test_captions_arrive_while_speech_is_still_in_progress():
     """The point of the whole feature: text before the speaker stops talking."""
-    # Hypotheses grow the way a real caption model's do, and disagree in the middle.
-    captions = FakeTranscriber(
-        texts=[
-            "what your",
-            "what your country",
-            "what your cat can",
-            "what your country can do",
-        ]
-    )
-    with make_client(
-        FakeTranscriber(texts=["unused final"]),
-        partial_transcriber=captions,
-        enable_partials=True,
-        partial_interval_ms=1,
-        partial_min_speech_ms=100,
-    ) as client:
+    engine = FakeCaptionEngine(["what", "what your", "what your country"])
+    with make_client(FakeTranscriber(), caption_engine=engine) as client:
         with client.websocket_connect("/v1/stream") as ws:
-            assert hello(ws)["partials"] is True
+            ready = hello(ws)
+            assert ready["partials"] is True
+            assert ready["captions"] == "fake captions"
             # Speech with no trailing silence: no final can exist yet.
-            send_audio(ws, SOURCE_SPEAKER, speech(1500))
-            partial = next_of(ws, "partial")
+            send_audio(ws, SOURCE_SPEAKER, speech(1000))
+            caption = next_of(ws, "partial")
 
-    assert partial["source"] == SOURCE_SPEAKER
-    assert partial["text"]
-    assert "seq" not in partial  # the utterance has not been counted yet
-    assert partial["start"] == pytest.approx(0.0, abs=0.2)
+    assert caption["source"] == SOURCE_SPEAKER
+    assert caption["text"]
+    assert "seq" not in caption  # the utterance has not been counted yet
 
 
 def test_committed_caption_text_is_a_prefix_and_only_grows():
-    captions = FakeTranscriber(
-        texts=[
-            "the migration is",
-            "the migration is scheduled",
-            "the mitigation is scheduled for",
-            "the migration is scheduled for next tuesday",
-        ]
+    engine = FakeCaptionEngine(
+        ["the", "the migration", "the migration is", "the migration is scheduled"]
     )
-    with make_client(
-        FakeTranscriber(),
-        partial_transcriber=captions,
-        enable_partials=True,
-        partial_interval_ms=1,
-        partial_min_speech_ms=100,
-    ) as client:
+    with make_client(FakeTranscriber(), caption_engine=engine) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
-            send_audio(ws, SOURCE_SPEAKER, speech(3000))
-            seen = [next_of(ws, "partial") for _ in range(3)]
+            send_audio(ws, SOURCE_SPEAKER, speech(1000))
+            seen = [next_of(ws, "partial") for _ in range(4)]
 
-    committed = [m.get("committed", "") for m in seen]
     for message in seen:
         # The client slices text by len(committed), so this has to hold.
         assert message["text"].startswith(message.get("committed", ""))
-    # Settled text never shrinks or gets rewritten.
+    committed = [m.get("committed", "") for m in seen]
     for earlier, later in zip(committed, committed[1:], strict=False):
         assert later.startswith(earlier)
 
 
+def test_only_the_trailing_word_is_provisional():
+    engine = FakeCaptionEngine(["what your coun"])
+    with make_client(FakeTranscriber(), caption_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            send_audio(ws, SOURCE_SPEAKER, speech(1000))
+            caption = next_of(ws, "partial")
+    # Streaming output is append-only, so everything but the word being spelled out is settled.
+    assert caption["committed"] == "what your"
+    assert caption["text"] == "what your coun"
+
+
 def test_a_final_still_follows_the_captions():
+    engine = FakeCaptionEngine(["the accur"])
     with make_client(
-        FakeTranscriber(texts=["the accurate version"]),
-        partial_transcriber=FakeTranscriber(texts=["the accur"]),
-        enable_partials=True,
-        partial_interval_ms=1,
-        partial_min_speech_ms=100,
+        FakeTranscriber(texts=["the accurate version"]), caption_engine=engine
     ) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
@@ -327,19 +311,69 @@ def test_a_final_still_follows_the_captions():
     assert final["seq"] == 0
 
 
-def test_captions_are_skipped_while_the_caption_model_is_still_loading():
-    class _Loading(FakeTranscriber):
-        loaded = False
+def test_caption_segments_are_cut_where_utterances_are():
+    """Caption lines and finals must describe the same span."""
+    engine = FakeCaptionEngine(["first", "first line"])
+    with make_client(FakeTranscriber(), caption_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws, sources=[SOURCE_SPEAKER])
+            index = send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
+            next_of(ws, "final")
+            send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500), start=index)
+            next_of(ws, "final")
+    assert engine.streams, "no caption stream was created"
+    assert engine.streams[0].resets >= 1
 
-    with make_client(
-        FakeTranscriber(texts=["only the final"]),
-        partial_transcriber=_Loading(),
-        enable_partials=True,
-        partial_interval_ms=1,
-        partial_min_speech_ms=100,
-    ) as client:
+
+def test_captions_get_float32_audio_not_int16():
+    """sherpa-onnx silently accepts int16 and quietly degrades, so this must not regress."""
+    engine = FakeCaptionEngine(["anything"])
+    with make_client(FakeTranscriber(), caption_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws, sources=[SOURCE_SPEAKER])
+            send_audio(ws, SOURCE_SPEAKER, speech(400))
+            next_of(ws, "partial")
+    assert engine.streams[0].fed_dtypes
+    assert set(engine.streams[0].fed_dtypes) == {"float32"}
+
+
+def test_engine_off_yields_finals_only():
+    with make_client(FakeTranscriber(), caption_engine=None) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            ready = hello(ws)
+            assert ready["partials"] is False
+            assert ready["captions"] is None
+            send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
+            assert next_of(ws, "partial", "final")["type"] == "final"
+
+
+def test_captions_are_skipped_while_the_engine_is_still_loading():
+    class _SlowToLoad(FakeCaptionEngine):
+        async def load_async(self) -> None:
+            return None  # never finishes loading
+
+    engine = _SlowToLoad(["never sent"], loaded=False)
+    with make_client(FakeTranscriber(texts=["only the final"]), caption_engine=engine) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
             send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
-            # The first transcript to arrive is the final, not a caption.
             assert next_of(ws, "partial", "final")["type"] == "final"
+
+
+def test_a_caption_failure_does_not_stop_the_transcript():
+    class _Broken(FakeCaptionEngine):
+        def create_stream(self):
+            stream = super().create_stream()
+
+            async def boom(audio, *, speaking=True):
+                raise RuntimeError("decoder exploded")
+
+            stream.feed = boom
+            return stream
+
+    with make_client(FakeTranscriber(texts=["still working"]), caption_engine=_Broken()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            send_audio(ws, SOURCE_SPEAKER, speech(800) + silence(500))
+            assert next_of(ws, "warning")["code"] == "captions_failed"
+            assert next_of(ws, "final")["text"] == "still working"

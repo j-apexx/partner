@@ -55,7 +55,10 @@ class Ready(TypedDict):
     device: str
     compute_type: str
     language: str | None
+    #: Whether live captions are available on this session.
     partials: bool
+    #: Human-readable caption engine description, or None when captions are off.
+    captions: NotRequired[str | None]
 
 
 class Transcript(TypedDict):

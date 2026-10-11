@@ -15,12 +15,24 @@ def test_defaults_are_tuned_for_cpu():
     assert s.without_timestamps is True
 
 
-def test_live_captions_are_on_by_default_with_a_small_model():
+def test_streaming_captions_are_the_default():
     s = Settings()
-    assert s.enable_partials is True
-    # The caption model runs several times per utterance per source; it has to be cheap.
+    assert s.caption_engine == "streaming"
+    # Greedy decoding is what makes committed caption text safe to leave on screen.
+    assert s.caption_decoding_method == "greedy_search"
+    # Measured optimum; 4 threads is slower because the ops are small.
+    assert s.caption_num_threads == 2
+
+
+def test_the_whisper_caption_fallback_uses_a_small_model():
+    s = Settings()
     assert s.partial_model in ("tiny", "tiny.en", "base", "base.en")
     assert s.partial_model != s.whisper_model
+
+
+def test_unknown_caption_engine_is_rejected():
+    with pytest.raises(ValidationError):
+        Settings(caption_engine="magic")
 
 
 def test_language_auto_means_detect():

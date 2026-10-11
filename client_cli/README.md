@@ -12,8 +12,9 @@ uv run python client_cli/src/main.py --plain > out.txt    # one line per final, 
 
 `You:` is your microphone. `They:` is everything coming out of your speakers.
 
-Live captions appear in a region at the bottom of the terminal about half a second after
-someone starts speaking, and scroll up as settled lines once the accurate transcription lands.
+Live captions appear in a region at the bottom of the terminal within about a quarter of a
+second, word by word as someone speaks, and scroll up as settled lines once the accurate
+transcription lands.
 Within a caption, text the server has committed is shown normally and the provisional tail
 dimmer — only the dim part can still be rewritten.
 
@@ -66,7 +67,7 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--mic-delay`, `--mic-gain` | offset / attenuate the replayed mic (simulates echo)          |
 | `--record-raw DIR`          | also write the captured 16 kHz mono audio, for replay later   |
 | `--plain`                   | finals only; also chosen automatically when stdout is a pipe  |
-| `-v`                        | debug logging plus a summary of finals, drops and reconnects   |
+| `-v`                        | debug logging, plus finals/captions/drops and the network round-trip |
 
 ## Behaviour under failure
 

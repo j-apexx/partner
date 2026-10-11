@@ -78,3 +78,58 @@ class FakeTranscriber:
 @pytest.fixture
 def fake_transcriber() -> FakeTranscriber:
     return FakeTranscriber()
+
+
+class FakeCaptionStream:
+    """Replays a scripted sequence of hypotheses, one per fed frame of speech."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self._texts = texts
+        self._index = 0
+        self.resets = 0
+        self.flushed = False
+        self.closed = False
+        self.fed_dtypes: list[str] = []
+
+    async def feed(self, audio, *, speaking: bool = True):
+        from captions import split_trailing_word
+
+        self.fed_dtypes.append(str(audio.dtype))
+        if not speaking or self._index >= len(self._texts):
+            return None
+        text = self._texts[self._index]
+        self._index += 1
+        return split_trailing_word(text)
+
+    def reset(self) -> None:
+        self.resets += 1
+        self._index = 0
+
+    async def flush(self):
+        self.flushed = True
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeCaptionEngine:
+    """A caption engine that needs no model."""
+
+    description = "fake captions"
+
+    def __init__(self, texts: list[str] | None = None, loaded: bool = True) -> None:
+        self._texts = texts or ["one", "one two", "one two three"]
+        self.loaded = loaded
+        self.streams: list[FakeCaptionStream] = []
+
+    def create_stream(self) -> FakeCaptionStream:
+        stream = FakeCaptionStream(list(self._texts))
+        self.streams.append(stream)
+        return stream
+
+    async def load_async(self) -> None:
+        self.loaded = True
+
+    def shutdown(self) -> None:
+        return None

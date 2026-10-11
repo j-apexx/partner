@@ -30,9 +30,10 @@ ones worth touching:
 | `MS_WHISPER_NUM_WORKERS`   | `2`     | concurrent transcriptions; one client already needs 2       |
 | `MS_LANGUAGE`              | `en`    | `auto` detects, at the cost of an extra encoder pass per utterance |
 | `MS_BEAM_SIZE`             | `1`     | 5 is more accurate and roughly twice as slow                |
-| `MS_ENABLE_PARTIALS`       | `true`  | live captions; set false to save CPU and show finals only   |
-| `MS_PARTIAL_MODEL`         | `tiny`  | caption model; must stay small (runs ~1x/s/source)          |
-| `MS_PARTIAL_INTERVAL_MS`   | `400`   | sleep between caption updates, plus ~0.55s of inference     |
+| `MS_CAPTION_ENGINE`        | `streaming` | `streaming` / `whisper` / `off` — see below             |
+| `MS_CAPTION_MODEL_DIR`     | `models` | where `fetch_models.py` puts the streaming model          |
+| `MS_CAPTION_NUM_THREADS`   | `2`     | intra-op threads; 4 is measurably *slower*                  |
+| `MS_PARTIAL_MODEL`         | `tiny`  | only used by the `whisper` caption engine                   |
 | `MS_HANGOVER_MS`           | `600`   | trailing silence that ends an utterance                     |
 | `MS_MAX_UTTERANCE_MS`      | `7000`  | hard cut, bounds latency during a monologue                 |
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
@@ -51,12 +52,29 @@ All paths below are under `src/`.
 | `config.py`     | `Settings`, every knob with its rationale                               |
 | `transcriber.py`| faster-whisper wrapper and thread pool                                  |
 | `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
-| `stabilizer.py` | LocalAgreement-2, so caption text stops rewriting itself                 |
+| `captions.py`   | the caption engines: streaming transducer, and the whisper fallback      |
+| `fetch_models.py` | downloads the streaming caption model                                 |
+| `stabilizer.py` | LocalAgreement-2; needed only by the whisper caption engine              |
 | `session.py`    | one session per connection, holding both sources                        |
 | `echo.py`       | correlates the two channels to catch speaker-to-mic bleed               |
 | `filters.py`    | text normalisation and the hallucination filter                         |
 | `routes/stream.py` | the WebSocket endpoint: receive loop, single writer task             |
 | `bench.py`      | latency sweep used to pick the defaults above                           |
+
+## Caption engines
+
+`MS_CAPTION_ENGINE=streaming` (default) runs a streaming Zipformer transducer via sherpa-onnx:
+stateful per source, emitting words as audio arrives at ~0.24 s. Download it once with
+`python src/fetch_models.py`; without it the server logs a warning and shows finals only.
+
+`whisper` re-transcribes the live utterance with `MS_PARTIAL_MODEL` about once a second. No
+download, but ~0.5 s latency, text in clumps, and ~1.5x the CPU of the streaming engine.
+
+`off` shows only the accurate finals.
+
+Segmentation stays with `webrtcvad` either way. sherpa's own endpoint detection is
+decoder-driven and is deliberately disabled: two segmentation authorities would disagree, and
+caption lines would stop lining up with the finals that replace them.
 
 ## Things that look like details but are not
 
@@ -75,6 +93,16 @@ confident-sounding gibberish rather than an error.
 
 **Shutdown waits for in-flight work.** An utterance already popped from the queue is in the
 model; waiting only for the queue to drain cancels the last sentence of the meeting.
+
+**Caption audio must be float32.** `accept_waveform` silently accepts int16 and quietly
+degrades accuracy rather than raising, so `captions.py` validates the dtype itself.
+
+**The caption decoder must be drained after every feed.** Undecoded frames accumulate inside
+the stream and the memory goes with them; `while recognizer.is_ready(s): decode` is mandatory,
+not an optimisation.
+
+**Caption frames go through a queue, not a task per frame.** A streaming decoder's state
+depends on receiving audio strictly in order, which concurrent tasks would not guarantee.
 
 **Readiness does not wait for the caption model.** `/healthz` goes green once the
 transcription model is loaded; the caption model loads behind it and, if it fails, is dropped

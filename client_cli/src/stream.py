@@ -39,7 +39,7 @@ from render import Renderer
 
 logger = logging.getLogger(__name__)
 
-_TICK_INTERVAL = 0.5
+_TICK_INTERVAL = 0.25
 _FAREWELL_TIMEOUT = 60.0
 #: Repeat shutdown signals inside this window count as one Ctrl-C.
 _ABORT_DEBOUNCE = 1.5
@@ -245,6 +245,7 @@ class TranscriptionClient:
         self._finished = asyncio.Event()
         self._abort = asyncio.Event()
         self._active: set[int] = set()
+        self._connection = None
         self._shutdown = False
         self._shutdown_requested = False
         self._shutdown_at = 0.0
@@ -318,6 +319,12 @@ class TranscriptionClient:
         while True:
             await asyncio.sleep(_TICK_INTERVAL)
             self.renderer.tick(time.monotonic())
+            # `latency` is updated by the keepalive ping, so it costs nothing to read.
+            connection = self._connection
+            if connection is not None:
+                latency = getattr(connection, "latency", 0.0)
+                if latency:
+                    self.stats.rtt = latency
 
     # ------------------------------------------------------------------ connection
 
@@ -336,6 +343,7 @@ class TranscriptionClient:
                     ping_timeout=20,
                 ) as ws:
                     backoff = 0.5
+                    self._connection = ws
                     await self._session(ws)
                     if self._shutdown:
                         return 0
@@ -450,9 +458,11 @@ class TranscriptionClient:
                     )
             case "ready":
                 language = message.get("language") or "auto"
+                captions = message.get("captions") or "off"
                 self.renderer.status(
                     f"connected: {message.get('model')} on {message.get('device')}"
                     f" ({message.get('compute_type')}), language={language}"
+                    f", captions={captions}"
                 )
             case "loading":
                 self.renderer.status(message.get("message", "server is loading the model"))

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Literal
+
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -96,19 +99,40 @@ class Settings(BaseSettings):
     suppress_immediate_repeat: bool = True
 
     # ------------------------------------------------------------------ partials
-    #: Live captions. A second, much smaller model re-transcribes the in-progress utterance
-    #: so text appears while someone is still talking, instead of ~4s after they stop; the
-    #: accurate `whisper_model` final then replaces it. Measured on an 8-vCPU CPU-only box:
-    #: `tiny` takes ~0.55s per update against ~4s for `small`, which is what makes this
-    #: viable at all. Set false to save the CPU and accept utterance-level latency.
-    enable_partials: bool = True
-    #: Must stay small: this runs several times per utterance, per source. Do not point it
-    #: at `whisper_model`.
+    # ------------------------------------------------------------------ live captions
+    #: How text appears while someone is still talking.
+    #:
+    #: `streaming` (default) runs a streaming Zipformer transducer that emits tokens as audio
+    #: arrives -- measured ~0.3s from spoken word to text, updating every 160ms, which is the
+    #: behaviour Teams and Meet have. Needs the model: `python server/src/fetch_models.py`.
+    #:
+    #: `whisper` re-transcribes the in-progress utterance with `partial_model` about once a
+    #: second. No download, but ~0.5s latency and text arrives in clumps, because whisper pads
+    #: every inference to a 30-second window and so costs the same however little audio is new.
+    #:
+    #: `off` shows only the accurate finals, ~4s after each speaker stops.
+    caption_engine: Literal["streaming", "whisper", "off"] = "streaming"
+
+    #: Directory holding the downloaded caption models.
+    caption_model_dir: str = "models"
+    #: Subdirectory of `caption_model_dir`; see `fetch_models.py --list` for the alternatives.
+    caption_model: str = (
+        "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05"
+    )
+    #: Intra-op threads for the streaming model. Measured optimum is 2; 4 is *slower*
+    #: (RTF 0.074 vs 0.048) because the ops are small. Parallelism comes from concurrent
+    #: sources, not from this.
+    caption_num_threads: int = 2
+    #: Threads available for decode calls across all sources.
+    caption_workers: int = 2
+    #: `greedy_search` output is append-only, which is what lets committed caption text stay
+    #: put. `modified_beam_search` can rewrite the whole hypothesis.
+    caption_decoding_method: str = "greedy_search"
+
+    #: Only used by the `whisper` caption engine.
     partial_model: str = "tiny"
     partial_compute_type: str = "int8"
-    #: Sleep between updates. The real cadence is this plus one inference (~0.55s for tiny).
     partial_interval_ms: int = 400
-    #: Do not guess at a fragment shorter than this.
     partial_min_speech_ms: int = 300
 
     # ------------------------------------------------------------------ echo suppression
@@ -132,6 +156,12 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).
     pending_per_source: int = 3
+
+    def caption_model_path(self) -> Path:
+        return Path(self.caption_model_dir) / self.caption_model
+
+    def caption_model_available(self) -> bool:
+        return (self.caption_model_path() / "tokens.txt").exists()
 
     @field_validator("vad_frame_ms")
     @classmethod

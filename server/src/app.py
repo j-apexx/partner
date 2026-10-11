@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
+from captions import build_engine
 from config import Settings
 from routes import health_router, stream_router
 from transcriber import FasterWhisperTranscriber
@@ -18,19 +19,19 @@ def create_app(
     settings: Settings | None = None,
     *,
     transcriber: object | None = None,
-    partial_transcriber: object | None = None,
+    caption_engine: object | None = None,
 ) -> FastAPI:
     """Build the app.
 
-    ``transcriber`` is injectable so the protocol and session layers can be tested without
-    loading a model.
+    ``transcriber`` and ``caption_engine`` are injectable so the protocol and session layers
+    can be tested without loading a model.
     """
     settings = settings or Settings()
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Load the model up front rather than on the first connection: a cold install
-        # downloads several hundred MB, and we would otherwise hang the first client.
+        # Load up front rather than on the first connection: a cold install downloads
+        # several hundred MB, and we would otherwise hang the first client.
         preload = asyncio.create_task(_preload(app), name="preload-model")
         try:
             yield
@@ -39,13 +40,21 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await preload
             app.state.transcriber.shutdown()
-            if app.state.partial_transcriber is not None:
-                app.state.partial_transcriber.shutdown()
+            if app.state.caption_engine is not None:
+                app.state.caption_engine.shutdown()
 
     app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.ready = asyncio.Event()
-    app.state.transcriber = transcriber or FasterWhisperTranscriber(
+    app.state.transcriber = transcriber or _build_transcriber(settings)
+    app.state.caption_engine = caption_engine or _build_caption_engine(settings)
+    app.include_router(health_router)
+    app.include_router(stream_router)
+    return app
+
+
+def _build_transcriber(settings: Settings) -> FasterWhisperTranscriber:
+    return FasterWhisperTranscriber(
         model_size=settings.whisper_model,
         device=settings.whisper_device,
         compute_type=settings.whisper_compute_type,
@@ -57,8 +66,25 @@ def create_app(
         temperatures=settings.temperatures,
         without_timestamps=settings.without_timestamps,
     )
-    app.state.partial_transcriber = partial_transcriber or (
-        FasterWhisperTranscriber(
+
+
+def _build_caption_engine(settings: Settings):
+    """Pick the caption engine, degrading rather than failing.
+
+    Captions are an enhancement: a missing model or a bad setting must not stop the server
+    from producing transcripts.
+    """
+    engine = settings.caption_engine
+    if engine == "streaming" and not settings.caption_model_available():
+        logger.warning(
+            "caption model not found at %s -- live captions are off. Download it with "
+            "`python server/src/fetch_models.py`, or set MS_CAPTION_ENGINE=whisper.",
+            settings.caption_model_path(),
+        )
+        return None
+
+    def caption_transcriber() -> FasterWhisperTranscriber:
+        return FasterWhisperTranscriber(
             model_size=settings.partial_model,
             device=settings.whisper_device,
             compute_type=settings.partial_compute_type,
@@ -70,29 +96,30 @@ def create_app(
             temperatures=[0.0],
             without_timestamps=True,
         )
-        if settings.enable_partials
-        else None
-    )
-    app.include_router(health_router)
-    app.include_router(stream_router)
-    return app
+
+    try:
+        return build_engine(settings, caption_transcriber)
+    except Exception:
+        logger.exception("could not build the caption engine; finals only")
+        return None
 
 
 async def _preload(app: FastAPI) -> None:
     await app.state.transcriber.load_async()
-    # Ready as soon as the transcription model is up. The caption model is an enhancement:
-    # waiting for it would delay every client, and failing on it would take down a server
-    # that is perfectly capable of producing transcripts.
+    # Ready as soon as the transcription model is up. Captions are an enhancement: waiting
+    # for them would delay every client, and failing on them would take down a server that
+    # is perfectly capable of producing transcripts.
     app.state.ready.set()
     logger.info("server ready")
 
-    if app.state.partial_transcriber is not None:
+    engine = app.state.caption_engine
+    if engine is not None:
         try:
-            await app.state.partial_transcriber.load_async()
-            logger.info("live captions ready")
+            await engine.load_async()
+            logger.info("live captions ready: %s", engine.description)
         except Exception:
-            logger.exception("caption model failed to load; falling back to finals only")
-            app.state.partial_transcriber = None
+            logger.exception("caption engine failed to load; falling back to finals only")
+            app.state.caption_engine = None
 
 
 def app_factory() -> FastAPI:
