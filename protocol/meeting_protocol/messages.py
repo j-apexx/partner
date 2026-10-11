@@ -78,6 +78,10 @@ class Ready(TypedDict):
     #: connect time on purpose: the candidate has to learn the hotkey is dead before the
     #: moment they need it, not during.
     answers: NotRequired[str | None]
+    #: The same, for the pre-answer stage (see AnswerStage). None when that stage is off,
+    #: which costs the bridge but not the answer -- and is worth knowing at connect time for
+    #: the same reason as `answers`.
+    answers_quick: NotRequired[str | None]
 
 
 class Transcript(TypedDict):
@@ -103,12 +107,43 @@ class Transcript(TypedDict):
     committed: NotRequired[str]
 
 
+#: Which of an answer's stages some text belongs to.
+#:
+#: ``quick`` is the *pre-answer*: two or three sentences from a small, fast model, sent as soon
+#: as they exist so the candidate has something true to start saying out loud. ``primary`` is
+#: the answer proper, which takes seconds longer and is what the ask was usually for. Both are
+#: requested together at ask time and both arrive under one ``ask_id``, in that order -- one
+#: ``answer_start``, then every ``quick`` delta, then every ``primary`` one, then one
+#: ``answer_end``. The server does not interleave them: the two texts are read one after the
+#: other, so showing them that way is the point.
+#:
+#: There may be no ``primary`` deltas at all, and that is a success rather than a failure. Some
+#: turns need no fuller answer -- a greeting, where the candidate is based -- and on those the
+#: pre-answer *is* the answer, the answer proper is abandoned before it has shown anything, and
+#: ``answer_end`` says so with ``quick_only``.
+#:
+#: Absent means ``primary``. A server with the stage turned off, or an older one, therefore
+#: looks exactly like a single-stage answer to a client that ignores the field entirely.
+AnswerStage = Literal["quick", "primary"]
+
+
 class AnswerStart(TypedDict):
-    """An answer stream is beginning. Always followed by exactly one ``answer_end``."""
+    """An answer stream is beginning. Always followed by exactly one ``answer_end``.
+
+    The stream may arrive in two stages; see ``AnswerStage``. ``model`` names the engine the
+    answer proper was asked for -- which, on a turn the pre-answer finishes, ends up not being
+    the model that wrote what the candidate reads.
+    """
 
     type: Literal["answer_start"]
     ask_id: str
     model: NotRequired[str]
+    #: Which stage the first deltas will carry, so a client can label or lay out its answer
+    #: region before any text exists.
+    stage: NotRequired[AnswerStage]
+    #: The pre-answer engine, when that stage is running. Two models write one answer here,
+    #: and which wrote what is otherwise unanswerable from the outside.
+    quick_model: NotRequired[str | None]
 
 
 class AnswerDelta(TypedDict):
@@ -121,13 +156,21 @@ class AnswerDelta(TypedDict):
     type: Literal["answer_delta"]
     ask_id: str
     text: str
+    #: The stage this text belongs to, authoritative per delta (``primary`` when absent).
+    #: Carried on each one rather than announced once so it cannot be lost or reordered
+    #: relative to the text it describes.
+    stage: NotRequired[AnswerStage]
 
 
 class AnswerEnd(TypedDict):
     """Sent exactly once per ask, on every path including every failure.
 
     Without that guarantee a client's "thinking" indicator would hang forever, which during
-    a live interview is the worst available failure. ``reason`` is one of:
+    a live interview is the worst available failure.
+
+    ``reason`` describes the **answer proper**, when there was one. A pre-answer that fails,
+    stalls or says nothing is invisible here and reported nowhere else either: it is a bonus,
+    and the answer behind it arrives exactly as it would have without it. ``reason`` is one of:
 
     ``stop`` (complete), ``length`` (hit the token cap, so the text is cut off mid-thought),
     ``empty`` (the stream ended having produced no text at all -- typically a reasoning model
@@ -142,6 +185,17 @@ class AnswerEnd(TypedDict):
     type: Literal["answer_end"]
     ask_id: str
     reason: str
+    #: True when the pre-answer turned out to be the whole answer and the answer proper was
+    #: deliberately abandoned: ``reason`` is ``stop`` and no ``primary`` delta was ever sent.
+    #: Absent means an ordinary answer.
+    #:
+    #: A separate field rather than a new ``reason``, because every value in that vocabulary
+    #: other than ``stop`` means something went wrong, and here nothing did -- a client that
+    #: ignores this field falls back to printing nothing, which is merely incomplete rather
+    #: than actively reporting a failure. Worth showing, though: a candidate who has just read
+    #: two sentences cannot otherwise tell whether to keep waiting, and waiting mid-sentence
+    #: for an answer that is never coming is the failure this field exists to prevent.
+    quick_only: NotRequired[bool]
 
 
 class Warning_(TypedDict):

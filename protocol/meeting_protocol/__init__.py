@@ -23,6 +23,7 @@ from meeting_protocol.frames import (
 from meeting_protocol.messages import (
     AnswerDelta,
     AnswerEnd,
+    AnswerStage,
     AnswerStart,
     Ask,
     Bye,
@@ -41,6 +42,7 @@ from meeting_protocol.messages import (
 __all__ = [
     "AnswerDelta",
     "AnswerEnd",
+    "AnswerStage",
     "AnswerStart",
     "Ask",
     "AudioFrame",

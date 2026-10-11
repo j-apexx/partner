@@ -7,6 +7,7 @@ from conftest import FakeAnswerEngine, FakeCaptionEngine, FakeTranscriber, silen
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
+from answers import AnswerError
 from app import create_app
 from config import Settings
 from meeting_protocol import (
@@ -28,15 +29,23 @@ TEST_SETTINGS = dict(
     # Off unless a test injects a fake engine: otherwise create_app would look for a real
     # streaming model on disk.
     caption_engine="off",
-    # Same reasoning: off unless injected, so no test ever reaches a real provider.
+    # Same reasoning: off unless injected, so no test ever reaches a real provider. Both
+    # stages have to be named. `_env_file=None` below keeps a developer's `.env` out, but not
+    # an exported GROQ_API_KEY, and the pre-answer provider defaults to groq -- so without
+    # this line the whole suite would quietly start calling Groq on a machine with a key.
     answer_provider="off",
+    answer_quick_provider="off",
     # Send every delta straight through, so assertions do not depend on wall-clock timing.
     answer_delta_flush_ms=0,
 )
 
 
 def make_client(
-    transcriber=None, caption_engine=None, answer_engine=None, **overrides
+    transcriber=None,
+    caption_engine=None,
+    answer_engine=None,
+    quick_answer_engine=None,
+    **overrides,
 ) -> TestClient:
     # `_env_file=None`: Settings otherwise reads `.env` from the working directory, so a
     # developer's real configuration would leak into these tests and change their meaning.
@@ -46,6 +55,7 @@ def make_client(
         transcriber=transcriber or FakeTranscriber(),
         caption_engine=caption_engine,
         answer_engine=answer_engine,
+        quick_answer_engine=quick_answer_engine,
     )
     return TestClient(app)
 
@@ -648,6 +658,526 @@ def test_closing_while_an_answer_streams_does_not_hang():
     """A provider that stops sending must not hold the socket for the whole drain timeout."""
     engine = FakeAnswerEngine(["partial"], stall=True)
     with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            ws.send_json({"type": "bye"})
+            with pytest.raises(WebSocketDisconnect):
+                for _ in range(50):
+                    ws.receive_json()
+
+
+# ---------------------------------------------------------------- the pre-answer stage
+
+
+def drain_staged_answer(ws, ask_id="a1") -> tuple[list[tuple[str, str]], str]:
+    """Read one answer to its end, returning ``([(stage, text), ...], reason)``.
+
+    Stages are kept per delta rather than concatenated, because the ordering between them is
+    most of what these tests are about.
+    """
+    deltas: list[tuple[str, str]] = []
+    for _ in range(400):
+        message = ws.receive_json()
+        if message.get("ask_id") != ask_id:
+            continue
+        if message["type"] == "answer_delta":
+            deltas.append((message.get("stage", "primary"), message["text"]))
+        elif message["type"] == "answer_end":
+            return deltas, message["reason"]
+    raise AssertionError("answer never ended")
+
+
+def staged_text(deltas, stage: str) -> str:
+    return "".join(text for got, text in deltas if got == stage)
+
+
+def collect_until_end(ws, ask_id="a1") -> list[dict]:
+    """Every message up to and including this ask's ``answer_end``.
+
+    Needed wherever a test cares about a warning or error *and* about the text around it:
+    `next_of` discards what it passes, and the pre-answer's deltas are what it would discard.
+    """
+    seen: list[dict] = []
+    for _ in range(400):
+        message = ws.receive_json()
+        seen.append(message)
+        if message["type"] == "answer_end" and message.get("ask_id") == ask_id:
+            return seen
+    raise AssertionError("answer never ended")
+
+
+def staged_from(seen) -> tuple[list[tuple[str, str]], str]:
+    deltas = [(m.get("stage", "primary"), m["text"]) for m in seen if m["type"] == "answer_delta"]
+    end = next(m for m in seen if m["type"] == "answer_end")
+    return deltas, end["reason"]
+
+
+def test_the_pre_answer_arrives_before_the_full_answer():
+    """The ordinary case: the bridge lands while the answer is still being written."""
+    quick = FakeAnswerEngine(["The short version is ", "I would stabilise the write path."])
+    primary = FakeAnswerEngine(["There are three things ", "going on here."], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            start = next_of(ws, "answer_start")
+            deltas, reason = drain_staged_answer(ws)
+
+    # The client is told which stage speaks first, and which model wrote each half.
+    assert start["stage"] == "quick"
+    assert start["quick_model"] == "fake answers"
+    stages = [stage for stage, _ in deltas]
+    assert stages == sorted(stages, key=lambda s: 0 if s == "quick" else 1)
+    assert staged_text(deltas, "quick") == "The short version is I would stabilise the write path."
+    assert staged_text(deltas, "primary") == "There are three things going on here."
+    assert reason == "stop"
+
+
+def test_the_full_answer_is_held_until_the_pre_answer_finishes():
+    """The test that fails on any implementation forwarding both stages live.
+
+    The answer is complete while the bridge is still mid-sentence, and must wait anyway: the
+    candidate reads one region top to bottom, and text that rearranges itself while being
+    spoken is worse than text that arrives a moment later.
+    """
+    quick = FakeAnswerEngine(["one ", "two ", "three"], delay=0.05)
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.07)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            deltas, reason = drain_staged_answer(ws)
+
+    stages = [stage for stage, _ in deltas]
+    assert stages == sorted(stages, key=lambda s: 0 if s == "quick" else 1)
+    assert staged_text(deltas, "quick") == "one two three"
+    assert staged_text(deltas, "primary") == "the full answer"
+    assert reason == "stop"
+
+
+def test_a_stalled_pre_answer_does_not_hold_the_full_answer_for_long():
+    """MS_ANSWER_QUICK_TOTAL_TIMEOUT_S is a display deadline, not just a request deadline."""
+    quick = FakeAnswerEngine(["half a sent"], stall=True)
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, answer_quick_total_timeout_s=0.1
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            deltas, reason = drain_staged_answer(ws)
+
+    # Whatever the bridge managed is kept; the answer is complete and unaffected.
+    assert staged_text(deltas, "primary") == "the full answer"
+    assert reason == "stop"
+
+
+def test_without_a_pre_answer_engine_nothing_changes():
+    primary = FakeAnswerEngine(["just the one answer"])
+    with make_client(answer_engine=primary, quick_answer_engine=None) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            ready = hello(ws)
+            assert ready["answers_quick"] is None
+            ask(ws)
+            start = next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    assert start["stage"] == "primary"
+    assert "quick_model" not in start
+    assert all(stage == "primary" for stage, _ in deltas)
+    assert staged_text(deltas, "primary") == "just the one answer"
+    assert reason == "stop"
+    # No bridge means no verdict is ever written, so an ask can never end early.
+    assert "quick_only" not in end_of(seen)
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"error": AnswerError("answer_auth", "groq rejected the API key")},
+        {"error": RuntimeError("boom")},
+        {"pieces": []},
+    ],
+)
+def test_a_failing_pre_answer_is_invisible(broken):
+    """A bonus that fails has to fail silently: the answer arrives as it would have anyway.
+
+    Not even a warning frame. An operator problem belongs in the log and in /healthz, where
+    it is discoverable before an interview -- a red line on screen mid-question costs more
+    than the bridge is worth.
+    """
+    quick = FakeAnswerEngine(**broken)
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    assert [m for m in seen if m["type"] in ("error", "warning")] == []
+    assert len([m for m in seen if m["type"] == "answer_end"]) == 1
+    assert reason == "stop"
+    assert staged_text(deltas, "primary") == "the full answer"
+
+
+def test_the_pre_answer_is_not_counted_as_answer_text():
+    """`empty` has to keep meaning "the answer said nothing", bridge on screen or not."""
+    quick = FakeAnswerEngine(["something to say"])
+    primary = FakeAnswerEngine([], finish_reason="length", first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            # Collected rather than filtered with next_of: the bridge's deltas are on the
+            # wire *before* the warning, and next_of would discard them on its way past.
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    warnings = [m for m in seen if m["type"] == "warning"]
+    assert [m["code"] for m in warnings] == ["answer_empty"]
+    assert staged_text(deltas, "quick") == "something to say"
+    assert staged_text(deltas, "primary") == ""
+    assert reason == "empty"
+
+
+def test_a_failed_answer_after_a_pre_answer_still_reports_the_failure():
+    quick = FakeAnswerEngine(["I would start with the write path."])
+    primary = FakeAnswerEngine(
+        error=AnswerError("answer_upstream", "gemini is down"), first_delay=0.05
+    )
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    # The bridge is kept -- it was already spoken -- but the candidate is told that is all.
+    assert [m["code"] for m in seen if m["type"] == "error"] == ["answer_upstream"]
+    assert staged_text(deltas, "quick") == "I would start with the write path."
+    assert staged_text(deltas, "primary") == ""
+    assert reason == "error"
+
+
+def test_a_second_ask_cancels_both_stages():
+    quick = FakeAnswerEngine(["bridge ", "text"], delay=0.2)
+    primary = FakeAnswerEngine(["one ", "two ", "three"], delay=0.2)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, ask_id="first")
+            next_of(ws, "answer_start")
+            ask(ws, ask_id="second")
+            first_end = next_of(ws, "answer_end")
+            assert (first_end["ask_id"], first_end["reason"]) == ("first", "superseded")
+            seen = collect_until_end(ws, "second")
+            deltas, reason = staged_from(seen)
+
+    # Nothing from the abandoned ask leaked past its own end, and the new one answered fully.
+    assert [m for m in seen if m.get("ask_id") == "first"] == []
+    assert reason == "stop"
+    assert staged_text(deltas, "primary") == "one two three"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {},
+        {"error": AnswerError("answer_auth", "no key")},
+        {"pieces": []},
+        {"pieces": ["stuck"], "stall": True},
+        # The path that drops the answer proper: still exactly one end, for the same ask.
+        {"pieces": ["COMPLETE\n", "done"]},
+    ],
+)
+def test_two_stages_still_produce_exactly_one_answer_end(broken):
+    """The protocol's headline guarantee, re-asserted against the stage that could break it."""
+    quick = FakeAnswerEngine(**broken)
+    primary = FakeAnswerEngine(["answered"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, answer_quick_total_timeout_s=0.1
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            ends = 0
+            for _ in range(200):
+                message = ws.receive_json()
+                if message["type"] == "answer_end":
+                    ends += 1
+                    break
+            assert ends == 1
+
+
+def test_each_stage_gets_its_own_contract():
+    from answers import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+
+    quick = FakeAnswerEngine(["bridge"])
+    primary = FakeAnswerEngine(["answer"], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, prompt="you are a candidate", transcript="They: why us?")
+            drain_staged_answer(ws)
+
+    assert quick.calls[0][0].startswith("you are a candidate")
+    assert quick.calls[0][0].endswith(QUICK_OUTPUT_CONTRACT)
+    assert primary.calls[0][0].startswith("you are a candidate")
+    assert primary.calls[0][0].endswith(OUTPUT_CONTRACT)
+    # One transcript, two requests: the stages differ in contract, not in what they were told.
+    assert quick.calls[0][1] == primary.calls[0][1] == "They: why us?"
+
+
+def test_ready_advertises_both_engines():
+    with make_client(
+        answer_engine=FakeAnswerEngine(description="gemini:big"),
+        quick_answer_engine=FakeAnswerEngine(description="groq:small"),
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            ready = hello(ws)
+    assert ready["answers"] == "gemini:big"
+    assert ready["answers_quick"] == "groq:small"
+
+
+def test_closing_during_the_pre_answer_does_not_hang():
+    """The hazard is the child task: cancelled but unawaited, it still holds a response open."""
+    quick = FakeAnswerEngine(["bridge"], stall=True)
+    primary = FakeAnswerEngine(["answer"], delay=5.0)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            ws.send_json({"type": "bye"})
+            with pytest.raises(WebSocketDisconnect):
+                for _ in range(50):
+                    ws.receive_json()
+
+
+# ---------------------------------------------------------------- the pre-answer's verdict
+
+
+def end_of(seen) -> dict:
+    ends = [m for m in seen if m["type"] == "answer_end"]
+    assert len(ends) == 1, f"expected exactly one answer_end, got {len(ends)}"
+    return ends[0]
+
+
+def test_a_complete_verdict_ends_the_ask_without_the_full_answer():
+    """Some turns need no fuller answer, and on those the bridge is the whole thing."""
+    quick = FakeAnswerEngine(["COMPLETE\n", "I'm based in Berlin and happy on UK hours."])
+    primary = FakeAnswerEngine(["There are three things going on here."], first_delay=0.3)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    assert staged_text(deltas, "quick") == "I'm based in Berlin and happy on UK hours."
+    assert staged_text(deltas, "primary") == ""
+    end = end_of(seen)
+    assert (end["reason"], end["quick_only"]) == ("stop", True)
+    # It really was fired in parallel, and really was torn down rather than read to the end.
+    assert primary.calls, "the answer proper should still have been requested"
+    assert primary.aborted is True
+
+
+def test_a_more_verdict_leaves_both_stages_exactly_as_they_were():
+    quick = FakeAnswerEngine(["MORE\n", "The thing that drives this is the egress path,"])
+    primary = FakeAnswerEngine(["There are three things going on here."], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    stages = [stage for stage, _ in deltas]
+    assert stages == sorted(stages, key=lambda s: 0 if s == "quick" else 1)
+    assert staged_text(deltas, "quick") == "The thing that drives this is the egress path,"
+    assert staged_text(deltas, "primary") == "There are three things going on here."
+    assert reason == "stop"
+    assert "quick_only" not in end_of(seen)
+
+
+@pytest.mark.parametrize(
+    ("pieces", "bridge"),
+    [
+        # One chunk, split across chunks, and with the text arriving separately.
+        (["COMPLETE\nI'm fine, thanks."], "I'm fine, thanks."),
+        (["COMP", "LETE", "\n", "I'm fine, thanks."], "I'm fine, thanks."),
+        (["MORE\n", "the bridge"], "the bridge"),
+        # Verdict only, never newline-terminated: the word must still not become the bridge.
+        (["COMPLETE"], ""),
+        # Absent entirely -- an older prompt, or a model that ignored the instruction.
+        (["no verdict at all, just a bridge"], "no verdict at all, just a bridge"),
+    ],
+)
+def test_the_verdict_never_reaches_the_client(pieces, bridge):
+    quick = FakeAnswerEngine(pieces)
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, _ = staged_from(seen)
+
+    text = "".join(text for _, text in deltas)
+    assert "COMPLETE" not in text and "MORE" not in text
+    assert staged_text(deltas, "quick") == bridge
+
+
+@pytest.mark.parametrize(
+    ("broken", "why"),
+    [
+        # A verdict and no text: there is nothing there to be complete.
+        ({"pieces": ["COMPLETE\n"]}, "no text"),
+        # Truncated at the token cap, so it stops mid-sentence whatever it claimed.
+        ({"pieces": ["COMPLETE\n", "I'm based in"], "finish_reason": "length"}, "truncated"),
+        # Died after its verdict, by timeout and by error.
+        ({"pieces": ["COMPLETE\n", "half a sen"], "stall": True}, "stalled"),
+        (
+            {
+                "pieces": ["COMPLETE\n", "half a sen"],
+                "error": AnswerError("answer_upstream", "down"),
+                "error_after": 2,
+            },
+            "errored",
+        ),
+    ],
+)
+def test_a_verdict_is_only_believed_from_a_bridge_that_finished(broken, why):
+    """Every way of disbelieving it defaults to running the answer proper.
+
+    That is the recoverable direction: a redundant essay costs some screen the candidate can
+    skip past, a missing one costs the interview.
+    """
+    quick = FakeAnswerEngine(**broken)
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, answer_quick_total_timeout_s=0.1
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    assert staged_text(deltas, "primary") == "the full answer", why
+    end = end_of(seen)
+    assert (end["reason"], "quick_only" in end) == ("stop", False)
+    # And a bridge failure is still invisible, however it failed.
+    assert [m for m in seen if m["type"] in ("error", "warning")] == []
+
+
+def test_the_setting_can_refuse_to_let_the_bridge_finish():
+    """The valve for a model that over-claims. It governs the verdict, not the prompt."""
+    quick = FakeAnswerEngine(["COMPLETE\n", "I'm based in Berlin."])
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, answer_quick_can_finish=False
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, reason = staged_from(seen)
+
+    assert staged_text(deltas, "quick") == "I'm based in Berlin."
+    assert staged_text(deltas, "primary") == "the full answer"
+    assert "quick_only" not in end_of(seen)
+    # The verdict was still asked for, parsed and stripped -- only honouring it changed.
+    assert "COMPLETE" not in "".join(text for _, text in deltas)
+
+
+def test_a_skipped_answer_reports_no_error():
+    """A provider failure at 0.2s is not the candidate's problem on an ask already answered.
+
+    This is what the deferred frames are for: the answer proper records what it wanted to say
+    and the orchestrator drops it along with the stage.
+    """
+    quick = FakeAnswerEngine(["COMPLETE\n", "I'm based in Berlin."])
+    primary = FakeAnswerEngine(
+        error=AnswerError("answer_upstream", "gemini is down"), first_delay=0.02
+    )
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+            deltas, _ = staged_from(seen)
+
+    assert [m for m in seen if m["type"] in ("error", "warning")] == []
+    assert staged_text(deltas, "quick") == "I'm based in Berlin."
+    end = end_of(seen)
+    assert (end["reason"], end["quick_only"]) == ("stop", True)
+
+
+def test_a_skipped_answer_cannot_warn_that_it_was_empty():
+    """`empty` is a diagnosis about an answer that was going to be shown."""
+    quick = FakeAnswerEngine(["COMPLETE\n", "I'm based in Berlin."])
+    primary = FakeAnswerEngine([], finish_reason="length", first_delay=0.02)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            next_of(ws, "answer_start")
+            seen = collect_until_end(ws)
+
+    assert [m for m in seen if m["type"] == "warning"] == []
+    assert end_of(seen)["reason"] == "stop"
+
+
+def test_the_bridge_gets_the_recent_transcript_and_the_answer_gets_all_of_it():
+    """The two stages read different amounts on purpose; a future edit must not re-unify them."""
+    from answers import TRANSCRIPT_OMITTED_MARKER
+
+    transcript = "\n".join(
+        [f"They: question number {n} about the migration" for n in range(40)]
+        + ["They (still speaking): so how would you do it differently"]
+    )
+    quick = FakeAnswerEngine(["MORE\n", "the bridge"])
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, answer_quick_context_chars=200
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, transcript=transcript)
+            next_of(ws, "answer_start")
+            drain_staged_answer(ws)
+
+    sent_to_quick = quick.calls[0][1]
+    assert len(sent_to_quick) <= 200
+    assert sent_to_quick.startswith(TRANSCRIPT_OMITTED_MARKER)
+    # The question is the last line, and is the one part that can never be dropped.
+    assert sent_to_quick.endswith("They (still speaking): so how would you do it differently")
+    # The answer proper reasons over the interview, so it still gets every byte.
+    assert primary.calls[0][1] == transcript
+
+
+def test_closing_before_the_verdict_arrives_does_not_hang():
+    """Covers the third task: an unawaited stage is still inside an httpx response."""
+    quick = FakeAnswerEngine(["COMPLETE\n"], stall=True)
+    primary = FakeAnswerEngine(["answer"], delay=5.0)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
             ask(ws)

@@ -9,13 +9,22 @@ import pytest
 
 from answers import (
     OUTPUT_CONTRACT,
+    QUICK_OUTPUT_CONTRACT,
+    TRANSCRIPT_OMITTED_MARKER,
+    VERDICT_COMPLETE,
+    VERDICT_MORE,
     AnswerError,
     OpenAICompatibleAnswerEngine,
+    QuickVerdict,
     build_answer_engine,
+    build_quick_answer_engine,
+    compose_quick_system_prompt,
     compose_system_prompt,
     parse_sse_delta,
+    recent_transcript,
+    take_quick_verdict,
 )
-from config import Settings
+from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, Settings
 
 #: Settings reads these from the environment, so a developer with a real key exported would
 #: otherwise see the factory tests fail for the wrong reason.
@@ -23,6 +32,11 @@ _ANSWER_ENV = (
     "MS_ANSWER_PROVIDER",
     "MS_ANSWER_MODEL",
     "MS_ANSWER_BASE_URL",
+    "MS_ANSWER_QUICK_PROVIDER",
+    "MS_ANSWER_QUICK_MODEL",
+    "MS_ANSWER_QUICK_BASE_URL",
+    "MS_ANSWER_QUICK_MAX_TOKENS",
+    "MS_ANSWER_QUICK_REASONING_EFFORT",
     "MS_GROQ_API_KEY",
     "GROQ_API_KEY",
     "MS_OPENROUTER_API_KEY",
@@ -132,6 +146,216 @@ def test_the_contract_asks_for_layout(wanted):
     assert wanted in OUTPUT_CONTRACT
 
 
+# ---------------------------------------------------------------- the pre-answer contract
+
+
+def test_the_role_prompt_comes_first_and_the_quick_contract_last():
+    composed = compose_quick_system_prompt("I am a candidate for a networking role.")
+    assert composed.startswith("I am a candidate for a networking role.")
+    assert composed.endswith(QUICK_OUTPUT_CONTRACT)
+
+
+@pytest.mark.parametrize(
+    "banned",
+    ["markdown", "tables", "emoji", "backticks", "first person"],
+)
+def test_the_quick_contract_keeps_the_rules_that_are_about_the_medium(banned):
+    """The moment differs between the stages; the medium does not. Both are read aloud."""
+    assert banned in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_asks_for_an_opening_rather_than_an_answer():
+    """The guard against the two contracts drifting into each other.
+
+    Note it is not a length comparison: this contract is the *longer* text, because asking a
+    model for less than it wants to give takes more words than asking for more.
+    """
+    assert "Two or three sentences" in QUICK_OUTPUT_CONTRACT
+    assert "Do not try to be complete" in QUICK_OUTPUT_CONTRACT
+    # The primary's demands for depth are exactly what must not leak in here.
+    assert "Give the whole answer" not in QUICK_OUTPUT_CONTRACT
+    assert "keep going" not in QUICK_OUTPUT_CONTRACT
+    # And the inverse, so the pair cannot converge from the other side either.
+    assert "Two or three sentences" not in OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_covers_both_a_bridge_and_a_whole_answer():
+    """Two modes, because some turns need no fuller answer at all."""
+    assert "After MORE" in QUICK_OUTPUT_CONTRACT
+    assert "After COMPLETE" in QUICK_OUTPUT_CONTRACT
+    # The COMPLETE mode must not inherit the bridge's "do not finish the thought".
+    assert "the whole of it" in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_sets_a_high_bar_for_claiming_completeness():
+    """The asymmetry is in the prompt because it is the whole argument.
+
+    A hard question wrongly called COMPLETE leaves the candidate holding two sentences with
+    nothing behind them; a redundant full answer costs some screen.
+    """
+    assert "MORE is the default" in QUICK_OUTPUT_CONTRACT
+    assert "when in doubt write MORE" in QUICK_OUTPUT_CONTRACT
+    # A technical question is a MORE however simple it looks -- "what is BGP used for" must not
+    # end an ask just because two sentences could cover it.
+    assert "however simple it looks" in QUICK_OUTPUT_CONTRACT
+    # But the turns that *are* COMPLETE are named rather than left to judgement. Measured:
+    # with only the bias and no list, gpt-oss-20b called "hi, how are you" and "what is your
+    # notice period" MORE and answered each one twice.
+    assert "always COMPLETE" in QUICK_OUTPUT_CONTRACT
+    for named in ("greeting", "notice period", "where I am based"):
+        assert named in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_asks_for_both_cadences():
+    """A bridge has to sound unfinished, and a whole answer has to sound finished.
+
+    And unfinished is not unsure: hedging buys the same "more is coming" signal at the price
+    of sounding like someone who does not know, which in an interview costs more.
+    """
+    assert "Land it unfinished" in QUICK_OUTPUT_CONTRACT
+    assert "Land this one finished" in QUICK_OUTPUT_CONTRACT
+    assert "Unfinished is not unsure" in QUICK_OUTPUT_CONTRACT
+    assert "No hedging" in QUICK_OUTPUT_CONTRACT
+
+
+def test_a_cut_off_question_asks_for_more_rather_than_claiming_completeness():
+    """You cannot have finished answering a question you could not read."""
+    index = QUICK_OUTPUT_CONTRACT.index("cannot tell what is being asked")
+    assert VERDICT_MORE in QUICK_OUTPUT_CONTRACT[index : index + 120]
+
+
+def test_the_quick_contract_asks_for_the_verdict_the_parser_reads():
+    """The prompt and the parser cannot be allowed to drift: the parse would silently stop."""
+    for verdict in (VERDICT_COMPLETE, VERDICT_MORE):
+        assert verdict in QUICK_OUTPUT_CONTRACT
+    assert take_quick_verdict(f"{VERDICT_COMPLETE}\ntext") == QuickVerdict(True, "text")
+    assert take_quick_verdict(f"{VERDICT_MORE}\ntext") == QuickVerdict(False, "text")
+
+
+def test_the_quick_contract_forbids_promising_what_comes_next():
+    """Whatever this stage says has been spoken by the time the full answer exists.
+
+    So a bridge that announces "there are three options" commits the candidate to a shape the
+    answer behind it never agreed to. Named in a test because it is the requirement a future
+    edit is most likely to drop.
+    """
+    assert "no promise about what comes next" in QUICK_OUTPUT_CONTRACT
+
+
+# ---------------------------------------------------------------- the verdict line
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("COMPLETE\nI'm in Berlin.", QuickVerdict(True, "I'm in Berlin.")),
+        (
+            "MORE\nThe thing that drives this is",
+            QuickVerdict(False, "The thing that drives this is"),
+        ),
+        # Tolerant of what a model adds unbidden, and of nothing else.
+        ("complete\ntext", QuickVerdict(True, "text")),
+        ("COMPLETE.\ntext", QuickVerdict(True, "text")),
+        ("**MORE**\ntext", QuickVerdict(False, "text")),
+        (" more \ntext", QuickVerdict(False, "text")),
+        ("Verdict: COMPLETE\ntext", QuickVerdict(True, "text")),
+        # A leading blank line is not the absence of a verdict.
+        ("\nMORE\ntext", QuickVerdict(False, "text")),
+        # The near miss that must survive untouched: a bridge may legitimately open this way.
+        (
+            "More than anything, I care about latency.\nand so on",
+            QuickVerdict(None, "More than anything, I care about latency.\nand so on"),
+        ),
+        # No verdict at all: once the first line is longer than one could be, say so.
+        (
+            "I'd frame this as a question about egress",
+            QuickVerdict(None, "I'd frame this as a question about egress"),
+        ),
+    ],
+)
+def test_take_quick_verdict(prefix, expected):
+    assert take_quick_verdict(prefix) == expected
+
+
+@pytest.mark.parametrize("prefix", ["", "COMP", "COMPLETE", "MORE", "   MORE"])
+def test_the_verdict_is_undecided_until_the_first_line_ends(prefix):
+    """Nothing may be emitted while the first line could still turn out to be a verdict.
+
+    At most 16 characters are held, and only for the few milliseconds it takes the next chunk
+    to arrive -- the model writes the verdict before anything else.
+    """
+    assert take_quick_verdict(prefix) is None
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("COMPLETE", QuickVerdict(True, "")),
+        ("MORE", QuickVerdict(False, "")),
+        ("COMP", QuickVerdict(None, "COMP")),
+        ("", QuickVerdict(None, "")),
+    ],
+)
+def test_a_stream_that_ends_inside_the_first_line_still_decides(prefix, expected):
+    """Otherwise a bridge that said only "COMPLETE" would show the word as its text."""
+    assert take_quick_verdict(prefix, final=True) == expected
+
+
+# ---------------------------------------------------------------- the pre-answer's transcript
+
+TRANSCRIPT = "\n".join(
+    [
+        "They: tell me about the migration",
+        "You: we moved 40 services over a weekend",
+        "They: and what broke?",
+        "You: the write path, mostly",
+        "They (still speaking): so how would you do it differently",
+    ]
+)
+
+
+def test_a_short_transcript_is_passed_through_untouched():
+    assert recent_transcript(TRANSCRIPT, max_chars=10_000) == TRANSCRIPT
+    assert TRANSCRIPT_OMITTED_MARKER not in recent_transcript(TRANSCRIPT, max_chars=10_000)
+
+
+def test_no_budget_means_no_trim():
+    assert recent_transcript(TRANSCRIPT, max_chars=0) == TRANSCRIPT
+    assert recent_transcript(TRANSCRIPT, max_chars=-1) == TRANSCRIPT
+
+
+def test_the_tail_is_kept_whole_turns_at_a_time():
+    trimmed = recent_transcript(TRANSCRIPT, max_chars=120)
+    assert len(trimmed) <= 120
+    assert trimmed.startswith(TRANSCRIPT_OMITTED_MARKER)
+    # The live question is the whole point of the stage; it can never be the part dropped.
+    assert trimmed.endswith("They (still speaking): so how would you do it differently")
+    # Whole lines only: no half turn at the top.
+    assert "we moved 40 services" not in trimmed
+    for line in trimmed.split("\n")[1:]:
+        assert line in TRANSCRIPT.split("\n")
+
+
+def test_the_omission_marker_appears_exactly_once():
+    """The client may already have trimmed and marked it; trimming further must not stack."""
+    already = f"{TRANSCRIPT_OMITTED_MARKER}\n{TRANSCRIPT}"
+    trimmed = recent_transcript(already, max_chars=120)
+    assert trimmed.count(TRANSCRIPT_OMITTED_MARKER) == 1
+    assert trimmed.startswith(TRANSCRIPT_OMITTED_MARKER)
+
+
+def test_one_over_long_turn_keeps_its_tail():
+    """Consecutive turns are merged into one paragraph, so a single line can exceed the budget.
+
+    Half a question beats none: the end of the line is where the question is.
+    """
+    long_turn = "They: " + ("blah " * 200) + "so what would you do?"
+    trimmed = recent_transcript(long_turn, max_chars=80)
+    assert len(trimmed) <= 80
+    assert trimmed.endswith("so what would you do?")
+    assert trimmed.startswith(TRANSCRIPT_OMITTED_MARKER)
+
+
 # ---------------------------------------------------------------- the engine
 
 
@@ -225,6 +449,18 @@ async def test_a_dead_model_id_names_the_setting():
 
     eng = engine(handler, retries=0)
     with pytest.raises(AnswerError, match="MS_ANSWER_MODEL"):
+        await collect(eng)
+    await eng.shutdown()
+
+
+async def test_each_stage_names_its_own_model_setting():
+    """Two stages, two variables. Naming the wrong one sends the operator to the wrong line."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "model_not_found"}})
+
+    eng = engine(handler, retries=0, model_setting="MS_ANSWER_QUICK_MODEL")
+    with pytest.raises(AnswerError, match="MS_ANSWER_QUICK_MODEL"):
         await collect(eng)
     await eng.shutdown()
 
@@ -453,3 +689,132 @@ def test_answers_enabled_needs_both_a_provider_and_a_key():
     assert not settings(answer_provider="off", groq_api_key="k").answers_enabled()
     assert not settings(answer_provider="groq").answers_enabled()
     assert settings(answer_provider="gemini", gemini_api_key="k").answers_enabled()
+
+
+# ---------------------------------------------------------------- the pre-answer factory
+
+
+def test_build_quick_returns_none_when_off():
+    assert build_quick_answer_engine(settings(answer_quick_provider="off")) is None
+
+
+def test_build_quick_returns_none_without_a_key():
+    assert build_quick_answer_engine(settings(answer_quick_provider="groq")) is None
+
+
+def test_build_quick_prefers_the_fast_default_model():
+    """Not ANSWER_PROVIDERS' default, which on groq is the 120b: far too slow for 2 seconds."""
+    eng = build_quick_answer_engine(settings(answer_quick_provider="groq", groq_api_key="k"))
+    assert eng is not None
+    assert eng.model == ANSWER_QUICK_DEFAULT_MODELS["groq"]
+    assert eng.model != ANSWER_PROVIDERS["groq"][1]
+
+
+def test_build_quick_honours_an_explicit_model():
+    eng = build_quick_answer_engine(
+        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_model="x/y")
+    )
+    assert eng is not None
+    assert eng.model == "x/y"
+
+
+def test_build_quick_falls_back_to_the_provider_default():
+    """Only groq overrides a default, so the other two resolve through ANSWER_PROVIDERS."""
+    eng = build_quick_answer_engine(settings(answer_quick_provider="gemini", gemini_api_key="k"))
+    assert eng is not None
+    assert eng.model == "gemini-2.0-flash"
+
+
+def test_both_stages_resolve_through_one_provider_table():
+    cfg = settings(answer_quick_provider="gemini", gemini_api_key="k")
+    base_url, api_key, _ = cfg.answer_quick_provider_config()
+    assert base_url == ANSWER_PROVIDERS["gemini"][0]
+    assert api_key == "k"
+    overridden = settings(
+        answer_quick_provider="gemini",
+        gemini_api_key="k",
+        answer_quick_base_url="https://proxy.invalid/v1",
+    )
+    assert overridden.answer_quick_provider_config()[0] == "https://proxy.invalid/v1"
+
+
+def test_the_two_stages_do_not_read_each_others_settings():
+    """The whole point of the stage: a slow primary and a fast bridge, configured apart."""
+    cfg = settings(
+        answer_provider="gemini",
+        gemini_api_key="k",
+        answer_model="gemini-3.5-flash-lite",
+        answer_quick_provider="groq",
+        groq_api_key="k2",
+    )
+    primary = build_answer_engine(cfg)
+    quick = build_quick_answer_engine(cfg)
+    assert primary is not None and quick is not None
+    assert primary.description == "gemini:gemini-3.5-flash-lite"
+    assert quick.description == f"groq:{ANSWER_QUICK_DEFAULT_MODELS['groq']}"
+
+
+def test_quick_answers_enabled_needs_both_a_provider_and_a_key():
+    assert not settings(answer_quick_provider="off", groq_api_key="k").quick_answers_enabled()
+    assert not settings(answer_quick_provider="groq").quick_answers_enabled()
+    assert settings(answer_quick_provider="groq", groq_api_key="k").quick_answers_enabled()
+
+
+async def test_the_quick_token_cap_reaches_the_request_body():
+    """The env var this stage was asked for: MS_ANSWER_QUICK_MAX_TOKENS, on the wire."""
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = build_quick_answer_engine(
+        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_max_tokens=192),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    await collect(eng)
+    await eng.shutdown()
+    assert seen["body"]["max_completion_tokens"] == 192
+    assert "max_tokens" not in seen["body"]
+
+
+async def test_the_quick_stage_caps_its_models_thinking_by_default():
+    """The default model reasons, and unbounded it spends the bridge's budget doing it.
+
+    Measured on gpt-oss-20b: `low` gave 298 characters and `finish: stop` in 0.26s, while
+    leaving the parameter off had the same model cut off mid-sentence at the cap.
+    """
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = build_quick_answer_engine(
+        settings(answer_quick_provider="groq", groq_api_key="k"),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    await collect(eng)
+    await eng.shutdown()
+    assert seen["body"]["reasoning_effort"] == "low"
+
+
+async def test_a_blank_quick_reasoning_effort_drops_the_parameter():
+    """For a model that rejects it outright, set explicitly rather than left to shed-and-retry:
+    that retry happens before the retry budget is consulted, so it costs a round trip per ask."""
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = build_quick_answer_engine(
+        settings(answer_quick_provider="groq", groq_api_key="k", answer_quick_reasoning_effort=""),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    await collect(eng)
+    await eng.shutdown()
+    assert "reasoning_effort" not in seen["body"]

@@ -8,7 +8,9 @@ Concurrency shape:
 
 * the WebSocket receive loop only ever calls :meth:`on_audio`, which is synchronous and cheap;
 * one worker task per source drains that source's pending utterances in order;
-* at most one answer task, spawned by :meth:`on_ask` and cancelled by the next ask;
+* at most one *ask* in flight, spawned by :meth:`on_ask` and cancelled by the next ask. It is
+  an orchestrator: it owns a child task per provider stream -- the fast pre-answer and the
+  answer proper -- and only decides and sends, never streams. A new ask cancels all three;
 * everything outbound goes onto :attr:`out`, drained by a single writer task in the route,
   because Starlette's ``WebSocket`` is not safe for concurrent sends.
 
@@ -28,7 +30,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from answers import AnswerEngine, AnswerError, compose_system_prompt
+from answers import (
+    AnswerEngine,
+    AnswerError,
+    compose_quick_system_prompt,
+    compose_system_prompt,
+    recent_transcript,
+    take_quick_verdict,
+)
 from captions import CaptionEngine, CaptionStream
 from config import Settings
 from echo import EchoSuppressor
@@ -53,6 +62,63 @@ class CaptionJob:
     speaking: bool
     #: Sample index just past this frame. Unused on a cut.
     at_sample: int
+
+
+@dataclass(slots=True)
+class _QuickStage:
+    """The pre-answer stage of one ask, shared between the orchestrator and its child."""
+
+    task: asyncio.Task | None = None
+    #: Characters actually sent to the client. Deliberately *not* added to the answer's own
+    #: `produced`, which stays the answer's output so `reason: "empty"` keeps meaning what it
+    #: says: the answer proper said nothing. A bridge on screen does not make that a success.
+    #:
+    #: It is also what makes the verdict believable -- a stage that claimed to be a complete
+    #: answer and emitted nothing is not one. See Session._bridge_was_enough.
+    produced: int = 0
+    #: Characters *received* from the provider, including the few still held back while the
+    #: verdict line is parsed. A separate count from `produced` because the two answer
+    #: different questions: this one is "has this stage started speaking?", which is what
+    #: decides whether cutting it short would interrupt it (see Session._settle_quick), while
+    #: `produced` is "did it actually say anything?", which is what makes a verdict credible.
+    #: Conflating them would cancel a bridge whose first chunk was still inside the parser.
+    received: int = 0
+    #: The first line's verdict: True for COMPLETE, False for MORE, None when the model never
+    #: said -- or when there is no pre-answer stage at all, which is why None is the value that
+    #: means "run the answer proper".
+    verdict: bool | None = None
+    #: The provider's own finish_reason, so a bridge cut off at the token cap cannot claim to
+    #: be a finished answer.
+    finish_reason: str | None = None
+    #: Set only on the one path where the stream ran to its end without raising. A bridge that
+    #: died mid-sentence stops mid-sentence, whatever its first line promised.
+    clean: bool = False
+
+
+@dataclass(slots=True)
+class _PrimaryStage:
+    """The answer proper, which also runs in a child task -- and may be dropped.
+
+    A child task rather than inline code in `_run_ask`, because the orchestrator has to be able
+    to act on the pre-answer's verdict while this stage is blocked waiting for its first token:
+    ~0.6s away on a good day, and much further when the model deliberates.
+    """
+
+    task: asyncio.Task | None = None
+    #: How it ended, in answer_end's vocabulary. Read only when the stage is shown.
+    reason: str = "stop"
+    produced: int = 0
+    #: Coalesced deltas not yet sent, which doubles as the hold buffer: nothing is flushed
+    #: while the stage may still be abandoned, so this is where the answer waits for the
+    #: verdict. Drained by `_run_primary` while it streams *and* by the orchestrator
+    #: afterwards, which is how text produced before the decision gets out after it.
+    buffer: list[str] = field(default_factory=list)
+    #: `error` and `warning` frames this stage wants sent, deferred to the orchestrator rather
+    #: than sent here -- and dropped entirely when the stage is abandoned. A red
+    #: `answer_upstream` line under an ask the pre-answer answered perfectly well is a failure
+    #: the candidate has to stop and interpret mid-sentence, about a request that no longer has
+    #: anything to do with what is on their screen.
+    frames: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -95,12 +161,14 @@ class Session:
         sources: list[int],
         caption_engine: CaptionEngine | None = None,
         answer_engine: AnswerEngine | None = None,
+        quick_answer_engine: AnswerEngine | None = None,
     ) -> None:
         self.session_id = session_id
         self.settings = settings
         self.transcriber = transcriber
         self.caption_engine = caption_engine
         self.answer_engine = answer_engine
+        self.quick_answer_engine = quick_answer_engine
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
 
@@ -128,6 +196,12 @@ class Session:
         self._closing = False
         #: At most one answer in flight; a new ask cancels its predecessor.
         self._ask: asyncio.Task | None = None
+        #: Its two stage tasks, tracked on the session as well as inside `_run_ask` so `close`
+        #: can be certain neither outlives the socket: a cancelled-but-unawaited stream is
+        #: still inside an httpx streaming response, and the lifespan closes that connection
+        #: pool the moment the session returns.
+        self._quick: asyncio.Task | None = None
+        self._primary: asyncio.Task | None = None
 
     def _make_source(self, source: int) -> SourceState:
         s = self.settings
@@ -182,11 +256,17 @@ class Session:
         # Before the drain loop, not after: a provider that has stopped sending would
         # otherwise hold the socket open for the whole `drain_timeout` while `out.join()`
         # waits on a writer that has nothing left to write.
-        if self._ask is not None:
-            self._ask.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._ask
-            self._ask = None
+        #
+        # All three tasks, and awaited rather than just cancelled: an unawaited stage task is
+        # still inside `httpx`'s streaming response, and the lifespan closes that pool next.
+        # The orchestrator first, so it stops trying to send.
+        for name in ("_ask", "_quick", "_primary"):
+            task = getattr(self, name)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                setattr(self, name, None)
 
         for state in self._sources.values():
             utterance = state.segmenter.flush("flush")
@@ -280,7 +360,10 @@ class Session:
 
         Every path out of here, including every rejection, ends in exactly one
         ``answer_end``. A client whose "thinking" indicator never clears is the worst
-        failure this feature can have, so that is an invariant rather than a nicety.
+        failure this feature can have, so that is an invariant rather than a nicety. The
+        pre-answer stage never contributes one -- and when it turns out to *be* the answer, so
+        that the answer proper is dropped on purpose, there is still exactly one: the
+        orchestrator owns it either way.
         """
         ask_id = msg.get("ask_id")
         prompt = msg.get("system_prompt")
@@ -300,10 +383,12 @@ class Session:
             self._reject(ask_id, "bad_ask", "ask is larger than MS_ANSWER_MAX_REQUEST_CHARS")
             return
 
-        # A second press means "forget that one, try again". The outgoing task reports its
-        # own `superseded` end from its CancelledError handler.
-        if self._ask is not None and not self._ask.done():
-            self._ask.cancel()
+        # A second press means "forget that one, try again" -- every task of it. The outgoing
+        # ask reports its own `superseded` end from its CancelledError handler; the stages
+        # report nothing, ever.
+        for task in (self._ask, self._quick, self._primary):
+            if task is not None and not task.done():
+                task.cancel()
 
         if self.answer_engine is None:
             self._reject(
@@ -580,89 +665,122 @@ class Session:
     # ------------------------------------------------------------------ answers
 
     async def _run_ask(self, ask_id: str, system_prompt: str, transcript: str) -> None:
-        """Stream one answer, and end it exactly once whatever happens."""
+        """Answer one ask in one or two stages, and end it exactly once whatever happens.
+
+        Two requests go out together: a small, fast *pre-answer* -- two or three sentences the
+        candidate can start saying within a couple of seconds -- and the answer proper. Both
+        run as child tasks; this coroutine only decides and sends.
+
+        The pre-answer's first line is a verdict on whether the answer proper is needed at
+        all. Some turns do not need one -- a greeting, where the candidate is based, a notice
+        period -- and on those the bridge *is* the answer, so the answer proper is cancelled
+        and the ask ends right behind the bridge instead of under 2000 characters of essay the
+        candidate has to skip past while talking.
+
+        That is nearly free, and the ordering is what makes it so. The verdict is written
+        before the pre-answer task finishes; nothing of the answer proper goes out until
+        `show` is set; and `show` is only set here, after the decision. So when the answer
+        proper is dropped, not one character of it was ever on the wire -- there is nothing to
+        retract and no race to lose.
+
+        When the verdict says otherwise -- or is missing, or not believable (see
+        `_bridge_was_enough`) -- this behaves exactly as it did before: the answer's deltas are
+        held until the bridge has finished and then released, so the candidate reads one region
+        top to bottom instead of watching two answers race. Holding costs the answer nothing,
+        its request was in flight the whole time, and the hold is bounded by
+        ``MS_ANSWER_QUICK_TOTAL_TIMEOUT_S``.
+
+        The pre-answer still cannot *fail* the ask and still never produces an ``answer_end``:
+        there is exactly one, for this ask_id, on every path out of here.
+        """
         engine = self.answer_engine
         assert engine is not None  # on_ask refuses the ask when there is no engine
-        flush_every = self.settings.answer_delta_flush_ms / 1000
-        buffer: list[str] = []
-        last_flush = time.monotonic()
+        quick = _QuickStage()
+        primary = _PrimaryStage()
+        #: `answer_start` has to be first on the wire; the pre-answer waits on this.
+        started = asyncio.Event()
+        #: Set only once the answer proper is known to be wanted. See `_run_primary`.
+        show = asyncio.Event()
 
-        async def flush() -> None:
-            nonlocal last_flush
-            if not buffer:
-                return
-            text = "".join(buffer)
-            buffer.clear()
-            last_flush = time.monotonic()
-            await self._send_async({"type": "answer_delta", "ask_id": ask_id, "text": text})
-
-        await self._send_async(
-            {
-                "type": "answer_start",
-                "ask_id": ask_id,
-                "model": getattr(engine, "model", None) or engine.description,
-            }
+        if self.quick_answer_engine is not None:
+            # Spawned before anything else is built: every millisecond spent before this line
+            # is one the candidate spends in silence.
+            quick.task = asyncio.create_task(
+                self._run_quick(ask_id, system_prompt, transcript, quick, started),
+                name=f"quick-{ask_id[:8]}",
+            )
+            self._quick = quick.task
+        primary.task = asyncio.create_task(
+            self._run_primary(ask_id, system_prompt, transcript, primary, show),
+            name=f"primary-{ask_id[:8]}",
         )
+        self._primary = primary.task
 
-        # Composed here rather than inside the engine: the output contract is policy, not
-        # transport, so every engine gets it -- and a test can see the prompt that was
-        # actually sent instead of taking the guardrail on faith.
-        prompt = compose_system_prompt(system_prompt)
+        start: dict = {
+            "type": "answer_start",
+            "ask_id": ask_id,
+            "model": getattr(engine, "model", None) or engine.description,
+            "stage": "primary",
+        }
+        if self.quick_answer_engine is not None:
+            quick_engine = self.quick_answer_engine
+            # Which stage will speak first, so a client can lay out its answer region before
+            # any text exists. Absent or "primary" is the single-stage behaviour.
+            start["stage"] = "quick"
+            start["quick_model"] = getattr(quick_engine, "model", None) or quick_engine.description
 
         reason = "stop"
-        outcome: dict = {}
-        produced = 0
+        quick_only = False
         try:
-            async with asyncio.timeout(self.settings.answer_total_timeout_s):
-                async for piece in engine.stream(
-                    system_prompt=prompt, transcript=transcript, outcome=outcome
-                ):
-                    produced += len(piece)
-                    buffer.append(piece)
-                    # Coalesce: the provider emits a chunk per token, and one frame each
-                    # would swamp the outbound queue. Break early on a newline so the
-                    # client can commit whole lines to scrollback as they finish.
-                    if "\n" in piece or time.monotonic() - last_flush >= flush_every:
-                        await flush()
-            await flush()
-            # The provider's own verdict, so a truncated answer does not look complete.
-            reason = outcome.get("finish_reason") or "stop"
-            if not produced:
-                # A stream that ends having said nothing is the hardest failure to diagnose
-                # from the outside: the candidate sees "thinking..." and then nothing at all.
-                # Name it, and say the thing that actually fixes it.
-                reason = "empty"
-                logger.warning(
-                    "session %s: answer %s produced no text (finish_reason=%s)",
+            await self._send_async(start)
+            # Only now may the pre-answer send. Relying on `Queue.put` happening not to yield
+            # when it has space is the kind of assumption a later edit breaks silently.
+            started.set()
+
+            # Blocks until the verdict is final, bounded by the pre-answer's own deadline.
+            await self._settle_quick(quick, primary)
+            quick_only = self._bridge_was_enough(quick)
+            if quick_only:
+                await self._abandon_primary(primary)
+                logger.info(
+                    "session %s: ask %s answered by the pre-answer alone (%d chars)",
                     self.session_id,
                     ask_id,
-                    outcome.get("finish_reason"),
+                    quick.produced,
                 )
-                self.warn(
-                    "answer_empty",
-                    "the model returned no answer text. A reasoning model can spend a whole "
-                    "answer thinking: set MS_ANSWER_REASONING_EFFORT=low, clear or raise "
-                    "MS_ANSWER_MAX_TOKENS if you have set one, or pick a different "
-                    "MS_ANSWER_MODEL.",
-                )
+            else:
+                show.set()
+                await self._join(primary.task, "answer")
+                # Whatever was held back while the decision was pending, in one frame.
+                await self._flush_primary(ask_id, primary)
+                # Deferred to here so they could be dropped above. `_send`, matching what the
+                # inline version did: a diagnostic is not worth blocking an answer for.
+                for frame in primary.frames:
+                    self._send(frame)
+                reason = primary.reason
         except asyncio.CancelledError:
-            # A newer ask (or shutdown) took over. `_send`, not `_send_async`: awaiting
-            # anything while cancelled would just raise again, and put_nowait cannot block.
+            # A newer ask (or shutdown) took over. Both children go. `_send`, not
+            # `_send_async`: awaiting anything while cancelled would just raise again, and
+            # put_nowait cannot block. They are cancelled but not awaited here for the same
+            # reason -- `on_ask` and `close` hold references and await them where that is
+            # legal.
+            for task in (quick.task, primary.task):
+                if task is not None:
+                    task.cancel()
             self._send({"type": "answer_end", "ask_id": ask_id, "reason": "superseded"})
             raise
-        except TimeoutError:
-            # Keep whatever already arrived: half an answer still beats none.
-            await flush()
-            reason = "timeout"
-            logger.warning("session %s: answer %s timed out", self.session_id, ask_id)
-        except AnswerError as exc:
-            await flush()
-            reason = "stalled" if exc.code == "answer_stalled" else "error"
-            self._send({"type": "error", "code": exc.code, "message": str(exc)})
-        except Exception:
-            await flush()
-            reason = "error"
-            logger.exception("session %s: answer %s failed", self.session_id, ask_id)
+        except Exception:  # pragma: no cover - both children swallow their own failures
+            # The backstop under the headline invariant. Both stages report their troubles on
+            # their own objects, so reaching here means a bug in the orchestration itself --
+            # which still must not be the thing that leaves "thinking..." on screen forever.
+            logger.exception(
+                "session %s: ask %s could not be orchestrated", self.session_id, ask_id
+            )
+            for task in (quick.task, primary.task):
+                if task is not None:
+                    task.cancel()
+                    await self._join(task, "stage")
+            reason, quick_only = "error", False
             self._send(
                 {
                     "type": "error",
@@ -670,7 +788,373 @@ class Session:
                     "message": "generating an answer failed",
                 }
             )
-        await self._send_async({"type": "answer_end", "ask_id": ask_id, "reason": reason})
+
+        end: dict = {"type": "answer_end", "ask_id": ask_id, "reason": reason}
+        if quick_only:
+            # The one case where `stop` does not mean "that was the end of a full answer". Said
+            # on the wire rather than left to be inferred; see AnswerEnd in the protocol.
+            end["quick_only"] = True
+        await self._send_async(end)
+
+    def _bridge_was_enough(self, quick: _QuickStage) -> bool:
+        """True when the pre-answer said it was the whole answer, and is believable.
+
+        Five ways the verdict is ignored, every one of them defaulting to running the answer
+        proper, because that is the recoverable direction: a redundant essay costs some screen
+        the candidate can skip past, a missing one costs the interview.
+
+        * ``verdict is not True`` -- the model said MORE, or said nothing the parser
+          recognised, or there is no pre-answer stage at all, in which case nothing ever writes
+          the field and it stays None. One check covers all three;
+        * ``not clean`` -- the stage failed, stalled, or ran out its own total timeout.
+          Whatever is on screen stops mid-sentence, so it is not a complete answer whatever its
+          first line claimed before it died;
+        * ``finish_reason == "length"`` -- truncated at MS_ANSWER_QUICK_MAX_TOKENS. The same
+          argument, reached from the provider's own verdict rather than from an exception.
+          ``!= "length"`` rather than ``== "stop"``, because several providers never send one
+          at all and "silent about why it ended" is not truncation;
+        * ``not produced`` -- a verdict and no text. There is nothing there to be complete, and
+          the candidate would be left with an ask that ended having said nothing;
+        * ``answer_quick_can_finish`` off -- the operator's valve for a model that over-claims.
+          It governs whether the verdict is *honoured*, never whether it is asked for.
+        """
+        return (
+            self.settings.answer_quick_can_finish
+            and quick.verdict is True
+            and quick.clean
+            and quick.finish_reason != "length"
+            and quick.produced > 0
+        )
+
+    async def _settle_quick(self, quick: _QuickStage, primary: _PrimaryStage) -> None:
+        """Wait for the pre-answer's verdict, and for its text to stop arriving.
+
+        Nothing can be decided until this returns, and that is the whole ordering argument:
+        `_run_quick` writes the verdict before it finishes, so "the stage is done" is also
+        "the verdict is final" -- no second channel, no event, no race.
+
+        Bounded twice. `_run_quick` enforces ``answer_quick_total_timeout_s`` on itself, so a
+        wedged provider cannot hold this open however it behaves. And if the answer proper
+        finishes first while the bridge has not started speaking at all, the bridge has missed
+        its moment: cut it short rather than keep the candidate in front of text the server
+        already has. A bridge that is merely mid-sentence is left to finish the sentence --
+        text already on screen that stops mid-word reads worse aloud than the second it takes
+        to end it.
+
+        "Started speaking" is `received`, not `produced`: the first few characters of a bridge
+        sit inside the verdict parser before anything is sent, and a stage interrupted there
+        would lose text it had already written.
+        """
+        task = quick.task
+        if task is None or task.done():
+            return
+        if primary.task is not None and not primary.task.done():
+            await asyncio.wait({task, primary.task}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done() and not quick.received:
+            task.cancel()
+        await self._join(task, "pre-answer")
+
+    async def _abandon_primary(self, primary: _PrimaryStage) -> None:
+        """Drop the answer proper: the pre-answer turned out to be the whole answer.
+
+        Invisible rather than a retraction -- `show` was never set, so not one character of it
+        reached the wire -- and its deferred `error`/`warning` frames go with it: a provider
+        failure at 0.2s is not the candidate's problem on an ask the bridge has answered.
+
+        Cancelled *and* awaited. A cancelled-but-unawaited task is still inside an httpx
+        streaming response, which keeps a pooled connection and a provider-side generation
+        alive behind an ask that is already over.
+        """
+        task = primary.task
+        if task is None:
+            return
+        task.cancel()
+        await self._join(task, "answer")
+        primary.frames.clear()
+
+    async def _join(self, task: asyncio.Task, what: str) -> None:
+        """Await a child that may have been cancelled, without swallowing *our* cancellation.
+
+        `cancelling()` is non-zero only when *this* task has one pending -- a superseded ask,
+        or shutdown -- in which case it has to propagate to the handler that sends `superseded`
+        instead of being absorbed here. Otherwise the CancelledError is just the child
+        acknowledging a cancel we asked for.
+        """
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:  # pragma: no cover - both children swallow their own failures
+            logger.exception("session %s: %s raised on join", self.session_id, what)
+
+    async def _flush_primary(self, ask_id: str, primary: _PrimaryStage) -> bool:
+        """Send whatever the answer proper has buffered, as one frame. True if anything went.
+
+        One message, newlines and all. The client splits on them itself, so a released hold
+        still commits whole lines to scrollback, and one large frame is kinder to the outbound
+        queue than forty small ones.
+        """
+        if not primary.buffer:
+            return False
+        text = "".join(primary.buffer)
+        primary.buffer.clear()
+        await self._send_async(
+            {"type": "answer_delta", "ask_id": ask_id, "text": text, "stage": "primary"}
+        )
+        return True
+
+    async def _run_primary(
+        self,
+        ask_id: str,
+        system_prompt: str,
+        transcript: str,
+        primary: _PrimaryStage,
+        show: asyncio.Event,
+    ) -> None:
+        """Stream the answer proper into ``primary``, and tell nobody about it.
+
+        Emits ``answer_delta`` frames tagged ``stage: "primary"`` and nothing else. Its outcome
+        -- the ``answer_end`` reason, and any ``error`` or ``warning`` frame it wants sent -- is
+        recorded on ``primary`` for the orchestrator to send once it knows whether this stage
+        is being shown at all.
+
+        Nothing goes out before ``show`` is set, which is a stronger gate than "the pre-answer
+        has finished". Both tasks become runnable in the same loop iteration when the
+        pre-answer ends, and the order they are resumed in is not ours to choose -- so a gate
+        that read the pre-answer's state would let a flush win that race perhaps one ask in a
+        hundred and show a line of an answer that was about to be thrown away. Only the
+        orchestrator sets ``show``, and only after it has decided.
+
+        Nothing is lost by holding: text produced before the decision stays in
+        ``primary.buffer``, and the orchestrator drains it after setting ``show``.
+        """
+        engine = self.answer_engine
+        assert engine is not None
+        flush_every = self.settings.answer_delta_flush_ms / 1000
+        last_flush = time.monotonic()
+        outcome: dict = {}
+
+        async def flush() -> None:
+            nonlocal last_flush
+            # `last_flush` deliberately stays put while held: the first piece after the gate
+            # opens then releases everything at once instead of waiting out another window.
+            if not show.is_set():
+                return
+            if await self._flush_primary(ask_id, primary):
+                last_flush = time.monotonic()
+
+        # Composed here rather than inside the engine: the output contract is policy, not
+        # transport, so every engine gets it -- and a test can see the prompt that was
+        # actually sent instead of taking the guardrail on faith. The pre-answer composes its
+        # own from the same client role prompt; see _run_quick.
+        prompt = compose_system_prompt(system_prompt)
+        try:
+            async with asyncio.timeout(self.settings.answer_total_timeout_s):
+                async for piece in engine.stream(
+                    system_prompt=prompt, transcript=transcript, outcome=outcome
+                ):
+                    primary.produced += len(piece)
+                    primary.buffer.append(piece)
+                    # Coalesce: the provider emits a chunk per token, and one frame each would
+                    # swamp the outbound queue. Break early on a newline so the client can
+                    # commit whole lines to scrollback as they finish. (Before `show`, `flush`
+                    # is a no-op, so this only queues.)
+                    if "\n" in piece or time.monotonic() - last_flush >= flush_every:
+                        await flush()
+            await flush()
+            # The provider's own verdict, so a truncated answer does not look complete.
+            primary.reason = outcome.get("finish_reason") or "stop"
+            if not primary.produced:
+                # A stream that ends having said nothing is the hardest failure to diagnose
+                # from the outside: the candidate sees "thinking..." and then nothing at all.
+                # Name it, and say the thing that actually fixes it. Deferred like the errors
+                # below: an answer that was never going to be shown was not an empty answer.
+                primary.reason = "empty"
+                logger.warning(
+                    "session %s: answer %s produced no text (finish_reason=%s)",
+                    self.session_id,
+                    ask_id,
+                    outcome.get("finish_reason"),
+                )
+                primary.frames.append(
+                    {
+                        "type": "warning",
+                        "code": "answer_empty",
+                        "message": (
+                            "the model returned no answer text. A reasoning model can spend a "
+                            "whole answer thinking: set MS_ANSWER_REASONING_EFFORT=low, clear "
+                            "or raise MS_ANSWER_MAX_TOKENS if you have set one, or pick a "
+                            "different MS_ANSWER_MODEL."
+                        ),
+                    }
+                )
+        except asyncio.CancelledError:
+            # Either a newer ask, or the pre-answer turned out to be the whole answer. Both
+            # are the orchestrator's business: nothing to report and nothing to flush.
+            raise
+        except TimeoutError:
+            # Keep whatever already arrived: half an answer still beats none.
+            await flush()
+            primary.reason = "timeout"
+            logger.warning("session %s: answer %s timed out", self.session_id, ask_id)
+        except AnswerError as exc:
+            await flush()
+            primary.reason = "stalled" if exc.code == "answer_stalled" else "error"
+            primary.frames.append({"type": "error", "code": exc.code, "message": str(exc)})
+        except Exception:
+            await flush()
+            primary.reason = "error"
+            logger.exception("session %s: answer %s failed", self.session_id, ask_id)
+            primary.frames.append(
+                {
+                    "type": "error",
+                    "code": "answer_failed",
+                    "message": "generating an answer failed",
+                }
+            )
+
+    async def _run_quick(
+        self,
+        ask_id: str,
+        system_prompt: str,
+        transcript: str,
+        quick: _QuickStage,
+        started: asyncio.Event,
+    ) -> None:
+        """Stream the pre-answer: the bridge the candidate starts speaking on.
+
+        Emits nothing but ``answer_delta`` frames tagged ``stage: "quick"``. No
+        ``answer_start``, no ``answer_end``, no ``error``, no ``warning`` -- the one
+        ``answer_end`` for this ask belongs to `_run_ask`, and a failure here must have
+        exactly one visible consequence: the answer arrives on its own, as it did before this
+        stage existed. So every failure is logged and swallowed, and only ``CancelledError``
+        leaves this coroutine.
+
+        Its one upward report is the verdict on its first line, written to ``quick`` -- data
+        rather than a frame, and one that fails safe by staying ``None``. The verdict line
+        itself is stripped here and never reaches the client.
+        """
+        engine = self.quick_answer_engine
+        assert engine is not None  # only started when there is one
+        flush_every = self.settings.answer_delta_flush_ms / 1000
+        buffer: list[str] = []
+        prefix = ""
+        decided = False
+        last_flush = time.monotonic()
+        outcome: dict = {}
+
+        async def flush() -> None:
+            nonlocal last_flush
+            if not buffer:
+                return
+            # `answer_start` goes out first, always. Waited on here rather than before the
+            # request, so the provider round trip overlaps with it.
+            await started.wait()
+            text = "".join(buffer)
+            buffer.clear()
+            last_flush = time.monotonic()
+            # Counted once it is on its way out, because this is what `_settle_quick` and
+            # `_bridge_was_enough` read: a stage that claimed to be a complete answer and
+            # emitted nothing is not one, and that falls out of counting *sent* characters.
+            quick.produced += len(text)
+            await self._send_async(
+                {"type": "answer_delta", "ask_id": ask_id, "text": text, "stage": "quick"}
+            )
+
+        def decide(*, final: bool = False) -> None:
+            """Settle the verdict if the first line allows it, routing what is left to text."""
+            nonlocal prefix, decided
+            verdict = take_quick_verdict(prefix, final=final)
+            if verdict is None:
+                return  # the first line is still arriving; hold these few bytes
+            decided = True
+            # Written here, inside the stream loop, which is the whole basis of the design:
+            # the verdict is settled before the first bridge character is sent, let alone
+            # before this task finishes -- so "the stage is done" already means "the decision
+            # is in", with no second channel and no race.
+            quick.verdict = verdict.complete
+            prefix = ""
+            if verdict.text:
+                buffer.append(verdict.text)
+
+        def take(piece: str) -> None:
+            nonlocal prefix
+            quick.received += len(piece)
+            if decided:
+                buffer.append(piece)
+                return
+            prefix += piece
+            decide()
+
+        prompt = compose_quick_system_prompt(system_prompt)
+        # The bridge answers the last turn, so it is sent the tail rather than the interview:
+        # every character here is paid for in time to first token. See recent_transcript.
+        recent = recent_transcript(transcript, max_chars=self.settings.answer_quick_context_chars)
+        try:
+            async with asyncio.timeout(self.settings.answer_quick_total_timeout_s):
+                async for piece in engine.stream(
+                    system_prompt=prompt, transcript=recent, outcome=outcome
+                ):
+                    take(piece)
+                    if "\n" in piece or time.monotonic() - last_flush >= flush_every:
+                        await flush()
+                if not decided:
+                    decide(final=True)
+                await flush()
+            quick.finish_reason = outcome.get("finish_reason")
+            # Only here: the one path where the stream ran to its end without raising, which
+            # is what makes the verdict believable.
+            quick.clean = True
+            if quick.finish_reason == "length":
+                # Not shown to the candidate -- the full answer is seconds away and says the
+                # same thing properly -- but it is the signal that the cap is too snug, and it
+                # is also why this bridge cannot end the ask however complete it claimed to be.
+                logger.info(
+                    "session %s: pre-answer %s hit MS_ANSWER_QUICK_MAX_TOKENS",
+                    self.session_id,
+                    ask_id,
+                )
+            elif not quick.produced:
+                logger.info(
+                    "session %s: pre-answer %s produced no text (finish_reason=%s)",
+                    self.session_id,
+                    ask_id,
+                    quick.finish_reason,
+                )
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            if not decided:
+                decide(final=True)
+            await flush()
+            logger.info(
+                "session %s: pre-answer %s gave up after %.1fs; the answer is on its own",
+                self.session_id,
+                ask_id,
+                self.settings.answer_quick_total_timeout_s,
+            )
+        except AnswerError as exc:
+            if not decided:
+                decide(final=True)
+            await flush()
+            # Logged, not sent. An auth or model error here is an operator problem, and
+            # /healthz advertises this engine so it is discoverable before an interview
+            # rather than during one -- whereas a red line on screen mid-question would cost
+            # more than the bridge is worth.
+            logger.warning(
+                "session %s: pre-answer %s failed (%s): %s",
+                self.session_id,
+                ask_id,
+                exc.code,
+                exc,
+            )
+        except Exception:
+            if not decided:
+                decide(final=True)
+            await flush()
+            logger.exception("session %s: pre-answer %s failed", self.session_id, ask_id)
 
     # ------------------------------------------------------------------ watchdog
 

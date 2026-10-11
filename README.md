@@ -190,11 +190,14 @@ entire transcription latency. Check that number before tuning anything else.
 ## Interview support
 
 Press `?` during a session and the server answers the question you were just asked, streaming
-the text back as it is written.
+the text back as it is written — in two stages, because a good answer takes about five seconds
+and you have about two.
 
 ```
 They: so how would you lay out VPCs across three regions?
 -- answer --
+Hub-and-spoke, with a transit gateway per region — the interesting part is egress.
+-- full answer --
 I'd go hub-and-spoke, with a transit gateway in each region.
 Each environment gets its own VPC on a non-overlapping slash sixteen.
 All egress goes through one shared inspection VPC, so there's a single set of firewall rules.
@@ -202,15 +205,42 @@ For cross-region I'd peer the transit gateways rather than the VPCs, which keeps
 You: I'd go hub-and-spoke, with a transit gateway in each region
 ```
 
+The first block is the *pre-answer*: two or three sentences from a small fast model, on screen
+in about a second, enough to start talking on. The full answer appears underneath it a few
+seconds later and you read straight on. It is dimmer on screen, and it is scaffolding — it
+never tries to be complete, it never promises something the full answer might not deliver, and
+it deliberately lands *unfinished*, so the interviewer hears someone mid-thought rather than
+someone who has just given a two-sentence answer.
+
+Some questions do not need a full answer at all, and the fast model decides that too:
+
+```
+They: and where are you based?
+-- answer --
+I'm in Berlin, so I overlap with UK hours almost completely.
+-- that's the whole answer --
+```
+
+The bar is deliberately high — small talk, courtesies, and single facts about you. Anything
+about how something works or how you would do it gets the full answer, however simple it looks,
+because being left with two sentences and nothing behind them is far worse than a few lines of
+screen you can ignore. `MS_ANSWER_QUICK_CAN_FINISH=false` always runs both stages, and
+`MS_ANSWER_QUICK_PROVIDER=off` turns the whole pre-answer off and gives you one answer, as
+before.
+
 Plain speakable sentences, one per line — no markdown, tables or emoji, because you are
 reading this out loud with somebody waiting. That is enforced server-side; see below.
 
-What it sends, each time you press the key:
+What it sends, each time you press the key — two requests, in parallel:
 
 - `SYSTEM_PROMPT` from `client_cli/src/config.py` — who you are and what role you are going
-  for. **Edit this before your interview.**
-- `OUTPUT_CONTRACT` from `server/src/answers.py`, appended after it — the formatting rules.
-- The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`.
+  for. **Edit this before your interview.** Both requests get it, unchanged.
+- One of two contracts from `server/src/answers.py`, appended after it: `OUTPUT_CONTRACT` for
+  the full answer, `QUICK_OUTPUT_CONTRACT` for the pre-answer. Same formatting rules, opposite
+  instructions about length.
+- The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`. The
+  full answer gets all of it; the pre-answer gets only the last `MS_ANSWER_QUICK_CONTEXT_CHARS`
+  of it, since it is answering the last turn and every extra character costs it time.
 
 The prompt is split that way on purpose. *What* to say depends on the role, which only you
 know, so it lives in the client. *How it is shaped* depends on the medium — text read aloud
@@ -236,9 +266,20 @@ export it:
 MS_GROQ_API_KEY=gsk_...          # or MS_OPENROUTER_API_KEY / MS_GEMINI_API_KEY
 MS_ANSWER_PROVIDER=groq          # groq (default) | openrouter | gemini | off
 MS_ANSWER_MODEL=                 # empty means the provider's default
+
+MS_ANSWER_QUICK_PROVIDER=groq    # the sub-second pre-answer; `off` for one answer only
+MS_ANSWER_QUICK_MODEL=           # empty means openai/gpt-oss-20b on groq
+MS_ANSWER_QUICK_MAX_TOKENS=384   # a real cap here, unlike the full answer's
+MS_ANSWER_QUICK_CONTEXT_CHARS=2000  # how much transcript it reads, from the end
+MS_ANSWER_QUICK_CAN_FINISH=true   # may it end an ask on its own, for simple questions
 ```
 
-Check it took with `curl localhost:8000/healthz`, which reports `answers`. Groq is the default
+The two stages are configured independently and need no extra key — a slow, strong model for
+the answer and a fast one for the bridge is the point of the split, and each uses the
+`MS_<PROVIDER>_API_KEY` of whichever provider it names.
+
+Check it took with `curl localhost:8000/healthz`, which reports `answers` and `answers_quick`
+(the client's status line shows both too). Groq is the default
 because it is the fastest to a first token, which is the only latency that matters when someone
 is waiting for you to speak. All three providers speak the OpenAI chat-completions dialect, so
 switching is a config change.

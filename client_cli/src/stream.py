@@ -534,20 +534,32 @@ class TranscriptionClient:
                 # and appending them to the new one would interleave two answers.
                 text = message.get("text")
                 if message.get("ask_id") == self._ask_id and isinstance(text, str):
-                    self.renderer.answer_delta(text)
+                    # Absent (or malformed) means the answer proper, which is what a
+                    # single-stage server sends.
+                    stage = message.get("stage")
+                    self.renderer.answer_delta(text, stage if isinstance(stage, str) else "primary")
             case "answer_end":
                 if message.get("ask_id") == self._ask_id:
                     self._ask_id = None
                     reason = message.get("reason")
-                    self.renderer.answer_end(reason if isinstance(reason, str) else "stop")
+                    self.renderer.answer_end(
+                        reason if isinstance(reason, str) else "stop",
+                        # Absent from a single-stage server, an older one, and any ask where
+                        # the answer proper actually ran. `is True`, like every other field
+                        # validated in here.
+                        quick_only=message.get("quick_only") is True,
+                    )
             case "ready":
                 language = message.get("language") or "auto"
                 captions = message.get("captions") or "off"
                 answers = message.get("answers") or "off"
+                # The pre-answer engine too: a misconfigured bridge is worth seeing at
+                # connect time rather than at the moment it was supposed to buy two seconds.
+                quick = message.get("answers_quick") or "off"
                 self.renderer.status(
                     f"connected: {message.get('model')} on {message.get('device')}"
                     f" ({message.get('compute_type')}), language={language}"
-                    f", captions={captions}, answers={answers}"
+                    f", captions={captions}, answers={answers}, quick={quick}"
                 )
             case "loading":
                 self.renderer.status(message.get("message", "server is loading the model"))

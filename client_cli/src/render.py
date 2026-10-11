@@ -10,6 +10,12 @@ which finals scroll:
 
 Committed text is shown normally and the tentative tail dimmer, so the part of the caption
 that is still liable to be rewritten is visibly distinct from the part that is not.
+
+An answer arrives in one or two stages (see AnswerStage in the protocol): a fast pre-answer to
+start speaking from, then -- unless that was already the whole answer, in which case the answer
+ends with a marker saying so -- the answer proper underneath a divider. The bridge is rendered
+dimmer and is never rewritten: by the time the full answer appears, the candidate has already
+said it.
 """
 
 from __future__ import annotations
@@ -31,6 +37,22 @@ _STYLES = {SOURCE_MIC: "bold cyan", SOURCE_SPEAKER: "bold magenta"}
 #: Green, so a suggested answer is never mistaken at a glance for something that was said.
 _ANSWER_STYLE = "bold green"
 
+#: The pre-answer, dimmer than the answer proper. It is scaffolding: true enough to say while
+#: waiting, and abandoned the moment the real answer lands a few lines further down. Dim marks
+#: it as the thing to read *first* rather than the thing to read.
+_QUICK_STYLE = "green dim"
+
+#: Printed where the bridge ends and the answer begins, so the candidate can see the handoff
+#: coming while they are still speaking the line above it.
+_STAGE_DIVIDER = "-- full answer --"
+
+#: Printed instead of nothing when the pre-answer turned out to be the whole answer. Silence
+#: is not an option there: a candidate who has just read two sentences cannot otherwise tell
+#: whether a fuller answer is still coming, and waiting mid-sentence for one that never
+#: arrives is the failure this line exists to prevent. Loud rather than dim for the same
+#: reason -- a dim line is the one a talking candidate's eye skips.
+_END_MARKER = "-- that's the whole answer --"
+
 
 def label(source: int) -> str:
     return SOURCE_LABELS.get(source, f"src{source}")
@@ -44,8 +66,11 @@ class Renderer(Protocol):
     def warning(self, text: str) -> None: ...
     def error(self, text: str) -> None: ...
     def answer_start(self, ask_id: str) -> None: ...
-    def answer_delta(self, text: str) -> None: ...
-    def answer_end(self, reason: str) -> None: ...
+    #: ``stage`` defaults, so a renderer that does not distinguish the two needs no change
+    #: and neither does a call site with nothing to pass. Same for ``quick_only``, which says
+    #: the pre-answer was the whole answer and nothing more is coming.
+    def answer_delta(self, text: str, stage: str = "primary") -> None: ...
+    def answer_end(self, reason: str, quick_only: bool = False) -> None: ...
     def tick(self, now: float) -> None: ...
     def close(self) -> None: ...
 
@@ -65,6 +90,10 @@ def configure_stdout() -> None:
 
 class PlainRenderer:
     """Finals only, one per line, flushed immediately. Partials are ignored by design."""
+
+    def __init__(self) -> None:
+        #: The answer stage currently being written, "" between answers.
+        self._stage = ""
 
     def final(self, source: int, text: str) -> None:
         print(f"{label(source)}: {text}", flush=True)
@@ -88,13 +117,27 @@ class PlainRenderer:
     # is a clean transcript that can be piped; mixing generated text into it would break
     # exactly the contract this renderer is for.
     def answer_start(self, ask_id: str) -> None:
+        self._stage = ""
         print("[answer] thinking...", file=sys.stderr, flush=True)
 
-    def answer_delta(self, text: str) -> None:
+    def answer_delta(self, text: str, stage: str = "primary") -> None:
+        if self._stage and stage != self._stage:
+            # A blank line at the handoff, so a piped answer is two paragraphs rather than
+            # one run-on one. Two newlines, because deltas are printed with `end=""` and the
+            # bridge's last line is still open. No label: stderr is for a human reading along.
+            print("\n\n", file=sys.stderr, end="", flush=True)
+        self._stage = stage
         print(text, file=sys.stderr, end="", flush=True)
 
-    def answer_end(self, reason: str) -> None:
-        suffix = "" if reason == "stop" else f" [{reason}]"
+    def answer_end(self, reason: str, quick_only: bool = False) -> None:
+        self._stage = ""
+        if reason != "stop":
+            suffix = f" [{reason}]"
+        elif quick_only:
+            # The same need as the rich marker, in the one register this renderer has.
+            suffix = " [that was the whole answer]"
+        else:
+            suffix = ""
         print(suffix, file=sys.stderr, flush=True)
 
     def tick(self, now: float) -> None:
@@ -123,6 +166,8 @@ class RichRenderer:
         #: The answer's unfinished last line. Completed lines are printed out of the live
         #: region as soon as they finish; see answer_delta.
         self._answer_tail = ""
+        #: Which stage `_answer_tail` belongs to, "" before any text has arrived.
+        self._answer_stage = ""
         self._live = Live(
             self._renderable(),
             console=self._console,
@@ -139,7 +184,7 @@ class RichRenderer:
         body = Text()
         if self._answering:
             body.append("answer: ", style=_ANSWER_STYLE)
-            body.append(self._answer_tail or "thinking...", style="green")
+            body.append(self._answer_tail or "thinking...", style=self._stage_style())
         for source, caption in sorted(self._captions.items()):
             if body.plain:
                 body.append("\n")
@@ -207,13 +252,18 @@ class RichRenderer:
         self._console.print(f"[red]! {text}[/red]")
         self._refresh()
 
+    def _stage_style(self) -> str:
+        return _QUICK_STYLE if self._answer_stage == "quick" else "green"
+
     def answer_start(self, ask_id: str) -> None:
         self._answering = True
         self._answer_tail = ""
+        # Reset, or a two-stage answer would print a stale divider into the next one.
+        self._answer_stage = ""
         self._console.print(f"[{_ANSWER_STYLE}]-- answer --[/{_ANSWER_STYLE}]")
         self._refresh()
 
-    def answer_delta(self, text: str) -> None:
+    def answer_delta(self, text: str, stage: str = "primary") -> None:
         """Commit finished lines to scrollback; keep only the unfinished one live.
 
         ``Live`` truncates its renderable to the console height, so streaming a whole answer
@@ -226,30 +276,51 @@ class RichRenderer:
         ``console.print`` parses square brackets as markup: a plain string would drop
         "[p90]" from "latency [p90] was 0.3s" outright, and raise ``MarkupError`` on
         something like "[/]" -- which, from here, would kill the receive loop.
+
+        On the handoff from the pre-answer to the answer proper, the bridge's unfinished last
+        line is committed *before* the divider is printed. Otherwise the answer's first words
+        would glue themselves onto the end of a sentence the candidate has already spoken.
         """
         if not self._answering:
             return
         from rich.text import Text
 
+        if self._answer_stage and stage != self._answer_stage:
+            if self._answer_tail:
+                self._console.print(Text(self._answer_tail), style=self._stage_style())
+                self._answer_tail = ""
+            # Through `Text` and a style argument, like the answer lines around it, rather
+            # than as a markup string: it sits in the middle of text that must never be
+            # parsed, and one path for all of it is one path to get wrong.
+            self._console.print(Text(_STAGE_DIVIDER), style=_ANSWER_STYLE)
+        self._answer_stage = stage
+
         self._answer_tail += text
         while "\n" in self._answer_tail:
             line, _, self._answer_tail = self._answer_tail.partition("\n")
-            self._console.print(Text(line), style="green")
+            self._console.print(Text(line), style=self._stage_style())
         self._refresh()
 
-    def answer_end(self, reason: str) -> None:
+    def answer_end(self, reason: str, quick_only: bool = False) -> None:
         if not self._answering:
             return
         from rich.text import Text
 
         if self._answer_tail:
-            self._console.print(Text(self._answer_tail), style="green")
+            self._console.print(Text(self._answer_tail), style=self._stage_style())
         self._answer_tail = ""
         self._answering = False
+        self._answer_stage = ""
         # Say why, when it was not simply finished: a truncated answer and a complete one
         # look identical otherwise.
         if reason != "stop":
             self._console.print(f"[dim yellow][answer: {reason}][/dim yellow]")
+        elif quick_only:
+            # The server dropped the answer proper because the pre-answer already *was* the
+            # answer. Printed after the tail is committed, and through `Text` with a style
+            # argument like the divider, for the same reason: it must not glue itself onto a
+            # sentence the candidate is still speaking.
+            self._console.print(Text(_END_MARKER), style=_ANSWER_STYLE)
         self._refresh()
 
     def tick(self, now: float) -> None:
@@ -266,6 +337,7 @@ class RichRenderer:
         self._status = ""
         self._answering = False
         self._answer_tail = ""
+        self._answer_stage = ""
         try:
             self._live.stop()
         except Exception:  # pragma: no cover

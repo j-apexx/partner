@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 
 from meeting_protocol import SOURCE_SPEAKER
-from render import PlainRenderer, RichRenderer
+from render import _END_MARKER, _QUICK_STYLE, _STAGE_DIVIDER, PlainRenderer, RichRenderer
 
 
 class _Recorder:
@@ -11,9 +11,12 @@ class _Recorder:
 
     def __init__(self) -> None:
         self.printed: list[str] = []
+        #: Style per printed line, so the two answer stages can be told apart.
+        self.styles: list[str | None] = []
 
     def print(self, renderable="", **kwargs) -> None:
         self.printed.append(str(renderable))
+        self.styles.append(kwargs.get("style"))
 
     # Stands in for the Live handle as well, where only these two are ever called.
     def update(self, *_args, **_kwargs) -> None:
@@ -134,6 +137,163 @@ def test_rich_shows_the_in_flight_answer_above_the_captions():
     renderer.close()
 
 
+# ---------------------------------------------------------------- two stages
+
+
+def test_rich_marks_the_handoff_to_the_full_answer():
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("the bridge\n", "quick")
+    renderer.answer_delta("the answer\n", "primary")
+    renderer.answer_end("stop")
+
+    assert console.printed.count(_STAGE_DIVIDER) == 1
+    order = console.printed.index
+    assert order("the bridge") < order(_STAGE_DIVIDER) < order("the answer")
+    renderer.close()
+
+
+def test_rich_commits_an_unfinished_bridge_line_before_the_divider():
+    """Otherwise the answer's first words glue onto a sentence already being spoken.
+
+    The bridge is one paragraph with no trailing newline, so its last line is still sitting
+    in the live region when the handoff arrives.
+    """
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("a bridge with no newline", "quick")
+    renderer.answer_delta("the answer proper", "primary")
+
+    assert console.printed.index("a bridge with no newline") < console.printed.index(_STAGE_DIVIDER)
+    # And the answer did not inherit the bridge's unfinished line.
+    assert renderer._answer_tail == "the answer proper"
+    renderer.close()
+
+
+def test_rich_does_not_repeat_the_divider_within_a_stage():
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("one\n", "primary")
+    renderer.answer_delta("two\n", "primary")
+    renderer.answer_end("stop")
+    assert console.printed.count(_STAGE_DIVIDER) == 0
+    renderer.close()
+
+
+def test_rich_renders_a_single_stage_answer_exactly_as_before():
+    """A server with the stage off, or an older one, sends no stage at all."""
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("just the answer\n")
+    renderer.answer_end("stop")
+    assert _STAGE_DIVIDER not in console.printed
+    assert "just the answer" in console.printed
+    renderer.close()
+
+
+def test_rich_dims_the_bridge_and_not_the_answer():
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("bridge\n", "quick")
+    renderer.answer_delta("answer\n", "primary")
+
+    styles = dict(zip(console.printed, console.styles, strict=False))
+    assert styles["bridge"] == _QUICK_STYLE
+    assert styles["answer"] == "green"
+    assert styles["bridge"] != styles["answer"]
+    renderer.close()
+
+
+def test_rich_dims_the_live_bridge_tail_too():
+    renderer, _ = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("an unfinished bridge", "quick")
+    # The live region styles its tail by stage as well, not only the committed lines.
+    spans = renderer._renderable().spans
+    assert any(span.style == _QUICK_STYLE for span in spans)
+    renderer.close()
+
+
+def test_rich_resets_the_stage_between_answers():
+    """A stale stage would print a divider into the top of the next answer."""
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("bridge\n", "quick")
+    renderer.answer_delta("answer\n", "primary")
+    renderer.answer_end("stop")
+    assert renderer._answer_stage == ""
+
+    renderer.answer_start("a2")
+    before = console.printed.count(_STAGE_DIVIDER)
+    renderer.answer_delta("a fresh bridge\n", "quick")
+    assert console.printed.count(_STAGE_DIVIDER) == before
+    renderer.close()
+
+
+def test_rich_says_the_bridge_was_the_whole_answer():
+    """Silence would leave the candidate waiting mid-sentence for an answer never coming."""
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("I'm in Berlin.\n", "quick")
+    renderer.answer_end("stop", quick_only=True)
+
+    assert _END_MARKER in console.printed
+    assert _STAGE_DIVIDER not in console.printed
+    assert not any("answer:" in line for line in console.printed)
+    renderer.close()
+
+
+def test_rich_marks_the_end_after_committing_an_unfinished_bridge_line():
+    """Same hazard as the divider: the marker must not glue onto a line being spoken."""
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("a bridge with no newline", "quick")
+    renderer.answer_end("stop", quick_only=True)
+
+    assert console.printed.index("a bridge with no newline") < console.printed.index(_END_MARKER)
+    renderer.close()
+
+
+def test_rich_does_not_mark_a_two_stage_answer_as_bridge_only():
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("bridge\n", "quick")
+    renderer.answer_delta("answer\n", "primary")
+    renderer.answer_end("stop")
+    assert _END_MARKER not in console.printed
+    renderer.close()
+
+
+def test_rich_prefers_a_failure_reason_over_the_end_marker():
+    """A bridge that was all there was *because something broke* is not a finished answer."""
+    renderer, console = rich_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("half a brid", "quick")
+    renderer.answer_end("stalled", quick_only=True)
+
+    assert _END_MARKER not in console.printed
+    assert any("stalled" in line for line in console.printed)
+    renderer.close()
+
+
+def test_plain_says_the_bridge_was_the_whole_answer(capsys):
+    renderer = PlainRenderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("I'm in Berlin.", "quick")
+    renderer.answer_end("stop", quick_only=True)
+    assert "[that was the whole answer]" in capsys.readouterr().err
+
+
+def test_plain_separates_the_two_stages(capsys):
+    renderer = PlainRenderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("the bridge", "quick")
+    renderer.answer_delta("the answer", "primary")
+    renderer.answer_end("stop")
+    # A blank line between them, so a piped answer is not one run-on paragraph.
+    assert "the bridge\n\nthe answer" in capsys.readouterr().err
+
+
 def real_console_renderer() -> tuple[RichRenderer, io.StringIO]:
     """A RichRenderer driving a real Console into a buffer.
 
@@ -149,6 +309,20 @@ def real_console_renderer() -> tuple[RichRenderer, io.StringIO]:
     renderer._console = Console(highlight=False, soft_wrap=True, file=buf, width=200)
     renderer._live = _Recorder()
     return renderer, buf
+
+
+def test_rich_does_not_parse_bridge_text_as_markup():
+    """The markup hazard exists on the new path too, and the divider must not mask it."""
+    renderer, buf = real_console_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("bridge with [p90] and [/] in it", "quick")
+    renderer.answer_delta("answer [bold]text[/bold]\n", "primary")
+    renderer.answer_end("stop")
+
+    out = buf.getvalue()
+    assert "bridge with [p90] and [/] in it" in out
+    assert "answer [bold]text[/bold]" in out
+    renderer.close()
 
 
 def test_rich_does_not_parse_answer_text_as_markup():

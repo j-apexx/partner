@@ -21,11 +21,16 @@ DEFAULT_LANGUAGE = "en"
 #: are interviewing for** -- it is the part only you know, and it is what makes an answer
 #: right rather than merely well-formed.
 #:
-#: Say nothing here about formatting. The server appends its own OUTPUT_CONTRACT after this
-#: text (see server/src/answers.py), which requires plain speakable sentences and forbids
-#: markdown, tables, lists and emoji -- because the answer is read aloud off a terminal, and
+#: Say nothing here about formatting. The server appends one of its own output contracts after
+#: this text (see server/src/answers.py), both of which require plain speakable sentences and
+#: forbid markdown, tables and emoji -- because the answer is read aloud off a terminal, and
 #: that is a property of the medium rather than of the role. The contract goes last, so an
 #: instruction here that contradicted it would simply lose.
+#:
+#: This same text is sent twice per ask: once for the full answer and once for the two-sentence
+#: pre-answer, whose contract asks for an opening rather than an answer. So nothing here should
+#: assume how long the reply is -- the length instruction below ("lead with the answer itself")
+#: still earns its keep, because the pre-answer can fail and leave the full answer alone.
 #:
 #: Deliberately a constant and not an environment variable. A prompt is a paragraph of prose
 #: that wants editing and re-reading, not a value to be threaded through a shell -- quoting it

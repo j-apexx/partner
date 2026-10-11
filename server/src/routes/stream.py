@@ -97,6 +97,7 @@ async def stream(ws: WebSocket) -> None:
         transcriber=state.transcriber,
         caption_engine=state.caption_engine,
         answer_engine=state.answer_engine,
+        quick_answer_engine=state.quick_answer_engine,
         sources=sources,
     )
     await session.start()
@@ -116,6 +117,11 @@ async def stream(ws: WebSocket) -> None:
             ),
             "answers": (
                 state.answer_engine.description if state.answer_engine is not None else None
+            ),
+            "answers_quick": (
+                state.quick_answer_engine.description
+                if state.quick_answer_engine is not None
+                else None
             ),
         }
     )

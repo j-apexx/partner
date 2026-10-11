@@ -120,18 +120,45 @@ class FakeAnswerEngine:
     description = "fake answers"
 
     def __init__(
-        self, pieces=None, *, error=None, delay=0.0, stall=False, finish_reason=None
+        self,
+        pieces=None,
+        *,
+        error=None,
+        error_after=0,
+        delay=0.0,
+        first_delay=0.0,
+        stall=False,
+        finish_reason=None,
+        description: str | None = None,
     ) -> None:
         # `is None`, not `or`: an explicit [] means "emit nothing", which is a case worth
         # being able to test and which `or` would silently replace with the default.
         if pieces is None:
             pieces = ["Sure. ", "I would start with ", "a hub-and-spoke VPC."]
+        # Shadows the class attribute, so a test running two engines at once can tell which
+        # of them `ready` and `/healthz` are talking about.
+        if description is not None:
+            self.description = description
         self.pieces = pieces
         self.error = error
+        #: How many pieces to yield before raising `error`. 0 raises before any of them, which
+        #: is what a connect or auth failure looks like; a later number is a stream that dies
+        #: mid-sentence -- the case where a pre-answer's verdict has already been read and must
+        #: then be disbelieved.
+        self.error_after = error_after
         self.delay = delay
+        #: Time to first token, which `delay` cannot express: it is what a provider spends
+        #: before saying anything, and the whole reason the pre-answer stage exists. Without
+        #: it a fake answer completes without ever yielding to the loop, which no real one
+        #: does and which leaves a parallel stage no chance to run.
+        self.first_delay = first_delay
         self.stall = stall
         self.finish_reason = finish_reason
         self.calls: list[tuple[str, str]] = []
+        #: True once a stream was entered and torn down without reaching its end, which is
+        #: exactly what cancelling an abandoned stage does. The only way a test can tell that
+        #: the provider's response was actually closed rather than quietly read to completion.
+        self.aborted = False
 
     def stream(self, *, system_prompt: str, transcript: str, outcome=None):
         # A plain def returning an async generator, matching the Protocol. Recording here
@@ -140,16 +167,27 @@ class FakeAnswerEngine:
         self.calls.append((system_prompt, transcript))
 
         async def gen():
-            if self.error is not None:
-                raise self.error
-            for piece in self.pieces:
-                if self.delay:
-                    await asyncio.sleep(self.delay)
-                yield piece
-            if self.stall:
-                await asyncio.sleep(3600)
-            if outcome is not None and self.finish_reason:
-                outcome["finish_reason"] = self.finish_reason
+            finished = False
+            try:
+                if self.first_delay:
+                    await asyncio.sleep(self.first_delay)
+                for index, piece in enumerate(self.pieces):
+                    if self.error is not None and index >= self.error_after:
+                        raise self.error
+                    if self.delay:
+                        await asyncio.sleep(self.delay)
+                    yield piece
+                if self.error is not None and len(self.pieces) >= self.error_after:
+                    raise self.error
+                if self.stall:
+                    await asyncio.sleep(3600)
+                if outcome is not None and self.finish_reason:
+                    outcome["finish_reason"] = self.finish_reason
+                finished = True
+            finally:
+                # Cancelling a task suspended at the `yield` throws CancelledError in here, so
+                # this is where an abandoned stream becomes observable.
+                self.aborted = not finished
 
         return gen()
 

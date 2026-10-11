@@ -1,8 +1,15 @@
 """Answer generation: "what should I say?" -> streamed text.
 
-The shape mirrors ``captions.py``: a Protocol, one implementation, and a ``build_*`` factory
-that degrades to ``None`` rather than failing, because answers are an enhancement and a
+The shape mirrors ``captions.py``: a Protocol, one implementation, and ``build_*`` factories
+that degrade to ``None`` rather than failing, because answers are an enhancement and a
 missing API key must not stop the server transcribing.
+
+Two factories over that one implementation, because an ask is answered in one or two stages: a
+small fast *pre-answer* the candidate can start speaking within a couple of seconds, and --
+unless the pre-answer reports that it was the whole answer -- the answer proper behind it. The
+difference between the two requests is entirely configuration, how much transcript they are
+sent, and which output contract gets appended: see OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT and
+recent_transcript below.
 
 The server deliberately holds no conversation state. The client sends its own system prompt
 and its own assembled transcript with every ask, so this module is a pure function of its
@@ -18,6 +25,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
@@ -54,6 +62,12 @@ ASK_SUFFIX = "\n\nWhat should I say?"
 #: model would have cut short, and caps the one that deserved twice as much. Naming what has
 #: to be covered instead makes length a consequence of the question rather than a target.
 #:
+#: QUICK_OUTPUT_CONTRACT below inverts both of those decisions in its MORE mode, and does so
+#: on purpose rather than by oversight: the medium is the same, the moment is not. This contract
+#: is read by a candidate who has the floor; that one is read by a candidate who has two
+#: seconds. Its COMPLETE mode is a third thing again -- a short answer that is nonetheless the
+#: whole of it, for a turn where this contract would never have been worth running.
+#:
 #: "No explanation of your answer" used to sit in the formatting section, which read as "do
 #: not reason" rather than the intended "do not add notes about the answer". Reasoning is the
 #: substance now, so the two are kept apart and named.
@@ -84,6 +98,131 @@ square-bracket annotations.
 Write what a person would actually say out loud."""
 
 
+#: The pre-answer's two possible verdicts on whether the answer proper is needed, emitted as
+#: its own first line and stripped before any text reaches the client. Constants rather than
+#: literals because QUICK_OUTPUT_CONTRACT asks for exactly these words, and a parser that
+#: drifts from the prompt is a parser that silently never fires again.
+VERDICT_COMPLETE = "COMPLETE"
+VERDICT_MORE = "MORE"
+
+_VERDICTS = {VERDICT_COMPLETE.lower(): True, VERDICT_MORE.lower(): False}
+
+#: How far into the stream to keep looking for the end of the first line. The longest verdict
+#: is 8 characters; the rest is room for the punctuation and emphasis a model adds unbidden.
+#: Past this with no newline in sight there is no verdict line to find -- the model is already
+#: writing the bridge -- and holding bytes back any longer would cost this stage the one thing
+#: it has.
+_VERDICT_SCAN_CHARS = 16
+
+#: Appended to every *pre-answer* system prompt, where OUTPUT_CONTRACT is appended to the full
+#: one. This text exists to be spoken within two seconds of the question, while the real answer
+#: is still being written, and it inverts two of the decisions above.
+#:
+#: It names a length where the contract above refuses to. A number anchors in both directions,
+#: which is exactly what is wanted here and exactly what is not wanted there: this stage has a
+#: hard deadline, so being anchored short is the point.
+#:
+#: And it asks for *less* than the model would volunteer, where the contract above asks for
+#: more. A token cap cannot do that job: the provider cuts the stream wherever the budget runs
+#: out, and mid-sentence is unreadable aloud (see answer_max_tokens in config.py).
+#: MS_ANSWER_QUICK_MAX_TOKENS bounds spend; brevity has to come from the prompt.
+#:
+#: Two modes, because some interview turns need no fuller answer at all -- a greeting, a
+#: courtesy, where the candidate is based. The first line is a *verdict* rather than advice:
+#: it is parsed by take_quick_verdict below, never shown, and a COMPLETE ends the ask (see
+#: Session._run_ask). Asked for as a prefix rather than a suffix so the answer proper can be
+#: cancelled while it is still being written, and as a bare word rather than JSON because the
+#: bridge is streamed to the screen character by character and a JSON wrapper would mean
+#: buffering the whole object -- destroying the 0.26s first token this stage exists for.
+#:
+#: The bar for COMPLETE is deliberately high and the asymmetry is stated in the prompt itself,
+#: because it is the whole argument: a wrongly-claimed COMPLETE is paid for in the interview,
+#: with the candidate holding two sentences and nothing behind them, while a redundant MORE is
+#: paid for in screen space. Hence "MORE is the default, and COMPLETE is the exception you have
+#: to earn", and hence the server disbelieving the verdict unless the bridge finished cleanly
+#: and actually said something.
+#:
+#: The hardest requirement is the negative one, and with two modes it is more load-bearing
+#: rather than less. Whatever this says, the candidate has already said out loud by the time
+#: the full answer appears, so a MORE must not commit them to anything that answer may
+#: contradict -- and a COMPLETE must not open a subject that nothing is going to finish.
+#:
+#: The two cadences are part of that. A MORE has to *land unfinished*: the interviewer should
+#: already expect more, because more is coming out of the candidate's mouth in a second. But
+#: unfinished is not unsure -- hedging ("at a high level", "let me think about that") buys the
+#: same signal at the price of sounding like someone who does not know, which in an interview
+#: is the more expensive of the two. A COMPLETE lands finished, because it is.
+#:
+#: One known leak, deliberately not fixed: a model that writes the verdict and the text on the
+#: *same* line gets no verdict (so the answer proper runs, which is the safe direction) but the
+#: word itself reaches the screen. Stripping a bare leading MORE with no newline after it would
+#: mangle a legitimate "More than anything, I care about latency." -- a worse trade.
+QUICK_OUTPUT_CONTRACT = """\
+These rules override any conflicting instruction above.
+
+Answer in two parts: one verdict word alone on the first line, then the words I should say.
+Nothing before the verdict word and nothing else on that line.
+
+The verdict. COMPLETE means the sentences you are about to write are the whole answer and
+nothing further is needed. MORE means they are only the opening of a longer one.
+
+Write COMPLETE for small talk, and for questions whose honest answer is one fact about me: a
+greeting, a pleasantry, a courtesy, how I am, where I am based, my notice period, when I could
+start, whether I would relocate. Those are always COMPLETE -- answer them properly in a
+sentence or two and there is genuinely nothing a longer answer would add that I would want said
+out loud.
+
+Write MORE for everything else, and when in doubt write MORE. Any question about how something
+works, about how I would build or fix or decide something, or about my experience beyond a
+single fact, is a MORE however simple it looks and however short an answer you could give it.
+If you are weighing the two up at all, that is a MORE. Getting this wrong towards COMPLETE
+leaves me standing in front of an interviewer with two sentences and nothing behind them;
+getting it wrong towards MORE costs me a few lines of screen I can ignore.
+So MORE is the default, and COMPLETE is for the handful of turns named above.
+
+After MORE. Two or three sentences, no more: this is the opening of my answer, not my answer.
+A fuller answer to the same question is being written right now and will appear underneath
+yours in a few seconds, which I will read straight on from yours. Say what the question is
+really about, and commit to the direction I am going to argue -- in a clause, with none of the
+reasoning yet. Then stop and leave the detail to the answer that follows.
+
+Do not try to be complete. No options, no trade-offs, no numbers, no worked recommendation,
+no list of what you are about to cover, and no promise about what comes next -- the fuller
+answer is not written yet and anything you announce here it may contradict, after I have
+already said it out loud.
+
+Land it unfinished. The last sentence has to open the next thought rather than close the
+subject, because I am about to keep talking and the person listening should already expect
+that. Nothing that sounds like a conclusion: no "so that is how I would approach it", no "in
+short", no summary, no wrapping up.
+
+Unfinished is not unsure, though. No hedging, no "at a high level", no "let me think about
+that", no asking for a moment, no apologising. I am someone who has started answering and is
+still going, not someone who does not know.
+
+After COMPLETE. One to three sentences that are the whole of it, because nothing is coming
+after them. Answer properly rather than briefly: warmly for a greeting or small talk, plainly
+and specifically for a single fact. Land this one finished -- it should sound like a complete
+thought, because it is one. Do not open a subject you are not going to finish.
+
+Either way. Never say that you are being brief, never apologise for it, never mention that
+another answer is coming, and never mention the verdict word or that you were asked for one.
+
+If the question was cut off, or you genuinely cannot tell what is being asked, write MORE --
+you cannot have finished answering a question you could not read -- and then give me only the
+one sentence that buys time: that I want to make sure I have the question right.
+
+Form. After the verdict line, reply with only the words I should say, in the first person, as
+plain speakable sentences. Nothing else: no preamble, no sign-off, no restating of the
+question, no commentary on your own answer, no mention of the transcript or of being a model.
+
+No markdown decoration, because I have to pronounce what you write: no asterisks for bold or
+italic, no backticks, no headings, no tables, no bullet points, no emoji or decorative
+symbols, no square-bracket annotations. One paragraph after the verdict line, no blank lines.
+
+Write what a person would actually say out loud in the first two seconds of answering."""
+
+
 def compose_system_prompt(role_prompt: str) -> str:
     """The caller's role prompt, then the output contract.
 
@@ -92,6 +231,113 @@ def compose_system_prompt(role_prompt: str) -> str:
     fighting it.
     """
     return f"{role_prompt.strip()}\n\n{OUTPUT_CONTRACT}"
+
+
+#: Marks a transcript whose oldest turns were dropped, so the model knows it is looking at the
+#: tail of a longer conversation rather than the start of a short one. The same literal lives in
+#: the client, at `client_cli/src/transcript.py`, which trims for its own reasons -- duplicated
+#: rather than shared because the two applications never import each other (only `protocol`
+#: does), and a prompt convention is not wire format.
+TRANSCRIPT_OMITTED_MARKER = "[earlier conversation omitted]"
+
+
+def recent_transcript(transcript: str, *, max_chars: int) -> str:
+    """The tail of a transcript, whole turns only, for the pre-answer stage.
+
+    The bridge is answering the *last* turn, so it needs the question and the shape of the
+    exchange around it and nothing more -- while the answer proper reasons over the interview
+    and is given all of it. Every character sent here is paid for in time to first token out of
+    a two-second budget, and a short window also makes the stage usable against a model with a
+    small context.
+
+    The rendered transcript is one line per merged turn with the live "(still speaking)"
+    question last, so keeping whole lines from the end is both faithful to that structure and
+    keeps the part that matters. ``max_chars`` of 0 or less means no trim.
+    """
+    if max_chars <= 0 or len(transcript) <= max_chars:
+        # Byte-identical, and in particular unmarked: a transcript that fits was not trimmed,
+        # whatever the client may already have done to it before sending it.
+        return transcript
+
+    lines = transcript.split("\n")
+    kept: list[str] = []
+    budget = max_chars - len(TRANSCRIPT_OMITTED_MARKER) - 1
+    for line in reversed(lines):
+        if line == TRANSCRIPT_OMITTED_MARKER:
+            # The client's own marker. Dropped here and re-added below, so there is never more
+            # than one and it never ends up in the middle.
+            continue
+        cost = len(line) + 1
+        if kept and cost > budget:
+            break
+        if not kept and cost > budget:
+            # One turn longer than the whole budget -- consecutive turns get merged into a
+            # single paragraph, so this is reachable. Keep its tail: that is where the question
+            # is, and half a question beats none.
+            kept.append(line[-budget:] if budget > 0 else "")
+            break
+        budget -= cost
+        kept.append(line)
+    return "\n".join([TRANSCRIPT_OMITTED_MARKER, *reversed(kept)])
+
+
+def compose_quick_system_prompt(role_prompt: str) -> str:
+    """The caller's role prompt, then the pre-answer contract.
+
+    Same shape and same ordering argument as ``compose_system_prompt``, over the same client
+    role prompt. Only the contract differs, which is the point: *who* the candidate is does
+    not change between the two stages, and only the server knows one of them has two seconds
+    to live.
+    """
+    return f"{role_prompt.strip()}\n\n{QUICK_OUTPUT_CONTRACT}"
+
+
+@dataclass(frozen=True, slots=True)
+class QuickVerdict:
+    """What the pre-answer's first line said, and what is left of it to say out loud."""
+
+    #: True for COMPLETE, False for MORE, None when there was no verdict line at all. None is
+    #: not an error: an older prompt, a model that ignored the instruction, and a stream that
+    #: died inside its first line all land here, and all three mean "run the answer proper".
+    complete: bool | None
+    #: Everything safe to send: the prefix with the verdict line removed.
+    text: str
+
+
+def take_quick_verdict(prefix: str, *, final: bool = False) -> QuickVerdict | None:
+    """Pull the verdict line off the front of a pre-answer stream.
+
+    ``None`` means *undecided, feed me more*: the first line has not finished arriving, and
+    nothing may be emitted yet.  Any other result is final for this ask.
+
+    Decides as early as it possibly can, because every byte held here is a byte the candidate
+    is not reading: the moment the prefix contains a newline, or the moment it is longer than
+    any verdict could be. ``final`` says the stream has ended, so there will be no newline and
+    the decision has to be made on what arrived -- without it, a model that wrote ``COMPLETE``
+    and then said nothing at all would leave the word itself on screen as the bridge.
+    """
+    head = prefix.lstrip()
+    line, newline, rest = head.partition("\n")
+    if not newline and not final and len(head) <= _VERDICT_SCAN_CHARS:
+        return None
+    verdict = _VERDICTS.get(_normalise_verdict(line))
+    if verdict is None:
+        return QuickVerdict(None, head)
+    return QuickVerdict(verdict, rest.lstrip("\n"))
+
+
+def _normalise_verdict(line: str) -> str:
+    """One first line, reduced to something an *exact* allowlist can match.
+
+    Tolerant of what a model adds unbidden -- case, a full stop, bold asterisks, a "Verdict:"
+    label -- and of nothing else. The allowlist stays exact, so a first line that merely
+    *starts* with "more" is bridge text and is left exactly as it was written.
+    """
+    key = line.strip().strip("*_`\"'")
+    label, colon, rest = key.partition(":")
+    if colon and label.strip().lower() in ("verdict", "status"):
+        key = rest
+    return key.strip(" \t.,:;!?-*_`\"'").lower()
 
 
 class AnswerError(RuntimeError):
@@ -184,9 +430,13 @@ class OpenAICompatibleAnswerEngine:
         stall_timeout_s: float = 10.0,
         retries: int = 1,
         reasoning_effort: str = "",
+        #: Which setting an operator has to edit when the provider rejects ``model``. Named
+        #: rather than hard-coded because two stages each have their own.
+        model_setting: str = "MS_ANSWER_MODEL",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._reasoning_effort = reasoning_effort
+        self._model_setting = model_setting
         self._api_key = api_key
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._model = model
@@ -345,7 +595,7 @@ class OpenAICompatibleAnswerEngine:
             return AnswerError(
                 "answer_bad_request",
                 f"{self._provider} rejected model {self._model!r}"
-                f" -- check MS_ANSWER_MODEL ({detail})",
+                f" -- check {self._model_setting} ({detail})",
             )
         return AnswerError("answer_upstream", f"{self._provider} returned {status} ({detail})")
 
@@ -366,25 +616,85 @@ class OpenAICompatibleAnswerEngine:
             self._http = None
 
 
-def build_answer_engine(settings) -> AnswerEngine | None:
-    """The engine named by ``MS_ANSWER_PROVIDER``, or None when answers are unavailable.
+def build_answer_engine(
+    settings, *, transport: httpx.AsyncBaseTransport | None = None
+) -> AnswerEngine | None:
+    """The engine named by ``MS_ANSWER_PROVIDER``, or None when answers are unavailable."""
+    return _build_engine(
+        transport=transport,
+        setting_prefix="MS_ANSWER",
+        provider=settings.answer_provider,
+        config=settings.answer_provider_config(),
+        temperature=settings.answer_temperature,
+        max_tokens=settings.answer_max_tokens,
+        connect_timeout_s=settings.answer_connect_timeout_s,
+        stall_timeout_s=settings.answer_stall_timeout_s,
+        retries=settings.answer_retries,
+        reasoning_effort=settings.answer_reasoning_effort,
+    )
+
+
+def build_quick_answer_engine(
+    settings, *, transport: httpx.AsyncBaseTransport | None = None
+) -> AnswerEngine | None:
+    """The pre-answer engine named by ``MS_ANSWER_QUICK_PROVIDER``, or None when it is off.
+
+    A sibling rather than a flag on ``build_answer_engine``: the two stages read disjoint
+    settings and name different variables in their errors, so a stage argument threaded
+    through the factory would have to be unpacked again at every call site anyway.
+    """
+    return _build_engine(
+        transport=transport,
+        setting_prefix="MS_ANSWER_QUICK",
+        provider=settings.answer_quick_provider,
+        config=settings.answer_quick_provider_config(),
+        temperature=settings.answer_quick_temperature,
+        max_tokens=settings.answer_quick_max_tokens,
+        connect_timeout_s=settings.answer_quick_connect_timeout_s,
+        stall_timeout_s=settings.answer_quick_stall_timeout_s,
+        retries=settings.answer_quick_retries,
+        reasoning_effort=settings.answer_quick_reasoning_effort,
+    )
+
+
+def _build_engine(
+    *,
+    setting_prefix: str,
+    provider: str,
+    config: tuple[str, str | None, str],
+    temperature: float,
+    max_tokens: int | None,
+    connect_timeout_s: float,
+    stall_timeout_s: float,
+    retries: int,
+    reasoning_effort: str,
+    #: Only a test passes this, the same way OpenAICompatibleAnswerEngine takes one: it is
+    #: how a factory test can assert on the request a setting actually produces.
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AnswerEngine | None:
+    """Both stages' factory.
 
     Degrades rather than failing, like the caption engine: a server with no API key is still
-    perfectly capable of transcribing, and should start.
+    perfectly capable of transcribing, and should start -- and a server with no *pre-answer*
+    key is still perfectly capable of answering.
+
+    ``setting_prefix`` is what makes every message name the variable the operator actually has
+    to edit, which is the whole reason this is parameterised rather than written twice.
     """
-    provider = settings.answer_provider
     if provider == "off":
         return None
     if provider not in ANSWER_PROVIDER_NAMES:
-        raise ValueError(f"unknown MS_ANSWER_PROVIDER {provider!r}")
+        raise ValueError(f"unknown {setting_prefix}_PROVIDER {provider!r}")
 
-    base_url, api_key, model = settings.answer_provider_config()
+    base_url, api_key, model = config
     if not api_key:
         logger.warning(
-            "no API key for answer provider %s -- answers are off. Set MS_%s_API_KEY, or "
-            "MS_ANSWER_PROVIDER=off to silence this.",
+            "no API key for %s_PROVIDER=%s -- that stage is off. Set MS_%s_API_KEY, or "
+            "%s_PROVIDER=off to silence this.",
+            setting_prefix,
             provider,
             provider.upper(),
+            setting_prefix,
         )
         return None
 
@@ -393,10 +703,12 @@ def build_answer_engine(settings) -> AnswerEngine | None:
         base_url=base_url,
         model=model,
         provider=provider,
-        temperature=settings.answer_temperature,
-        max_tokens=settings.answer_max_tokens,
-        connect_timeout_s=settings.answer_connect_timeout_s,
-        stall_timeout_s=settings.answer_stall_timeout_s,
-        retries=settings.answer_retries,
-        reasoning_effort=settings.answer_reasoning_effort,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        connect_timeout_s=connect_timeout_s,
+        stall_timeout_s=stall_timeout_s,
+        retries=retries,
+        reasoning_effort=reasoning_effort,
+        model_setting=f"{setting_prefix}_MODEL",
+        transport=transport,
     )

@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 
-from answers import build_answer_engine
+from answers import build_answer_engine, build_quick_answer_engine
 from captions import build_engine
 from config import Settings
 from routes import health_router, stream_router
@@ -22,11 +22,12 @@ def create_app(
     transcriber: object | None = None,
     caption_engine: object | None = None,
     answer_engine: object | None = None,
+    quick_answer_engine: object | None = None,
 ) -> FastAPI:
     """Build the app.
 
-    ``transcriber``, ``caption_engine`` and ``answer_engine`` are injectable so the protocol
-    and session layers can be tested without loading a model or calling out to a provider.
+    The engines are injectable so the protocol and session layers can be tested without
+    loading a model or calling out to a provider.
     """
     settings = settings or Settings()
 
@@ -44,9 +45,12 @@ def create_app(
             app.state.transcriber.shutdown()
             if app.state.caption_engine is not None:
                 app.state.caption_engine.shutdown()
-            # Async, unlike the other two: it closes an httpx connection pool.
-            if app.state.answer_engine is not None:
-                await app.state.answer_engine.shutdown()
+            # Async, unlike the other two: these close httpx connection pools. Suppressed
+            # individually so one raising engine cannot leave the other's pool open.
+            for engine in (app.state.quick_answer_engine, app.state.answer_engine):
+                if engine is not None:
+                    with contextlib.suppress(Exception):
+                        await engine.shutdown()
 
     app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
@@ -54,6 +58,9 @@ def create_app(
     app.state.transcriber = transcriber or _build_transcriber(settings)
     app.state.caption_engine = caption_engine or _build_caption_engine(settings)
     app.state.answer_engine = answer_engine or _build_answer_engine(settings)
+    app.state.quick_answer_engine = quick_answer_engine or _build_quick_answer_engine(
+        settings, answer_engine=app.state.answer_engine
+    )
     app.include_router(health_router)
     app.include_router(stream_router)
     return app
@@ -120,6 +127,29 @@ def _build_answer_engine(settings: Settings):
         return build_answer_engine(settings)
     except Exception:
         logger.exception("could not build the answer engine; answers are off")
+        return None
+
+
+def _build_quick_answer_engine(settings: Settings, *, answer_engine: object | None):
+    """The pre-answer engine, degrading rather than failing -- twice over.
+
+    Nothing about this stage may stop the server starting or stop answers working: a bad
+    setting or a missing key here costs the bridge, not the answer. And a pre-answer with no
+    answer behind it is not a configuration we serve -- the ask would be refused as
+    `unavailable` anyway (see Session.on_ask) -- so drop it rather than hold an engine
+    nothing can reach.
+    """
+    if answer_engine is None:
+        if settings.quick_answers_enabled():
+            logger.warning(
+                "MS_ANSWER_QUICK_PROVIDER is set but there is no answer engine, so the "
+                "pre-answer stage is off too."
+            )
+        return None
+    try:
+        return build_quick_answer_engine(settings)
+    except Exception:
+        logger.exception("could not build the pre-answer engine; answers stay single-stage")
         return None
 
 

@@ -27,6 +27,19 @@ conversation state and an ask is unaffected by a reconnect. It is answered with 
 client's `ask_id`; a second `ask` supersedes the first, so a client must discard messages for
 any other id.
 
+One answer, in up to two stages — and sometimes one on purpose. The server fires a small, fast
+*pre-answer* alongside the answer proper and tags each delta with a `stage` of `quick` or
+`primary`; every `quick` delta precedes every `primary` one, so the two texts read top to
+bottom. Absent means `primary`, so a client that ignores the field sees a single-stage answer —
+as does one talking to a server with the stage turned off.
+
+There may be no `primary` deltas at all. Some turns need no fuller answer (a greeting, a single
+fact), and on those the pre-answer *is* the answer: the answer proper is abandoned before it has
+shown anything and `answer_end` carries `quick_only: true` with `reason: "stop"`. Worth
+rendering — otherwise a candidate cannot tell whether to keep waiting. `reason` describes the
+answer proper when there was one; a pre-answer that fails is invisible by design, and one that
+succeeds can be the only thing there.
+
 ## Binary audio frame
 
 8-byte little-endian header followed by raw PCM:
