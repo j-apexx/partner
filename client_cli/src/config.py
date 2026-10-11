@@ -1,16 +1,21 @@
-"""Client configuration."""
+"""Client configuration.
+
+Everything here is a constant with a command-line flag over it. The client reads nothing from
+the environment and loads no `.env`: there are only a handful of settings, each already has a
+flag, and an ambient value that silently fails to apply is worse than one typed in full.
+"""
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
 
-DEFAULT_SERVER = os.environ.get("MS_SERVER", "ws://127.0.0.1:8000/v1/stream")
-#: Read here rather than as the ClientConfig field default, because argparse always supplies
-#: `language` and would otherwise shadow it -- which is exactly what used to happen.
-DEFAULT_LANGUAGE = os.environ.get("MS_LANGUAGE", "en")
+#: Where the server is. Override per run with --server; edit here to change the default.
+DEFAULT_SERVER = "ws://127.0.0.1:8000/v1/stream"
+#: Pinning a language is faster and steadier than detecting it: `auto` costs an extra encoder
+#: pass per utterance and can flip between utterances. Override per run with --language.
+DEFAULT_LANGUAGE = "en"
 
 #: What the model is told to do when the candidate asks "what should I say?". **Edit this for
 #: the role being interviewed for.** It is the whole behavioural contract: the server adds

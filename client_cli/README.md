@@ -60,8 +60,8 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 
 | flag                        | effect                                                       |
 | --------------------------- | ------------------------------------------------------------ |
-| `--server URL`              | default `ws://127.0.0.1:8000/v1/stream` (or `$MS_SERVER`)     |
-| `--language en` / `auto`    | pinning a language is faster and more stable (or `$MS_LANGUAGE`) |
+| `--server URL`              | default `ws://127.0.0.1:8000/v1/stream`                       |
+| `--language en` / `auto`    | pinning a language is faster and more stable                  |
 | `--mic-device`, `--speaker-device` | device name, substring match                          |
 | `--wav-mic`, `--wav-speaker` | replay files in real time instead of capturing               |
 | `--mic-delay`, `--mic-gain` | offset / attenuate the replayed mic (simulates echo)          |
@@ -71,44 +71,31 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--ask-after SECONDS`       | fire one ask on a timer, for runs with no terminal            |
 | `-v`                        | debug logging, plus finals/captions/asks/drops and the network round-trip |
 
-Two of them can be made sticky for a shell session instead of retyped: `MS_SERVER` and
-`MS_LANGUAGE`. A flag always beats the environment.
+## Configuration
+
+Flags for one run; constants in `src/config.py` to change a default for good. **The client
+reads no environment variables and loads no `.env`** — there are few enough settings that
+each already has a flag, and an ambient value that silently fails to apply is worse than one
+typed in full.
+
+| constant             | what it sets                                                      |
+| -------------------- | ----------------------------------------------------------------- |
+| `DEFAULT_SERVER`     | where the server is, when `--server` is not given                 |
+| `DEFAULT_LANGUAGE`   | transcription language, when `--language` is not given            |
+| `SYSTEM_PROMPT`      | the interview brief — **edit this for the role you are going for** |
+| `ASK_CONTEXT_CHARS`  | transcript sent with an ask, oldest turns dropped past it          |
+
+So pointing the client at a server on another machine is either:
 
 ```powershell
-# PowerShell — the usual shell for this client
-$env:MS_SERVER = "ws://192.168.1.10:8000/v1/stream"
-$env:MS_LANGUAGE = "en"
-uv run python client_cli/src/main.py
+uv run python client_cli/src/main.py --server ws://192.168.1.10:8000/v1/stream
 ```
 
-```bat
-:: cmd.exe
-set MS_SERVER=ws://192.168.1.10:8000/v1/stream
-uv run python client_cli\src\main.py
-```
+or a one-word edit to `DEFAULT_SERVER` in `src/config.py` if it is always that host.
 
-```bash
-# bash / zsh
-export MS_SERVER=ws://192.168.1.10:8000/v1/stream
-uv run python client_cli/src/main.py
-```
-
-To keep `MS_SERVER` across PowerShell sessions rather than just the current one:
-
-```powershell
-[Environment]::SetEnvironmentVariable("MS_SERVER", "ws://192.168.1.10:8000/v1/stream", "User")
-```
-
-`.env.example` lists both variables with their rationale, but **the client does not read a
-`.env` file itself** — it has no pydantic-settings and no dotenv dependency, by choice, to
-keep the laptop install small. On bash or zsh you can source it with
-`set -a; . ./client_cli/.env; set +a`. **That does not work on Windows:** `set -a` is a POSIX
-shell builtin, and in PowerShell `set` is an alias for `Set-Variable` (which rejects `-a`)
-while in cmd.exe `set` is unrelated. With only two variables, setting them directly as above
-is less trouble than parsing a file, which is why no loader ships here.
-
-The server has its own, separate `.env`, and that one *is* read automatically — the API key
-for answers lives there, not here.
+The *server* is configured the other way round — `MS_`-prefixed variables and a `.env` it
+reads automatically — because it has dozens of settings and one real secret. The API key for
+answers lives there, not here. See `server/.env.example`.
 
 ## Asking what to say
 

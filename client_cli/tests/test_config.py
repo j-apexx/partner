@@ -1,79 +1,92 @@
-"""The MS_* environment overrides documented in .env.example actually take effect.
+"""Client settings come from constants and flags, and from nowhere else.
 
-Worth testing rather than assuming: `MS_LANGUAGE` was silently dead for a while. The
-ClientConfig field default read it, but argparse declared its own `--language` default and
-`config_from_args` always passes that through, so the field default was never used. A flag
-default and a field default reading the same variable is the trap; these tests catch it.
+The client deliberately reads no environment variables and loads no `.env`. These tests pin
+that down in both directions: the constants are what a bare run uses, flags override them,
+and an `MS_*` variable in the environment is ignored rather than quietly taking effect.
+
+The second half is worth keeping. `MS_LANGUAGE` was once read as the ClientConfig field
+default while argparse declared its own `--language` default, so the variable looked
+supported and silently did nothing. Asserting the environment is ignored is now the honest
+contract, and it cannot drift back into a half-wired override without failing here.
 """
 
 from __future__ import annotations
 
-import importlib
-
 import pytest
 
-_VARS = ("MS_SERVER", "MS_LANGUAGE")
+from cli import build_parser, config_from_args
+from config import DEFAULT_LANGUAGE, DEFAULT_SERVER, SYSTEM_PROMPT
+
+_MS_VARS = ("MS_SERVER", "MS_LANGUAGE", "MS_SYSTEM_PROMPT")
 
 
-def load(monkeypatch, **env):
-    """Re-import config and cli, which read the environment at module scope."""
-    for name in _VARS:
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+def config_from(argv=()):
+    return config_from_args(build_parser().parse_args(list(argv)))
+
+
+# ---------------------------------------------------------------- constants
+
+
+def test_a_bare_run_uses_the_constants():
+    config = config_from()
+    assert config.server == DEFAULT_SERVER == "ws://127.0.0.1:8000/v1/stream"
+    assert config.language == DEFAULT_LANGUAGE == "en"
+    assert config.system_prompt is SYSTEM_PROMPT
+    assert "Senior Cloud Network Engineer" in config.system_prompt
+
+
+def test_the_defaults_appear_in_help():
+    """A default nobody can see is a default nobody trusts."""
+    help_text = build_parser().format_help()
+    assert DEFAULT_SERVER in help_text
+    assert f"default: {DEFAULT_LANGUAGE}" in help_text
+
+
+# ---------------------------------------------------------------- flags
+
+
+def test_server_flag():
+    assert config_from(["--server", "ws://host:9/x"]).server == "ws://host:9/x"
+
+
+def test_language_flag():
+    assert config_from(["--language", "de"]).language == "de"
+
+
+@pytest.mark.parametrize("value", ["auto", ""])
+def test_language_auto_means_detect(value):
+    assert config_from(["--language", value]).language is None
+
+
+def test_ask_key_flag():
+    assert config_from(["--ask-key", "a"]).ask_key == "a"
+
+
+# ---------------------------------------------------------------- no ambient config
+
+
+@pytest.mark.parametrize("name", _MS_VARS)
+def test_an_ms_environment_variable_is_ignored(monkeypatch, name):
+    monkeypatch.setenv(name, "ws://should-be-ignored/x" if name == "MS_SERVER" else "xx")
+    config = config_from()
+    assert config.server == DEFAULT_SERVER
+    assert config.language == DEFAULT_LANGUAGE
+    assert config.system_prompt is SYSTEM_PROMPT
+
+
+def test_config_module_reads_no_environment_variables():
+    """Guards the contract at the source, not just its effect.
+
+    Matched against call syntax rather than bare words, so prose in the module docstring
+    about *not* reading the environment does not trip it.
+    """
+    import inspect
+    import re
+
     import config
 
-    config = importlib.reload(config)
-    import cli
-
-    cli = importlib.reload(cli)
-    return cli
-
-
-@pytest.fixture(autouse=True)
-def _restore_modules(monkeypatch):
-    """Leave both modules reloaded from a clean environment, for other test files."""
-    yield
-    load(monkeypatch)
-
-
-def config_from(monkeypatch, argv=(), **env):
-    cli = load(monkeypatch, **env)
-    return cli.config_from_args(cli.build_parser().parse_args(list(argv)))
-
-
-def test_defaults_without_any_environment(monkeypatch):
-    config = config_from(monkeypatch)
-    assert config.server == "ws://127.0.0.1:8000/v1/stream"
-    assert config.language == "en"
-    assert "Senior Cloud Network Engineer" in config.system_prompt
-
-
-def test_ms_server_is_honoured(monkeypatch):
-    assert config_from(monkeypatch, MS_SERVER="ws://host:9/x").server == "ws://host:9/x"
-
-
-def test_ms_language_is_honoured(monkeypatch):
-    assert config_from(monkeypatch, MS_LANGUAGE="de").language == "de"
-
-
-def test_ms_language_auto_still_means_detect(monkeypatch):
-    assert config_from(monkeypatch, MS_LANGUAGE="auto").language is None
-
-
-def test_the_system_prompt_is_a_constant_not_an_override(monkeypatch):
-    """It is prose to be edited in config.py, not a value threaded through a shell."""
-    config = config_from(monkeypatch, MS_SYSTEM_PROMPT="be brief")
-    assert config.system_prompt != "be brief"
-    assert "Senior Cloud Network Engineer" in config.system_prompt
-
-
-@pytest.mark.parametrize(
-    ("flag", "value", "attr", "env"),
-    [
-        (["--server", "ws://flag:1/x"], "ws://flag:1/x", "server", {"MS_SERVER": "ws://env:2/x"}),
-        (["--language", "fr"], "fr", "language", {"MS_LANGUAGE": "de"}),
-    ],
-)
-def test_a_flag_beats_the_environment(monkeypatch, flag, value, attr, env):
-    assert getattr(config_from(monkeypatch, argv=flag, **env), attr) == value
+    source = inspect.getsource(config)
+    assert "os.environ" not in source
+    assert "os.getenv" not in source
+    assert re.search(r"^\s*import os\b", source, re.M) is None
+    assert re.search(r"^\s*from os\b", source, re.M) is None
