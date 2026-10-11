@@ -185,7 +185,7 @@ class Settings(BaseSettings):
     #: and a wordy one ~390, and an ask where the model chose to deliberate got 16 tokens into
     #: the answer before `finish_reason: length`. Answer length belongs to the prompt
     #: (see OUTPUT_CONTRACT in answers.py), not here.
-    answer_max_tokens: int = 6000
+    answer_max_tokens: int = 10000
     #: Reasoning models think inside the same token budget as the answer, and with a detailed
     #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
     #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
@@ -195,9 +195,21 @@ class Settings(BaseSettings):
     answer_connect_timeout_s: float = 5.0
     #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
     #: stall detector -- no separate watchdog task needed.
-    answer_stall_timeout_s: float = 10.0
+    #:
+    #: Scales with `answer_max_tokens`, because hidden reasoning is silence on the wire: the
+    #: provider sends nothing at all while the model thinks, so this is really "how long the
+    #: model may think before saying anything". Measured generation is ~350 tokens/s, so 25s
+    #: covers a model that spends most of a 10000-token budget deliberating -- at 10s, raising
+    #: the cap would simply have converted truncated answers into `answer_stalled` errors.
+    answer_stall_timeout_s: float = 25.0
     #: Wall clock for one whole answer, enforced with asyncio.timeout.
-    answer_total_timeout_s: float = 60.0
+    #:
+    #: Also scales with the cap: spending the whole budget at ~350 tokens/s takes ~29s, and a
+    #: provider running at half the measured rate would hit 60s mid-sentence. 120s is a
+    #: backstop against a wedged request, not a patience budget -- deltas stream, so the
+    #: candidate is reading text the whole time, and a stream that truly dies goes through
+    #: the stall timeout above long before this.
+    answer_total_timeout_s: float = 120.0
     #: One retry, and only before any token has been emitted. A silent retry mid-answer is
     #: worse than a visible failure.
     answer_retries: int = 1
