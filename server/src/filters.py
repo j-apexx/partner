@@ -7,6 +7,7 @@ worse than one that occasionally misses a short word, so we filter aggressively.
 
 from __future__ import annotations
 
+import difflib
 import logging
 import re
 import unicodedata
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 _PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
 _WS = re.compile(r"\s+")
+#: Shortest token allowed to match approximately. Below it one differing character is a
+#: different word ("the"/"they", "has"/"have"), and the misrecognitions worth tolerating are
+#: longer words anyway.
+_MIN_FUZZY_LEN = 4
 
 
 def normalize_text(text: str) -> str:
@@ -26,15 +31,44 @@ def normalize_text(text: str) -> str:
     return _WS.sub(" ", text).strip()
 
 
-def token_jaccard(a: str, b: str) -> float:
+def _close_enough(a: str, b: str, fuzz: float) -> bool:
+    if len(a) < _MIN_FUZZY_LEN or len(b) < _MIN_FUZZY_LEN:
+        return False
+    m = difflib.SequenceMatcher(None, a, b)
+    # quick_ratio and real_quick_ratio are cheap upper bounds on ratio.
+    return m.real_quick_ratio() >= fuzz and m.quick_ratio() >= fuzz and m.ratio() >= fuzz
+
+
+def _shared_tokens(ta: set[str], tb: set[str], fuzz: float) -> int:
+    """How many of ``ta``'s tokens have a counterpart in ``tb``, each counterpart used once.
+
+    With ``fuzz`` above zero a token also counts as shared when some unclaimed token in
+    ``tb`` is at least that character-similar to it, which is what lets two transcripts of
+    the same words agree despite misrecognitions.
+    """
+    exact = ta & tb
+    if fuzz <= 0:
+        return len(exact)
+    shared = len(exact)
+    unclaimed = tb - exact
+    for token in ta - exact:
+        match = next((other for other in unclaimed if _close_enough(token, other, fuzz)), None)
+        if match is not None:
+            unclaimed.discard(match)
+            shared += 1
+    return shared
+
+
+def token_jaccard(a: str, b: str, fuzz: float = 0.0) -> float:
     """Similarity of two already-normalised strings, as token-set overlap."""
     ta, tb = set(a.split()), set(b.split())
     if not ta or not tb:
         return 0.0
-    return len(ta & tb) / len(ta | tb)
+    shared = _shared_tokens(ta, tb, fuzz)
+    return shared / (len(ta) + len(tb) - shared)
 
 
-def token_containment(needle: str, haystack: str) -> float:
+def token_containment(needle: str, haystack: str, fuzz: float = 0.0) -> float:
     """Fraction of ``needle``'s tokens that appear in ``haystack``.
 
     Needed alongside Jaccard because the two channels segment differently: an echoed
@@ -44,7 +78,7 @@ def token_containment(needle: str, haystack: str) -> float:
     tn, th = set(needle.split()), set(haystack.split())
     if not tn:
         return 0.0
-    return len(tn & th) / len(tn)
+    return _shared_tokens(tn, th, fuzz) / len(tn)
 
 
 class HallucinationFilter:

@@ -46,6 +46,30 @@ def test_jaccard_and_containment_differ_for_fragments():
     assert token_containment(fragment, full) == 1.0
 
 
+def test_fuzz_matches_misrecognised_words():
+    a = normalize_text("administered, or upgraded the controls yourself?")
+    b = normalize_text("administrated, or upgraded controllers themselves?")
+    assert token_jaccard(a, b) < 0.5
+    assert token_jaccard(a, b, fuzz=0.8) >= 0.5
+    assert token_containment(a, b, fuzz=0.8) > token_containment(a, b)
+
+
+def test_fuzz_leaves_short_words_alone():
+    # "the"/"they" and "has"/"have" are different words, not misrecognitions.
+    assert token_jaccard("the has", "they have", fuzz=0.8) == 0.0
+
+
+def test_fuzz_still_separates_different_sentences():
+    a = normalize_text("the migration is scheduled for next tuesday")
+    b = normalize_text("can we push that to thursday")
+    assert token_jaccard(a, b, fuzz=0.8) < 0.5
+
+
+def test_fuzz_claims_each_counterpart_once():
+    # One "control" cannot stand in for both mic tokens, so this stays below a full match.
+    assert token_containment("controls controllers", "control", fuzz=0.8) == 0.5
+
+
 # ---------------------------------------------------------------- hallucinations
 
 
@@ -132,6 +156,16 @@ def test_a_single_word_is_never_enough_to_suppress():
     echo = EchoSuppressor()
     echo.note_speaker_final(0.0, 3.0, "we should ship it on tuesday")
     assert not echo.is_echo(0.2, 1.0, "Tuesday?")
+
+
+def test_a_misheard_echo_is_still_an_echo():
+    echo = EchoSuppressor()
+    echo.note_speaker_final(
+        0.0, 3.0, "Have you built, administrated, or upgraded controllers themselves?"
+    )
+    assert echo.is_echo(
+        0.1, 3.1, "Have you built, administered, or upgraded the controls yourself?"
+    )
 
 
 def test_different_words_are_not_an_echo():

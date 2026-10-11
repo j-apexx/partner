@@ -184,6 +184,7 @@ class Session:
                 overlap_ratio=settings.echo_overlap_ratio,
                 jaccard=settings.echo_jaccard,
                 containment=settings.echo_containment,
+                token_fuzz=settings.echo_token_fuzz,
                 window_s=settings.echo_window_s,
             )
             if settings.echo_suppression

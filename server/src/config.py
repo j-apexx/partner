@@ -165,6 +165,11 @@ class Settings(BaseSettings):
     #: Alternative to Jaccard for short fragments: the share of the mic line's words that
     #: also appear in the nearby "They:" line.
     echo_containment: float = 0.85
+    #: Character similarity at which two words count as the same word for both thresholds
+    #: above. Echoed audio is degraded, so the mic transcript says "administrated" where the
+    #: speaker channel said "administered"; without this the duplicate scores too low to
+    #: suppress. Set to 0 to require exact words.
+    echo_token_fuzz: float = 0.8
     #: Upper bound on how long a candidate mic final is held while the overlapping speaker
     #: utterance finishes transcribing. Normally the wait ends as soon as that utterance comes
     #: back, so this cap only bites when the speaker channel is badly backed up. It has to
