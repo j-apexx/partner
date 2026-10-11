@@ -71,18 +71,43 @@ without that the second source fails with `CO_E_NOTINITIALIZED` (`0x800401F0`).
 | `--ask-after SECONDS`       | fire one ask on a timer, for runs with no terminal            |
 | `-v`                        | debug logging, plus finals/captions/asks/drops and the network round-trip |
 
-Two of these can be made sticky for a shell instead of retyped: `MS_SERVER` and
-`MS_LANGUAGE`. `.env.example` documents them, but note that **the client does not read a
-`.env` file itself** — it has no pydantic-settings and no dotenv dependency, by choice, so
-the file has to be exported:
+Two of them can be made sticky for a shell session instead of retyped: `MS_SERVER` and
+`MS_LANGUAGE`. A flag always beats the environment.
 
-```bash
-cp .env.example .env     # then edit
-set -a; . ./.env; set +a
-uv run python src/main.py
+```powershell
+# PowerShell — the usual shell for this client
+$env:MS_SERVER = "ws://192.168.1.10:8000/v1/stream"
+$env:MS_LANGUAGE = "en"
+uv run python client_cli/src/main.py
 ```
 
-A flag always beats the environment. The server has its own, separate `.env` — the API key
+```bat
+:: cmd.exe
+set MS_SERVER=ws://192.168.1.10:8000/v1/stream
+uv run python client_cli\src\main.py
+```
+
+```bash
+# bash / zsh
+export MS_SERVER=ws://192.168.1.10:8000/v1/stream
+uv run python client_cli/src/main.py
+```
+
+To keep `MS_SERVER` across PowerShell sessions rather than just the current one:
+
+```powershell
+[Environment]::SetEnvironmentVariable("MS_SERVER", "ws://192.168.1.10:8000/v1/stream", "User")
+```
+
+`.env.example` lists both variables with their rationale, but **the client does not read a
+`.env` file itself** — it has no pydantic-settings and no dotenv dependency, by choice, to
+keep the laptop install small. On bash or zsh you can source it with
+`set -a; . ./client_cli/.env; set +a`. **That does not work on Windows:** `set -a` is a POSIX
+shell builtin, and in PowerShell `set` is an alias for `Set-Variable` (which rejects `-a`)
+while in cmd.exe `set` is unrelated. With only two variables, setting them directly as above
+is less trouble than parsing a file, which is why no loader ships here.
+
+The server has its own, separate `.env`, and that one *is* read automatically — the API key
 for answers lives there, not here.
 
 ## Asking what to say
