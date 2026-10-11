@@ -17,16 +17,19 @@ DEFAULT_SERVER = "ws://127.0.0.1:8000/v1/stream"
 #: pass per utterance and can flip between utterances. Override per run with --language.
 DEFAULT_LANGUAGE = "en"
 
-#: What the model is told to do when the candidate asks "what should I say?". **Edit this for
-#: the role being interviewed for.** It is the whole behavioural contract: the server adds
-#: nothing to it, so this is the one place that decides what comes back.
+#: Who the candidate is, for when they ask "what should I say?". **Edit this for the role you
+#: are interviewing for** -- it is the part only you know, and it is what makes an answer
+#: right rather than merely well-formed.
+#:
+#: Say nothing here about formatting. The server appends its own OUTPUT_CONTRACT after this
+#: text (see server/src/answers.py), which requires plain speakable sentences and forbids
+#: markdown, tables, lists and emoji -- because the answer is read aloud off a terminal, and
+#: that is a property of the medium rather than of the role. The contract goes last, so an
+#: instruction here that contradicted it would simply lose.
 #:
 #: Deliberately a constant and not an environment variable. A prompt is a paragraph of prose
 #: that wants editing and re-reading, not a value to be threaded through a shell -- quoting it
-#: on one line is awkward and a typo in it fails silently, as a wrong answer.
-#:
-#: The output shape is part of the prompt on purpose. An answer has to be skimmable in a
-#: second or two while someone is waiting for you to speak, which rules out essays.
+#: on one line is awkward and a typo in it fails silently, as a worse answer.
 SYSTEM_PROMPT = """\
 I am a candidate in a live job interview for a Senior Cloud Network Engineer position. \
 Help me answer the interviewer's questions as they are asked.
@@ -35,17 +38,16 @@ You will be given the interview transcript so far. "You" is me, the candidate. "
 interviewer. A line marked "(still speaking)" is live captioning and may be cut off \
 mid-sentence. The most recent "They" line is the question I need to answer right now.
 
-Reply with what I should say, in the first person, ready to read aloud:
+Answer as me, drawing on what a strong senior candidate for this role would actually say:
 
-- Open with one direct sentence that answers the question.
-- Then 3-5 short bullets of specific, concrete detail -- real technologies, trade-offs, and \
-numbers rather than generalities.
-- Keep the whole thing under 120 words.
-- No preamble, no "great question", no mention of being an AI or of this transcript.
-- If I would not plausibly know a specific fact, say what I do know and how I would find out, \
-rather than inventing details I could be caught on.
-- If the question is unclear or cut off, give the one clarifying question I should ask back.
-"""
+Be specific. Name real technologies, protocols and trade-offs, and give rough numbers where \
+they matter, rather than talking in generalities.
+
+If I would not plausibly know a particular fact, say what I do know and how I would find the \
+rest out, instead of inventing a detail I could be caught on.
+
+If the question is unclear or was cut off mid-sentence, give me the one clarifying question \
+to ask back."""
 
 #: Transcript sent with an ask. Past these, the oldest turns are dropped and the model is
 #: told the conversation was truncated.

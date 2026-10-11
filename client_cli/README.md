@@ -82,7 +82,7 @@ typed in full.
 | -------------------- | ----------------------------------------------------------------- |
 | `DEFAULT_SERVER`     | where the server is, when `--server` is not given                 |
 | `DEFAULT_LANGUAGE`   | transcription language, when `--language` is not given            |
-| `SYSTEM_PROMPT`      | the interview brief — **edit this for the role you are going for** |
+| `SYSTEM_PROMPT`      | who you are — **edit this for the role you are going for**         |
 | `ASK_CONTEXT_CHARS`  | transcript sent with an ask, oldest turns dropped past it          |
 
 So pointing the client at a server on another machine is either:
@@ -100,10 +100,16 @@ answers lives there, not here. See `server/.env.example`.
 ## Asking what to say
 
 Press `?` and the server answers the question you were just asked, streaming the text back.
-`SYSTEM_PROMPT` in `src/config.py` says who you are and what shape of answer you want — edit it
-for the role you are interviewing for. It is a plain constant, not a setting: a prompt is a
-paragraph of prose that wants editing and re-reading, and a typo in it fails silently, as a
-worse answer, rather than as an error.
+`SYSTEM_PROMPT` in `src/config.py` says who you are — edit it for the role you are
+interviewing for. It is a plain constant, not a setting: a prompt is a paragraph of prose that
+wants editing and re-reading, and a typo in it fails silently, as a worse answer, rather than
+as an error.
+
+Say nothing about formatting there. The answer comes back as plain speakable sentences, one
+per line, with no markdown, tables, lists or emoji — because you are reading it aloud with
+somebody waiting. That is the server's `OUTPUT_CONTRACT` (`server/src/answers.py`), appended
+after your prompt and winning any disagreement with it, so change the answer's *shape* there
+and its *content* here.
 
 The transcript lives here, in `transcript.py`, not on the server: the server builds a fresh
 session per socket, so a reconnect would wipe the interview context. It holds the finals plus

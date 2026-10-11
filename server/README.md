@@ -91,6 +91,23 @@ session registry, a reconnect builds a fresh `Session`, and a transcript kept he
 wiped mid-interview. The client already receives every final and partial, so it accumulates one
 that survives the socket. See `client_cli/src/transcript.py`.
 
+The prompt is two layers, and the split is the point. The client's text says *what* to answer —
+the role, the seniority, the domain. `OUTPUT_CONTRACT` in `answers.py` says *how*: plain
+speakable sentences, no markdown, tables, lists or emoji. Shape belongs here rather than to the
+caller because it is a property of the medium — text read off a terminal and spoken aloud
+seconds later — and because a guardrail a client can opt out of is not one.
+
+`compose_system_prompt` appends the contract **after** the role prompt: the closing instruction
+is the one a model weights most, so a client asking for bullet points loses to it instead of
+fighting it. Composition happens in `Session._run_ask`, not inside the engine, because it is
+policy rather than transport — every engine inherits it, and a test can read the prompt that
+was actually sent rather than assume the guardrail was applied.
+
+A prompt is guidance, not a guarantee, so the client never trusts it: answer text reaches the
+terminal through `rich.text.Text`, never as a markup string. Otherwise `console.print` reads
+square brackets as style tags, which silently deleted `[p90]` from an answer and raised
+`MarkupError` on `[/]` — taking the receive loop with it.
+
 Groq, OpenRouter and Gemini all speak the OpenAI chat-completions dialect, so
 `OpenAICompatibleAnswerEngine` drives all three and the provider is a base URL plus a model
 name. `MS_ANSWER_BASE_URL` overrides the base URL, for an OpenAI-compatible proxy or a local

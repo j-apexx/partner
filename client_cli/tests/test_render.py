@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+
 from meeting_protocol import SOURCE_SPEAKER
 from render import PlainRenderer, RichRenderer
 
@@ -130,6 +132,71 @@ def test_rich_shows_the_in_flight_answer_above_the_captions():
     rendered = renderer._renderable().plain
     assert rendered.index("start reading this") < rendered.index("still talking")
     renderer.close()
+
+
+def real_console_renderer() -> tuple[RichRenderer, io.StringIO]:
+    """A RichRenderer driving a real Console into a buffer.
+
+    The _Recorder above cannot be used for markup tests: it stringifies whatever it is
+    handed, so `str(Text(s)) == s` and a raw-string regression would pass unnoticed. Only a
+    real Console actually runs the markup parser.
+    """
+    from rich.console import Console
+
+    renderer = RichRenderer()
+    renderer._live.stop()
+    buf = io.StringIO()
+    renderer._console = Console(highlight=False, soft_wrap=True, file=buf, width=200)
+    renderer._live = _Recorder()
+    return renderer, buf
+
+
+def test_rich_does_not_parse_answer_text_as_markup():
+    """`console.print` reads square brackets as style tags, and answers are not ours.
+
+    Before this was fixed, "[p90]" vanished from the line entirely -- an answer quietly
+    missing the very number it hinged on.
+    """
+    renderer, buf = real_console_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("latency [p90] was 0.3s\n")
+    renderer.answer_end("stop")
+
+    assert "latency [p90] was 0.3s" in buf.getvalue()
+    renderer.close()
+
+
+def test_rich_survives_answer_text_that_looks_like_a_closing_tag():
+    """ "[/]" raised MarkupError, which from `_handle` would take down the receive loop."""
+    renderer, buf = real_console_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("see [/] here\nand [bold]this[/bold] too\n")
+    renderer.answer_end("stop")
+
+    out = buf.getvalue()
+    assert "see [/] here" in out
+    # Markup that would otherwise have been *applied* stays literal instead.
+    assert "[bold]this[/bold]" in out
+    renderer.close()
+
+
+def test_rich_keeps_brackets_in_the_unfinished_trailing_line():
+    """answer_end flushes the tail through a separate print; it needs the same treatment."""
+    renderer, buf = real_console_renderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("tail with [p99] and no newline")
+    renderer.answer_end("stop")
+
+    assert "tail with [p99] and no newline" in buf.getvalue()
+    renderer.close()
+
+
+def test_plain_passes_answer_text_through_untouched(capsys):
+    renderer = PlainRenderer()
+    renderer.answer_start("a1")
+    renderer.answer_delta("latency [p90] was 0.3s and [/] too")
+    renderer.answer_end("stop")
+    assert "latency [p90] was 0.3s and [/] too" in capsys.readouterr().err
 
 
 def test_rich_tick_does_not_evict_an_answer():

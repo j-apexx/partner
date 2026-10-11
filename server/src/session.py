@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from answers import AnswerEngine, AnswerError
+from answers import AnswerEngine, AnswerError, compose_system_prompt
 from captions import CaptionEngine, CaptionStream
 from config import Settings
 from echo import EchoSuppressor
@@ -604,12 +604,15 @@ class Session:
             }
         )
 
+        # Composed here rather than inside the engine: the output contract is policy, not
+        # transport, so every engine gets it -- and a test can see the prompt that was
+        # actually sent instead of taking the guardrail on faith.
+        prompt = compose_system_prompt(system_prompt)
+
         reason = "stop"
         try:
             async with asyncio.timeout(self.settings.answer_total_timeout_s):
-                async for piece in engine.stream(
-                    system_prompt=system_prompt, transcript=transcript
-                ):
+                async for piece in engine.stream(system_prompt=prompt, transcript=transcript):
                     buffer.append(piece)
                     # Coalesce: the provider emits a chunk per token, and one frame each
                     # would swamp the outbound queue. Break early on a newline so the

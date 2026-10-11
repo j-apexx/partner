@@ -186,6 +186,9 @@ class RichRenderer:
         self._status = text
         self._refresh()
 
+    # The three methods below interpolate into a markup string, which is safe only because
+    # they carry our own messages. Anything originating outside this process -- answer text,
+    # transcripts -- has to go through `Text` instead; see answer_delta.
     def notice(self, text: str) -> None:
         """Like status, but it scrolls into history instead of being replaced.
 
@@ -218,20 +221,29 @@ class RichRenderer:
         Printing each line as it completes puts the answer in real scrollback and reads
         normally top-to-bottom. Partial lines stay out of ``console.print`` because Live's
         redraw assumes the cursor is at column 0.
+
+        Answer text is wrapped in ``Text`` rather than passed as a string, because
+        ``console.print`` parses square brackets as markup: a plain string would drop
+        "[p90]" from "latency [p90] was 0.3s" outright, and raise ``MarkupError`` on
+        something like "[/]" -- which, from here, would kill the receive loop.
         """
         if not self._answering:
             return
+        from rich.text import Text
+
         self._answer_tail += text
         while "\n" in self._answer_tail:
             line, _, self._answer_tail = self._answer_tail.partition("\n")
-            self._console.print(line, style="green")
+            self._console.print(Text(line), style="green")
         self._refresh()
 
     def answer_end(self, reason: str) -> None:
         if not self._answering:
             return
+        from rich.text import Text
+
         if self._answer_tail:
-            self._console.print(self._answer_tail, style="green")
+            self._console.print(Text(self._answer_tail), style="green")
         self._answer_tail = ""
         self._answering = False
         # Say why, when it was not simply finished: a truncated answer and a complete one

@@ -195,19 +195,27 @@ the text back as it is written.
 ```
 They: so how would you lay out VPCs across three regions?
 -- answer --
-Hub-and-spoke, with a transit gateway per region and one inspection VPC.
-- One VPC per environment per region, non-overlapping /16s
-- Centralised egress through the inspection VPC
-- Cross-region via TGW peering, not VPC peering, so routing stays one hop
+I'd go hub-and-spoke, with a transit gateway in each region.
+Each environment gets its own VPC on a non-overlapping slash sixteen.
+All egress goes through one shared inspection VPC, so there's a single set of firewall rules.
+For cross-region I'd peer the transit gateways rather than the VPCs, which keeps it to one hop.
 You: I'd go hub-and-spoke, with a transit gateway in each region
 ```
 
+Plain speakable sentences, one per line — no markdown, tables or emoji, because you are
+reading this out loud with somebody waiting. That is enforced server-side; see below.
+
 What it sends, each time you press the key:
 
-- `SYSTEM_PROMPT` from `client_cli/src/config.py` — the role you are interviewing for and the
-  shape of answer you want. **Edit this before your interview**; it is the whole behavioural
-  contract, and the server adds nothing to it.
+- `SYSTEM_PROMPT` from `client_cli/src/config.py` — who you are and what role you are going
+  for. **Edit this before your interview.**
+- `OUTPUT_CONTRACT` from `server/src/answers.py`, appended after it — the formatting rules.
 - The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`.
+
+The prompt is split that way on purpose. *What* to say depends on the role, which only you
+know, so it lives in the client. *How it is shaped* depends on the medium — text read aloud
+off a terminal — which the server owns, so a client prompt cannot ask for a table of emoji and
+get one. The contract is appended last, so it wins any disagreement.
 
 The transcript is accumulated **by the client**, not the server. That is what lets it survive a
 reconnect: the server builds a fresh session per socket, so holding the interview there would

@@ -8,9 +8,11 @@ import httpx
 import pytest
 
 from answers import (
+    OUTPUT_CONTRACT,
     AnswerError,
     OpenAICompatibleAnswerEngine,
     build_answer_engine,
+    compose_system_prompt,
     parse_sse_delta,
 )
 from config import Settings
@@ -86,6 +88,37 @@ def chunk(content: str | None = None, finish: str | None = None) -> str:
 )
 def test_parse_sse_delta(line, expected):
     assert parse_sse_delta(line) == expected
+
+
+# ---------------------------------------------------------------- the output contract
+
+
+def test_the_role_prompt_comes_first_and_the_contract_last():
+    """Order is the mechanism: the closing instruction is the one a model weights most."""
+    composed = compose_system_prompt("I am a candidate for a networking role.")
+    assert composed.startswith("I am a candidate for a networking role.")
+    assert composed.endswith(OUTPUT_CONTRACT)
+
+
+def test_a_role_prompt_demanding_markup_still_gets_the_contract_after_it():
+    """A client cannot opt out of being readable; the contract is a guardrail, not advice."""
+    composed = compose_system_prompt("Reply as a markdown table with emoji in every cell.")
+    assert "markdown table with emoji" in composed
+    assert composed.index("markdown table") < composed.index(OUTPUT_CONTRACT)
+
+
+def test_surrounding_whitespace_in_the_role_prompt_is_tidied():
+    composed = compose_system_prompt("\n  be helpful  \n\n")
+    assert composed.startswith("be helpful\n\n")
+
+
+@pytest.mark.parametrize(
+    "banned",
+    ["markdown", "tables", "emoji", "bulleted lists", "backticks", "first person"],
+)
+def test_the_contract_names_what_it_forbids(banned):
+    """A vague contract is a contract a model talks itself out of."""
+    assert banned in OUTPUT_CONTRACT
 
 
 # ---------------------------------------------------------------- the engine

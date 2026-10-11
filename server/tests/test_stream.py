@@ -429,14 +429,34 @@ def test_an_ask_streams_an_answer():
     assert reason == "stop"
 
 
-def test_the_prompt_and_transcript_reach_the_provider_verbatim():
+def test_the_transcript_reaches_the_provider_verbatim():
     engine = FakeAnswerEngine(["ok"])
     with make_client(answer_engine=engine) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
             ask(ws, prompt="you are a candidate", transcript="They: why us?")
             drain_answer(ws)
-    assert engine.calls == [("you are a candidate", "They: why us?")]
+    assert engine.calls[0][1] == "They: why us?"
+
+
+def test_the_output_contract_is_appended_to_the_client_prompt():
+    """The guardrail is applied in the session, so every engine gets it -- assert that it is.
+
+    The client's role prompt survives intact; the server's formatting contract follows it,
+    which is what stops an answer coming back as a table full of emoji.
+    """
+    from answers import OUTPUT_CONTRACT
+
+    engine = FakeAnswerEngine(["ok"])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws, prompt="you are a candidate", transcript="They: why us?")
+            drain_answer(ws)
+
+    sent = engine.calls[0][0]
+    assert sent.startswith("you are a candidate")
+    assert sent.endswith(OUTPUT_CONTRACT)
 
 
 def test_an_ask_without_an_engine_still_terminates():

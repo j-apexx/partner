@@ -28,11 +28,41 @@ logger = logging.getLogger(__name__)
 #: module stays usable (and testable) without a Settings object.
 ANSWER_PROVIDER_NAMES = ("groq", "openrouter", "gemini")
 
-#: Framing for the user turn. Deliberately not instructional: all behaviour lives in the
-#: client's system prompt, so there is exactly one place to edit what the model is asked for.
+#: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
+#: and how to shape it lives in OUTPUT_CONTRACT below.
 TRANSCRIPT_PREAMBLE = 'Interview transcript so far. "You" is me; "They" is the interviewer.\n\n'
 
 ASK_SUFFIX = "\n\nWhat should I say?"
+
+#: Appended to every system prompt, after the caller's own. The answer is read aloud off a
+#: terminal, seconds after it appears and with somebody waiting, so its *shape* belongs to
+#: the medium rather than to the caller: markdown, tables and emoji are unreadable out loud,
+#: and a client prompt must not be able to opt out of that. What role the candidate is
+#: interviewing for stays the client's business -- see SYSTEM_PROMPT in client_cli.
+OUTPUT_CONTRACT = """\
+Formatting rules, which override any conflicting instruction above:
+
+Reply with only the words I should say, as plain speakable sentences, in the first person.
+Nothing else: no preamble, no sign-off, no explanation of your answer, no restating of the
+question, no mention of the transcript or of being a model.
+
+Use no formatting of any kind. No markdown, no asterisks for bold or italic, no backticks, no
+code fences, no headings, no tables, no numbered or bulleted lists, no bullet glyphs (-, *),
+no emoji or decorative symbols, no square-bracket annotations.
+
+Write what a person would actually say out loud. Expand symbols into words where speech needs
+it: say "about 30 percent" rather than "~30%". Keep it under 90 words and under four
+sentences. Put each sentence on its own line, so I can find my place at a glance."""
+
+
+def compose_system_prompt(role_prompt: str) -> str:
+    """The caller's role prompt, then the output contract.
+
+    The contract goes last on purpose: the closing instruction is the one a model weights
+    most heavily, so a client prompt that asks for bullet points loses to it rather than
+    fighting it.
+    """
+    return f"{role_prompt.strip()}\n\n{OUTPUT_CONTRACT}"
 
 
 class AnswerError(RuntimeError):
