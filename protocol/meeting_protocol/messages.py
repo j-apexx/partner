@@ -129,9 +129,14 @@ class AnswerEnd(TypedDict):
     Without that guarantee a client's "thinking" indicator would hang forever, which during
     a live interview is the worst available failure. ``reason`` is one of:
 
-    ``stop`` (complete), ``length`` (hit the token cap), ``superseded`` (a newer ask replaced
-    it), ``timeout``, ``stalled`` (the provider stopped mid-stream), ``error``, or
-    ``unavailable`` (no answer engine is configured on the server).
+    ``stop`` (complete), ``length`` (hit the token cap, so the text is cut off mid-thought),
+    ``empty`` (the stream ended having produced no text at all -- typically a reasoning model
+    that spent its whole budget thinking), ``superseded`` (a newer ask replaced it),
+    ``timeout``, ``stalled`` (the provider stopped mid-stream), ``error``, or ``unavailable``
+    (no answer engine is configured on the server).
+
+    Anything other than ``stop`` is worth showing the candidate: a truncated or missing
+    answer is otherwise indistinguishable from a short one.
     """
 
     type: Literal["answer_end"]

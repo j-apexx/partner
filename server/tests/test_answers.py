@@ -299,6 +299,100 @@ async def test_transport_errors_become_answer_errors():
     await eng.shutdown()
 
 
+# ---------------------------------------------------------------- reasoning models
+
+
+async def test_reasoning_effort_is_sent_when_configured():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = engine(handler, reasoning_effort="low")
+    await collect(eng)
+    await eng.shutdown()
+    assert seen["body"]["reasoning_effort"] == "low"
+
+
+async def test_reasoning_effort_is_omitted_when_blank():
+    """A model that does not reason rejects the parameter outright."""
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = engine(handler, reasoning_effort="")
+    await collect(eng)
+    await eng.shutdown()
+    assert "reasoning_effort" not in seen["body"]
+
+
+async def test_a_model_rejecting_reasoning_effort_is_retried_without_it():
+    """Measured against Groq: allam-2-7b 400s on the parameter. Shed it, do not fail."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "`reasoning_effort` is not supported with this model"}},
+            )
+        return sse_response([chunk("second try"), "data: [DONE]"])
+
+    eng = engine(handler, reasoning_effort="low", retries=0)
+    assert await collect(eng) == "second try"
+    await eng.shutdown()
+    assert len(bodies) == 2
+    assert "reasoning_effort" in bodies[0] and "reasoning_effort" not in bodies[1]
+
+
+async def test_an_unrelated_400_is_not_retried():
+    """The shed-and-retry is narrow: a 4xx about anything else still fails immediately."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(400, json={"error": {"message": "model_not_found"}})
+
+    eng = engine(handler, reasoning_effort="low", retries=0)
+    with pytest.raises(AnswerError):
+        await collect(eng)
+    await eng.shutdown()
+    assert calls["n"] == 1
+
+
+async def test_the_finish_reason_is_reported_to_the_caller():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response([chunk("cut off here"), chunk(finish="length")])
+
+    eng = engine(handler)
+    outcome: dict = {}
+    pieces = [
+        piece async for piece in eng.stream(system_prompt="p", transcript="t", outcome=outcome)
+    ]
+    await eng.shutdown()
+    assert "".join(pieces) == "cut off here"
+    assert outcome["finish_reason"] == "length"
+
+
+async def test_the_done_sentinel_is_not_a_finish_reason():
+    """`data: [DONE]` says the stream ended, not why, so it must not masquerade as one."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response([chunk("all good"), "data: [DONE]"])
+
+    eng = engine(handler)
+    outcome: dict = {}
+    async for _ in eng.stream(system_prompt="p", transcript="t", outcome=outcome):
+        pass
+    await eng.shutdown()
+    assert "finish_reason" not in outcome
+
+
 # ---------------------------------------------------------------- the factory
 
 
@@ -313,8 +407,8 @@ def test_build_returns_none_without_a_key():
 def test_build_uses_the_provider_default_model():
     eng = build_answer_engine(settings(answer_provider="groq", groq_api_key="k"))
     assert eng is not None
-    assert eng.model == "llama-3.3-70b-versatile"
-    assert eng.description == "groq:llama-3.3-70b-versatile"
+    assert eng.model == "openai/gpt-oss-120b"
+    assert eng.description == "groq:openai/gpt-oss-120b"
 
 
 def test_build_honours_an_explicit_model():

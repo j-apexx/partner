@@ -610,9 +610,14 @@ class Session:
         prompt = compose_system_prompt(system_prompt)
 
         reason = "stop"
+        outcome: dict = {}
+        produced = 0
         try:
             async with asyncio.timeout(self.settings.answer_total_timeout_s):
-                async for piece in engine.stream(system_prompt=prompt, transcript=transcript):
+                async for piece in engine.stream(
+                    system_prompt=prompt, transcript=transcript, outcome=outcome
+                ):
+                    produced += len(piece)
                     buffer.append(piece)
                     # Coalesce: the provider emits a chunk per token, and one frame each
                     # would swamp the outbound queue. Break early on a newline so the
@@ -620,6 +625,26 @@ class Session:
                     if "\n" in piece or time.monotonic() - last_flush >= flush_every:
                         await flush()
             await flush()
+            # The provider's own verdict, so a truncated answer does not look complete.
+            reason = outcome.get("finish_reason") or "stop"
+            if not produced:
+                # A stream that ends having said nothing is the hardest failure to diagnose
+                # from the outside: the candidate sees "thinking..." and then nothing at all.
+                # Name it, and say the thing that actually fixes it.
+                reason = "empty"
+                logger.warning(
+                    "session %s: answer %s produced no text (finish_reason=%s)",
+                    self.session_id,
+                    ask_id,
+                    outcome.get("finish_reason"),
+                )
+                self.warn(
+                    "answer_empty",
+                    "the model returned no answer text. A reasoning model can spend the "
+                    "whole MS_ANSWER_MAX_TOKENS budget thinking: set "
+                    "MS_ANSWER_REASONING_EFFORT=low, raise MS_ANSWER_MAX_TOKENS, or pick a "
+                    "different MS_ANSWER_MODEL.",
+                )
         except asyncio.CancelledError:
             # A newer ask (or shutdown) took over. `_send`, not `_send_async`: awaiting
             # anything while cancelled would just raise again, and put_nowait cannot block.

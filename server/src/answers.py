@@ -81,7 +81,11 @@ class AnswerEngine(Protocol):
     #: *returns* an async generator, so the protocol member has to be a def returning an
     #: AsyncIterator. Declaring it `async def` would force every implementation to build and
     #: return an iterator instead of simply being a generator.
-    def stream(self, *, system_prompt: str, transcript: str) -> AsyncIterator[str]: ...
+    #: ``outcome``, when given, is filled in with the provider's ``finish_reason`` so the
+    #: caller can tell a complete answer from one truncated by the token cap.
+    def stream(
+        self, *, system_prompt: str, transcript: str, outcome: dict | None = None
+    ) -> AsyncIterator[str]: ...
 
     #: Async, unlike Transcriber.shutdown and CaptionEngine.shutdown, because closing an
     #: httpx.AsyncClient is. The lifespan hook that calls it is already a coroutine.
@@ -150,8 +154,10 @@ class OpenAICompatibleAnswerEngine:
         connect_timeout_s: float = 5.0,
         stall_timeout_s: float = 10.0,
         retries: int = 1,
+        reasoning_effort: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self._reasoning_effort = reasoning_effort
         self._api_key = api_key
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._model = model
@@ -192,7 +198,7 @@ class OpenAICompatibleAnswerEngine:
             return self._http
 
     def _body(self, system_prompt: str, transcript: str) -> dict:
-        return {
+        body = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -204,8 +210,14 @@ class OpenAICompatibleAnswerEngine:
             "max_completion_tokens": self._max_tokens,
             "top_p": 1,
         }
+        # Only when set: a non-reasoning model rejects the parameter outright.
+        if self._reasoning_effort:
+            body["reasoning_effort"] = self._reasoning_effort
+        return body
 
-    async def stream(self, *, system_prompt: str, transcript: str) -> AsyncIterator[str]:
+    async def stream(
+        self, *, system_prompt: str, transcript: str, outcome: dict | None = None
+    ) -> AsyncIterator[str]:
         body = self._body(system_prompt, transcript)
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -230,9 +242,21 @@ class OpenAICompatibleAnswerEngine:
                             emitted = True
                             yield text
                         if finish is not None:
+                            # "" is the [DONE] sentinel and says nothing about why it ended.
+                            if outcome is not None and finish:
+                                outcome["finish_reason"] = finish
                             return
                     return
             except (httpx.TransportError, AnswerError) as exc:
+                if self._drop_reasoning_effort(exc, body):
+                    # The model does not take the parameter. Shed it and go again rather
+                    # than report a 400 the operator can do nothing useful about.
+                    logger.warning(
+                        "%s rejected reasoning_effort for %s; retrying without it",
+                        self._provider,
+                        self._model,
+                    )
+                    continue
                 # Retry only while nothing has been shown. A silent retry after the candidate
                 # has started reading would rewrite text mid-answer, and a 4xx will not fix
                 # itself however many times we ask.
@@ -240,6 +264,22 @@ class OpenAICompatibleAnswerEngine:
                     raise self._wrap(exc) from exc
                 attempt += 1
                 logger.warning("answer attempt %d failed (%s); retrying once", attempt, exc)
+
+    @staticmethod
+    def _drop_reasoning_effort(exc: BaseException, body: dict) -> bool:
+        """True once, when the 400 we just got was specifically about this parameter.
+
+        Narrow on purpose: it matches the provider's own complaint and mutates `body`, so it
+        cannot loop, and it does not weaken the rule that 4xx is otherwise not retried.
+        """
+        if "reasoning_effort" not in body:
+            return False
+        if not isinstance(exc, AnswerError) or exc.code != "answer_bad_request":
+            return False
+        if "reasoning_effort" not in str(exc):
+            return False
+        del body["reasoning_effort"]
+        return True
 
     @staticmethod
     def _retryable(exc: BaseException) -> bool:
@@ -325,4 +365,5 @@ def build_answer_engine(settings) -> AnswerEngine | None:
         connect_timeout_s=settings.answer_connect_timeout_s,
         stall_timeout_s=settings.answer_stall_timeout_s,
         retries=settings.answer_retries,
+        reasoning_effort=settings.answer_reasoning_effort,
     )

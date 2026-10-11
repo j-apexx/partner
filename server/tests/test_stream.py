@@ -506,6 +506,44 @@ def test_a_provider_failure_is_reported_and_not_fatal():
             assert next_of(ws, "final")["text"] == "still working"
 
 
+def test_an_answer_with_no_text_is_named_and_explained():
+    """The failure that is impossible to diagnose from outside: "thinking..." then nothing.
+
+    A reasoning model can spend the entire token budget thinking and emit no answer at all.
+    Measured against Groq: gpt-oss-120b produced 1753 characters of hidden reasoning and
+    zero answer tokens. Reporting that as `stop` tells the candidate nothing.
+    """
+    engine = FakeAnswerEngine([], finish_reason="length")
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            warning = next_of(ws, "warning")
+            assert warning["code"] == "answer_empty"
+            assert "MS_ANSWER_REASONING_EFFORT" in warning["message"]
+            assert drain_answer(ws)[1] == "empty"
+
+
+def test_a_truncated_answer_says_so_rather_than_looking_complete():
+    engine = FakeAnswerEngine(["cut off mid-"], finish_reason="length")
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            text, reason = drain_answer(ws)
+    assert text == "cut off mid-"
+    assert reason == "length"
+
+
+def test_a_complete_answer_still_reports_stop():
+    engine = FakeAnswerEngine(["all of it"], finish_reason="stop")
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert drain_answer(ws) == ("all of it", "stop")
+
+
 def test_a_stalled_provider_is_distinguished_from_an_error():
     from answers import AnswerError
 

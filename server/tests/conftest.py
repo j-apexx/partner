@@ -119,14 +119,21 @@ class FakeAnswerEngine:
 
     description = "fake answers"
 
-    def __init__(self, pieces=None, *, error=None, delay=0.0, stall=False) -> None:
-        self.pieces = pieces or ["Sure. ", "I would start with ", "a hub-and-spoke VPC."]
+    def __init__(
+        self, pieces=None, *, error=None, delay=0.0, stall=False, finish_reason=None
+    ) -> None:
+        # `is None`, not `or`: an explicit [] means "emit nothing", which is a case worth
+        # being able to test and which `or` would silently replace with the default.
+        if pieces is None:
+            pieces = ["Sure. ", "I would start with ", "a hub-and-spoke VPC."]
+        self.pieces = pieces
         self.error = error
         self.delay = delay
         self.stall = stall
+        self.finish_reason = finish_reason
         self.calls: list[tuple[str, str]] = []
 
-    def stream(self, *, system_prompt: str, transcript: str):
+    def stream(self, *, system_prompt: str, transcript: str, outcome=None):
         # A plain def returning an async generator, matching the Protocol. Recording here
         # rather than inside the generator means a test can assert on the prompt without
         # having to consume the stream first.
@@ -141,6 +148,8 @@ class FakeAnswerEngine:
                 yield piece
             if self.stall:
                 await asyncio.sleep(3600)
+            if outcome is not None and self.finish_reason:
+                outcome["finish_reason"] = self.finish_reason
 
         return gen()
 

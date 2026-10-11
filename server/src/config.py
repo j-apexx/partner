@@ -11,7 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
 #: dialect, so one engine drives them and the choice is a config string.
 ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
-    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
     "openrouter": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct"),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
 }
@@ -179,6 +179,12 @@ class Settings(BaseSettings):
     #: Low but not zero: a steady answer rather than one rigid phrasing.
     answer_temperature: float = 0.3
     answer_max_tokens: int = 400
+    #: Reasoning models think inside the same token budget as the answer, and with a detailed
+    #: system prompt they will happily spend all of it: measured, gpt-oss-120b burned 1753
+    #: characters of hidden reasoning and emitted *zero* answer tokens before hitting the cap.
+    #: "low" keeps that to a few characters. Blank it for a model that rejects the parameter
+    #: (`allam-2-7b` returns 400); the engine also drops it and retries once if that happens.
+    answer_reasoning_effort: str = "low"
     answer_connect_timeout_s: float = 5.0
     #: httpx's `read` timeout is per-read on a streaming response, so this doubles as the
     #: stall detector -- no separate watchdog task needed.
