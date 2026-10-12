@@ -28,7 +28,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from config import Settings
-from passwords import hash_password
+from passwords import MIN_PASSWORD_CHARS, hash_password
 from store.db import Database, create_engine
 from store.models import User
 
@@ -134,10 +134,8 @@ async def _upsert(sessions: async_sessionmaker, args: argparse.Namespace) -> int
 
 def _prompt_password() -> str | None:
     first = getpass.getpass("password: ")
-    if len(first) < 12:
-        # Long rather than ornate: this guards an API that holds provider keys, and the only
-        # thing a complexity rule reliably produces is a password on a sticky note.
-        print("use at least 12 characters", file=sys.stderr)
+    if len(first) < MIN_PASSWORD_CHARS:
+        print(f"use at least {MIN_PASSWORD_CHARS} characters", file=sys.stderr)
         return None
     if first != getpass.getpass("again: "):
         print("those do not match", file=sys.stderr)

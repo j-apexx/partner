@@ -1,8 +1,15 @@
-"""The control plane's boundary: accounts, tokens, and the stored answer configuration.
+"""The control plane's boundary: accounts, tokens, the stored answer configuration, and the
+meeting record as the dashboard reads it.
 
 ``persistence.py`` is to this what the audio path is to the admin API, and the split between
 them is the same one the package docstring describes: this module is dependency-free and safe
 to import anywhere, while ``control_db.py`` holds the SQLAlchemy. The routes import only this.
+
+The meeting reads live here rather than on ``Database`` for one reason: every method in that
+class is called from the background writer, where a failure is logged and dropped, while these
+are called from an HTTP request that can answer 503 and must never silently do nothing. That is
+the same axis the docstring below draws, and it is what decides which half a query belongs to --
+not whether its table is about meetings.
 
 **Unlike ``SessionRecorder``, the methods here may raise.** That is the important difference
 between the two halves. A recorder is called from the audio path, where a database failure must
@@ -31,6 +38,17 @@ class ControlUnavailable(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class LastAdmin(RuntimeError):
+    """The write would have left this server with no admin account.
+
+    Raised rather than returned because it is not an outcome the caller can proceed from, and
+    because the check has to happen in the same transaction as the change, over locked rows:
+    two admins deleting each other at the same moment would otherwise both see a second admin
+    and both succeed, leaving a server whose provider keys and answer settings nobody can change
+    again. See ``control_db._refuse_to_strand_the_server``.
+    """
 
 
 #: Why the control plane is unavailable, in the order an operator meets them.
@@ -88,6 +106,153 @@ class IssuedToken:
 
     token: str
     expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class UserRow:
+    """An account as the users API lists it: the row, plus whether anyone is using it.
+
+    ``last_login_at`` and ``active_tokens`` come from ``auth_tokens`` and are the only reason
+    this is not just :class:`Account`. They are what makes the list actionable -- an account
+    nobody has ever logged into and an account with a live session are very different things to
+    delete -- and both are free, since the aggregate joins an index the token lookup needs
+    anyway.
+    """
+
+    id: uuid.UUID
+    email: str
+    name: str
+    role: str
+    created_at: datetime
+    updated_at: datetime
+    #: When this account last logged in, or ``None`` if it never has. Tokens are pruned at
+    #: startup and on expiry, so this reaches back only as far as the oldest live token.
+    last_login_at: datetime | None = None
+    #: Unexpired tokens. Non-zero means somebody is signed in right now.
+    active_tokens: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingRow:
+    """One meeting, as the sessions list shows it.
+
+    ``turn_count`` is the meeting's own high-water column rather than a count of
+    ``transcript_turns``: it includes turns that Redis numbered but never flushed, which is the
+    honest answer to "how long was this meeting".
+    """
+
+    id: uuid.UUID
+    client_session_id: str
+    user_id: uuid.UUID | None
+    #: The owning account's email, or ``None`` -- either because nothing authenticates a stream
+    #: yet, or because the account has since been deleted (``meetings.user_id`` is SET NULL).
+    user_email: str | None
+    started_at: datetime
+    ended_at: datetime | None
+    turn_count: int
+    connections: int
+    asks: int
+
+    @property
+    def live(self) -> bool:
+        """No connection has closed yet, so this meeting may still be running.
+
+        "May": ``ended_at`` moves forward on every reconnect and a server killed mid-meeting
+        never writes it, so this is the honest reading of the column rather than a liveness
+        check. See ``Meeting.ended_at``.
+        """
+        return self.ended_at is None
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionRow:
+    """One WebSocket of a meeting -- which reconnect it was, and what transcribed it."""
+
+    id: uuid.UUID
+    seq: int
+    started_at: datetime
+    ended_at: datetime | None
+    client: str | None
+    language: str | None
+    sources: tuple[int, ...]
+    whisper_model: str | None
+    whisper_device: str | None
+    whisper_compute_type: str | None
+    close_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StageRow:
+    """One stage of one ask: the pre-answer bridge, or the answer proper."""
+
+    stage: str
+    provider: str | None
+    model: str | None
+    key_fingerprint: str | None
+    text: str
+    produced_chars: int
+    received_chars: int | None
+    finish_reason: str | None
+    reason: str | None
+    verdict: bool | None
+    clean: bool | None
+    #: False for a primary that was abandoned because the bridge turned out to be enough. The
+    #: only way to tell a good `answer_quick_can_finish` call from a bad one after the fact.
+    shown: bool
+    started_at: datetime
+    first_token_at: datetime | None
+    ended_at: datetime | None
+    error_code: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AskRow:
+    """One press of the ask key, with both stages and the transcript it answered from.
+
+    ``role_prompt`` and ``system_prompt`` are deliberately absent: the client's role text is the
+    same on every ask of a meeting and each stage's composed prompt is that text plus a contract
+    from ``answers.py``, so carrying them here would multiply kilobytes of identical prose
+    through a list view that exists to show what was *said*.
+    """
+
+    id: uuid.UUID
+    client_ask_id: str
+    transcript: str
+    transcript_source: str
+    transcript_turns: int
+    transcript_omitted: bool
+    partials: tuple[dict, ...]
+    started_at: datetime
+    ended_at: datetime | None
+    end_reason: str
+    quick_only: bool
+    stages: tuple[StageRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingDetail:
+    """A meeting with its connections and asks, but *not* its transcript.
+
+    The transcript is a separate, paged read: a long meeting is thousands of turns, and the
+    detail view wants to render the header before any of them arrive.
+    """
+
+    meeting: MeetingRow
+    connections: tuple[ConnectionRow, ...]
+    asks: tuple[AskRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRow:
+    """One final utterance of a stored transcript, in meeting-wide arrival order."""
+
+    turn_no: int
+    source: int
+    text: str
+    start_s: float | None
+    end_s: float | None
+    reason: str | None
+    at: datetime
 
 
 class ControlStore(Protocol):
@@ -157,11 +322,97 @@ class ControlStore(Protocol):
     async def revoke_token(self, token_hash: str) -> None:
         """Log out. Idempotent: an unknown or already-revoked token is not an error."""
 
+    async def revoke_tokens_for(self, user_id: uuid.UUID) -> int:
+        """Log an account out everywhere, returning how many tokens went.
+
+        Called when a password changes or an admin is demoted. A demotion that waited out the
+        token TTL would leave somebody admin for up to twelve hours after the row said
+        otherwise, which is not what anybody clicking "make this a user" means.
+        """
+
     async def prune_expired_tokens(self, *, now: datetime | None = None) -> int:
         """Delete expired tokens, returning how many. Called once at startup.
 
         Housekeeping rather than security -- an expired token already authenticates nobody.
         But a table that only grows is a table somebody eventually has to explain.
+        """
+
+    # ------------------------------------------------------------------ users
+
+    async def list_users(self) -> list[UserRow]:
+        """Every account, oldest first, with its token activity."""
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        name: str,
+        role: str,
+        password_hash: str,
+        now: datetime | None = None,
+    ) -> UserRow | None:
+        """Create an account, or ``None`` when that email already has one.
+
+        ``None`` rather than an exception because "already exists" is a 409 the caller writes,
+        not a failure of this layer -- and the check has to be the unique index rather than a
+        prior SELECT, which two simultaneous creates would both pass.
+        """
+
+    async def update_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        name: str | None = None,
+        role: str | None = None,
+        password_hash: str | None = None,
+        now: datetime | None = None,
+    ) -> UserRow | None:
+        """Change what was named and nothing else. ``None`` when there is no such account.
+
+        Raises :class:`LastAdmin` when demoting this account would leave none.
+        """
+
+    async def delete_user(self, user_id: uuid.UUID) -> bool:
+        """Delete an account and its tokens. ``False`` when there was no such account.
+
+        Raises :class:`LastAdmin` when it is the last one. Their meetings survive:
+        ``meetings.user_id`` is ON DELETE SET NULL, because deleting an operator must not
+        destroy transcripts.
+        """
+
+    # ------------------------------------------------------------------ the meeting record
+
+    async def list_meetings(
+        self,
+        *,
+        limit: int,
+        before: tuple[datetime, uuid.UUID] | None = None,
+        user_id: uuid.UUID | None = None,
+    ) -> list[MeetingRow]:
+        """Meetings newest first, one page at a time.
+
+        ``before`` is the ``(started_at, id)`` of the last row of the previous page -- keyset
+        rather than OFFSET, so a meeting that starts while somebody is paging cannot shift the
+        page under them and hide a row.
+        """
+
+    async def get_meeting(self, meeting_id: uuid.UUID) -> MeetingDetail | None:
+        """One meeting with its connections and asks, or ``None``."""
+
+    async def list_turns(
+        self, meeting_id: uuid.UUID, *, limit: int, after_turn_no: int | None = None
+    ) -> list[TurnRow]:
+        """Stored finals in ``turn_no`` order -- the only ordering there is; see ``models.py``.
+
+        Only finals are stored, so a transcript read back here is missing whatever was still
+        being spoken. The caption that mattered at ask time is in ``Ask.transcript`` instead.
+        """
+
+    async def delete_meeting(self, meeting_id: uuid.UUID) -> bool:
+        """Delete a meeting and everything under it. ``False`` when there was no such meeting.
+
+        Connections, turns, discards, asks and stages go with it by CASCADE. The live Redis
+        copy is a separate, best-effort purge -- see ``Persistence.purge_meeting``.
         """
 
 
@@ -211,8 +462,35 @@ class NullControlStore:
     async def revoke_token(self, token_hash):
         self._fail()
 
+    async def revoke_tokens_for(self, user_id):
+        self._fail()
+
     async def prune_expired_tokens(self, *, now=None) -> int:
         return 0
+
+    async def list_users(self):
+        self._fail()
+
+    async def create_user(self, *, email, name, role, password_hash, now=None):
+        self._fail()
+
+    async def update_user(self, user_id, *, name=None, role=None, password_hash=None, now=None):
+        self._fail()
+
+    async def delete_user(self, user_id):
+        self._fail()
+
+    async def list_meetings(self, *, limit, before=None, user_id=None):
+        self._fail()
+
+    async def get_meeting(self, meeting_id):
+        self._fail()
+
+    async def list_turns(self, meeting_id, *, limit, after_turn_no=None):
+        self._fail()
+
+    async def delete_meeting(self, meeting_id):
+        self._fail()
 
 
 #: One shared instance for the common case. Holds no state.

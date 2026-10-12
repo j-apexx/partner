@@ -81,6 +81,22 @@ class TranscriptStore:
 
     # ------------------------------------------------------------------ writing
 
+    async def delete_meeting(self, meeting_id) -> int:
+        """Drop every live key for one meeting, returning how many existed.
+
+        For the dashboard's delete. All three keys, not just the stream: leaving the counter
+        behind would make a client that reconnects on the same ``session_id`` resume numbering
+        above a transcript that no longer exists, and leaving the flush cursor behind would
+        skip the first turns of its replacement.
+        """
+        return int(
+            await self._redis.delete(
+                self.turns_key(meeting_id),
+                self._seq_key(meeting_id),
+                self._flushed_key(meeting_id),
+            )
+        )
+
     async def seed_counter(self, meeting_id, *, turn_count: int) -> None:
         """Make sure the counter resumes above everything already in Postgres.
 

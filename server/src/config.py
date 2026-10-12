@@ -639,6 +639,19 @@ class Settings(BaseSettings):
     #: is the bound on a token nobody remembers to revoke.
     auth_token_ttl_s: int = 43200
 
+    #: Where the built dashboard lives -- `dashboard/dist` after `npm run build`. Unset means
+    #: this process serves the API only, which is also what a development setup wants: Vite
+    #: serves the app on its own port and proxies `/v1` here, so there is nothing to rebuild
+    #: between edits.
+    #:
+    #: Serving it from this process rather than a static host is what keeps the dashboard on the
+    #: same origin as the API, and so keeps CORS, a preflight per write and a cross-site bearer
+    #: token out of the design entirely. See `routes/dashboard.py`.
+    dashboard_dir: str = ""
+
+    def dashboard_enabled(self) -> bool:
+        return bool(self.dashboard_dir)
+
     def persistence_enabled(self) -> bool:
         """Whether the durable half (Postgres) is configured."""
         return bool(self.database_url)

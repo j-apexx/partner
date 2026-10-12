@@ -15,8 +15,16 @@ from captions import build_engine
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
 from keypool import KeyPool
 from llm_config import LLM_OVERRIDABLE, describe, validate_stored
-from routes import auth_router, config_router, health_router, stream_router
+from routes import (
+    auth_router,
+    config_router,
+    health_router,
+    sessions_router,
+    stream_router,
+    users_router,
+)
 from routes.config import validation_error_handler
+from routes.dashboard import mount_dashboard
 from runtime import LlmRuntime, LlmRuntimeHolder
 from store.control import NULL_CONTROL
 from store.persistence import NullPersistence
@@ -119,9 +127,16 @@ def create_app(
     app.include_router(stream_router)
     app.include_router(auth_router)
     app.include_router(config_router)
+    app.include_router(users_router)
+    app.include_router(sessions_router)
     # So a 422 from the config API reads like every other error this server produces, and so
     # the usual mistake -- an environment-only setting -- says so. See the handler.
     app.add_exception_handler(RequestValidationError, validation_error_handler)
+    # Last, and that is a requirement rather than a preference: the dashboard's catch-all
+    # route exists to answer *unknown* paths with the single-page app, and Starlette matches in
+    # registration order, so anything mounted after it would be unreachable.
+    if settings.dashboard_enabled():
+        mount_dashboard(app, settings.dashboard_dir)
     return app
 
 

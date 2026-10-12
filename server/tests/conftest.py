@@ -4,14 +4,28 @@ import asyncio
 import functools
 import itertools
 import uuid
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
 
 from meeting_protocol import SAMPLE_RATE
 from passwords import hash_password
-from store.control import NULL_CONTROL, Account, Credentials, StoredLlmConfig
+from store.control import (
+    NULL_CONTROL,
+    Account,
+    AskRow,
+    ConnectionRow,
+    Credentials,
+    LastAdmin,
+    MeetingDetail,
+    MeetingRow,
+    StageRow,
+    StoredLlmConfig,
+    TurnRow,
+    UserRow,
+)
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 from transcriber import TranscriptResult, TranscriptSegment
 from transcript import Turn, render_transcript
@@ -297,6 +311,7 @@ class FakePersistence:
         # with no database carries.
         self.control = control if control is not None else NULL_CONTROL
         self.started = False
+        self.purged: list[uuid.UUID] = []
 
     async def start(self) -> None:
         self.started = True
@@ -307,6 +322,11 @@ class FakePersistence:
     async def open_session(self, **kwargs):
         self.opened = kwargs
         return self.recorder
+
+    async def purge_meeting(self, meeting_id) -> None:
+        # Recorded rather than performed: the assertion that matters is that the route purges
+        # the live copy *after* the durable delete, and against what id.
+        self.purged.append(meeting_id)
 
     def status(self) -> dict:
         return {"database": "ok", "transcript_store": "ok"}
@@ -333,6 +353,141 @@ def fake_accounts() -> dict[str, Credentials]:
     }
 
 
+#: The epoch the meeting fixtures below are built around, so a test can assert on an exact
+#: ordering without pinning a clock.
+FAKE_EPOCH = datetime(2026, 10, 12, 9, 0, tzinfo=UTC)
+
+
+def _row_for(account: Account, *, created_at=None, updated_at=None) -> UserRow:
+    """The admin API's view of an account the login path already knows about."""
+    moment = created_at or FAKE_EPOCH
+    return UserRow(
+        id=account.id,
+        email=account.email,
+        name=account.name,
+        role=account.role,
+        created_at=moment,
+        updated_at=updated_at or moment,
+    )
+
+
+def fake_meeting(
+    *,
+    minutes: int = 0,
+    meeting_id: uuid.UUID | None = None,
+    turn_count: int = 2,
+    ended: bool = True,
+    asks: int = 1,
+) -> MeetingDetail:
+    """One meeting with a connection and, by default, one two-stage ask.
+
+    ``minutes`` offsets ``started_at`` from :data:`FAKE_EPOCH`, which is how the ordering and
+    pagination tests build a sequence without touching the clock.
+    """
+    meeting_id = meeting_id or uuid.uuid4()
+    started = FAKE_EPOCH + timedelta(minutes=minutes)
+    connection = ConnectionRow(
+        id=uuid.uuid4(),
+        seq=1,
+        started_at=started,
+        ended_at=started + timedelta(minutes=5) if ended else None,
+        client="cli/0.1",
+        language="en",
+        sources=(0, 1),
+        whisper_model="small",
+        whisper_device="cpu",
+        whisper_compute_type="int8",
+        close_reason="bye" if ended else None,
+    )
+    return MeetingDetail(
+        meeting=MeetingRow(
+            id=meeting_id,
+            client_session_id=f"session-{minutes}",
+            user_id=None,
+            user_email=None,
+            started_at=started,
+            ended_at=connection.ended_at,
+            turn_count=turn_count,
+            connections=1,
+            asks=asks,
+        ),
+        connections=(connection,),
+        asks=tuple(fake_ask(started, index) for index in range(asks)),
+    )
+
+
+def fake_ask(started: datetime, index: int = 0) -> AskRow:
+    """One ask with both stages: a bridge that said MORE, and the answer proper."""
+    at = started + timedelta(minutes=index + 1)
+    return AskRow(
+        id=uuid.uuid4(),
+        client_ask_id=f"ask{index}",
+        transcript="They: how would you lay out VPCs?",
+        transcript_source="server",
+        transcript_turns=2,
+        transcript_omitted=False,
+        partials=({"source": 1, "text": "how would you lay out VPCs?"},),
+        started_at=at,
+        ended_at=at + timedelta(seconds=6),
+        end_reason="stop",
+        quick_only=False,
+        stages=(
+            StageRow(
+                stage="quick",
+                provider="groq",
+                model="fast/model",
+                key_fingerprint="ab12cd34",
+                text="Hub-and-spoke, with a transit gateway per region.",
+                produced_chars=48,
+                received_chars=60,
+                finish_reason="stop",
+                reason=None,
+                verdict=False,
+                clean=True,
+                shown=True,
+                started_at=at,
+                first_token_at=at + timedelta(milliseconds=900),
+                ended_at=at + timedelta(seconds=2),
+                error_code=None,
+            ),
+            StageRow(
+                stage="primary",
+                provider="groq",
+                model="strong/model",
+                key_fingerprint="ab12cd34",
+                text="I'd go hub-and-spoke, with a transit gateway in each region.",
+                produced_chars=59,
+                received_chars=None,
+                finish_reason="stop",
+                reason="stop",
+                verdict=None,
+                clean=None,
+                shown=True,
+                started_at=at,
+                first_token_at=at + timedelta(seconds=3),
+                ended_at=at + timedelta(seconds=6),
+                error_code=None,
+            ),
+        ),
+    )
+
+
+def fake_turns(count: int = 4) -> list[TurnRow]:
+    """``count`` finals, alternating speaker, numbered from 1 in arrival order."""
+    return [
+        TurnRow(
+            turn_no=number,
+            source=number % 2,
+            text=f"line {number}",
+            start_s=float(number),
+            end_s=float(number) + 0.8,
+            reason="silence",
+            at=FAKE_EPOCH + timedelta(seconds=number),
+        )
+        for number in range(1, count + 1)
+    ]
+
+
 class FakeControlStore:
     """An in-memory `ControlStore`, so the admin API can be tested without Postgres.
 
@@ -344,7 +499,7 @@ class FakeControlStore:
     available = True
     unavailable_reason = None
 
-    def __init__(self, overrides=None, api_keys=None, accounts=None) -> None:
+    def __init__(self, overrides=None, api_keys=None, accounts=None, meetings=None) -> None:
         self.overrides = dict(overrides or {})
         self.api_keys = dict(api_keys or {})
         self.accounts = accounts if accounts is not None else fake_accounts()
@@ -352,7 +507,23 @@ class FakeControlStore:
         self.updated_at: datetime | None = None
         self.updated_by: str | None = None
         self.tokens: dict[str, tuple[uuid.UUID, datetime]] = {}
+        #: When each token was issued, for the `last_login_at` the users list reports. Separate
+        #: from `tokens` so that dict keeps the two-tuple shape the auth tests write to by hand.
+        self.issued_at: dict[str, datetime] = {}
         self.rehashed: dict[uuid.UUID, str] = {}
+        #: The users table, as the admin API sees it. `accounts` above is the same people seen
+        #: from the login path (keyed by email, carrying a hash); both are kept in step, because
+        #: an account created through the API has to be one that can then log in.
+        self.users: dict[uuid.UUID, UserRow] = {
+            credentials.account.id: _row_for(credentials.account)
+            for credentials in self.accounts.values()
+        }
+        #: Meetings, newest first once sorted. A `MeetingDetail` per meeting plus its turns, so
+        #: the three read routes and the delete all work off one fixture.
+        self.meetings: dict[uuid.UUID, MeetingDetail] = {
+            detail.meeting.id: detail for detail in (meetings or ())
+        }
+        self.turns: dict[uuid.UUID, list[TurnRow]] = {}
 
     def _touch(self, by) -> None:
         self.written = True
@@ -400,6 +571,7 @@ class FakeControlStore:
 
     async def issue_token(self, user_id, *, token_hash, expires_at, now=None) -> None:
         self.tokens[token_hash] = (user_id, expires_at)
+        self.issued_at[token_hash] = now or datetime.now(UTC)
 
     async def account_for_token(self, token_hash, *, now=None):
         entry = self.tokens.get(token_hash)
@@ -416,12 +588,109 @@ class FakeControlStore:
     async def revoke_token(self, token_hash) -> None:
         self.tokens.pop(token_hash, None)
 
+    async def revoke_tokens_for(self, user_id) -> int:
+        doomed = [h for h, (owner, _) in self.tokens.items() if owner == user_id]
+        for token_hash in doomed:
+            del self.tokens[token_hash]
+        return len(doomed)
+
     async def prune_expired_tokens(self, *, now=None) -> int:
         now = now or datetime.now(UTC)
         stale = [h for h, (_, expires_at) in self.tokens.items() if expires_at <= now]
         for token_hash in stale:
             del self.tokens[token_hash]
         return len(stale)
+
+    # ------------------------------------------------------------------ users
+
+    def _with_tokens(self, user: UserRow, *, now=None) -> UserRow:
+        """``user`` with the token aggregate the real query computes in SQL."""
+        now = now or datetime.now(UTC)
+        live = [
+            hash_
+            for hash_, (owner, expires_at) in self.tokens.items()
+            if owner == user.id and expires_at > now
+        ]
+        issued = [self.issued_at[h] for h in live if h in self.issued_at]
+        return replace(user, active_tokens=len(live), last_login_at=max(issued) if issued else None)
+
+    async def list_users(self):
+        return [
+            self._with_tokens(user)
+            for user in sorted(self.users.values(), key=lambda u: (u.created_at, u.email))
+        ]
+
+    async def create_user(self, *, email, name, role, password_hash, now=None):
+        if email in self.accounts:
+            return None
+        now = now or datetime.now(UTC)
+        account = Account(id=uuid.uuid4(), email=email, name=name, role=role)
+        self.accounts[email] = Credentials(account=account, password_hash=password_hash)
+        self.users[account.id] = _row_for(account, created_at=now, updated_at=now)
+        return self.users[account.id]
+
+    async def update_user(self, user_id, *, name=None, role=None, password_hash=None, now=None):
+        user = self.users.get(user_id)
+        if user is None:
+            return None
+        if role == "user":
+            self._refuse_to_strand_the_server(user_id)
+        changes = {"updated_at": now or datetime.now(UTC)}
+        if name is not None:
+            changes["name"] = name
+        if role is not None:
+            changes["role"] = role
+        self.users[user_id] = replace(user, **changes)
+        credentials = self.accounts[user.email]
+        self.accounts[user.email] = Credentials(
+            account=Account(
+                id=user_id,
+                email=user.email,
+                name=self.users[user_id].name,
+                role=self.users[user_id].role,
+            ),
+            password_hash=password_hash or credentials.password_hash,
+        )
+        return self._with_tokens(self.users[user_id])
+
+    async def delete_user(self, user_id):
+        user = self.users.get(user_id)
+        if user is None:
+            return False
+        self._refuse_to_strand_the_server(user_id)
+        del self.users[user_id]
+        self.accounts.pop(user.email, None)
+        await self.revoke_tokens_for(user_id)
+        return True
+
+    def _refuse_to_strand_the_server(self, user_id) -> None:
+        admins = {user.id for user in self.users.values() if user.role == "admin"}
+        if user_id in admins and len(admins) == 1:
+            raise LastAdmin("this is the last admin account")
+
+    # ------------------------------------------------------------------ the meeting record
+
+    async def list_meetings(self, *, limit, before=None, user_id=None):
+        rows = [detail.meeting for detail in self.meetings.values()]
+        rows.sort(key=lambda row: (row.started_at, row.id), reverse=True)
+        if user_id is not None:
+            rows = [row for row in rows if row.user_id == user_id]
+        if before is not None:
+            rows = [row for row in rows if (row.started_at, row.id) < before]
+        return rows[:limit]
+
+    async def get_meeting(self, meeting_id):
+        return self.meetings.get(meeting_id)
+
+    async def list_turns(self, meeting_id, *, limit, after_turn_no=None):
+        turns = sorted(self.turns.get(meeting_id, ()), key=lambda turn: turn.turn_no)
+        if after_turn_no is not None:
+            turns = [turn for turn in turns if turn.turn_no > after_turn_no]
+        return turns[:limit]
+
+    async def delete_meeting(self, meeting_id):
+        self.turns.pop(meeting_id, None)
+        return self.meetings.pop(meeting_id, None) is not None
 
 
 class BoomRecorder(FakeRecorder):

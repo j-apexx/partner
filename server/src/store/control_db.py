@@ -1,4 +1,4 @@
-"""The control plane against Postgres: the config row, accounts and tokens.
+"""The control plane against Postgres: the config row, accounts, tokens and the meeting record.
 
 Shares the engine ``Database`` already owns -- one pool, one ``pool_pre_ping``, one
 ``statement_timeout``, one revision check. A second engine for the admin API would duplicate all
@@ -22,12 +22,34 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import ARRAY, Text, cast, delete, select, text, update
+from sqlalchemy import ARRAY, Text, cast, delete, func, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.orm import selectinload
 
-from store.control import Account, Credentials, StoredLlmConfig
-from store.models import AuthToken, LlmConfig, User
+from store.control import (
+    Account,
+    AskRow,
+    ConnectionRow,
+    Credentials,
+    LastAdmin,
+    MeetingDetail,
+    MeetingRow,
+    StageRow,
+    StoredLlmConfig,
+    TurnRow,
+    UserRow,
+)
+from store.models import (
+    AnswerStage,
+    Ask,
+    AuthToken,
+    Connection,
+    LlmConfig,
+    Meeting,
+    TranscriptTurn,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +227,11 @@ class PostgresControlStore:
         async with self._session() as session, session.begin():
             await session.execute(delete(AuthToken).where(AuthToken.token_hash == token_hash))
 
+    async def revoke_tokens_for(self, user_id: uuid.UUID) -> int:
+        async with self._session() as session, session.begin():
+            result = await session.execute(delete(AuthToken).where(AuthToken.user_id == user_id))
+            return result.rowcount or 0
+
     async def prune_expired_tokens(self, *, now: datetime | None = None) -> int:
         """Housekeeping, called at startup. Expired tokens authenticate nobody, but a table
         that only grows is a table somebody eventually has to explain."""
@@ -213,9 +240,325 @@ class PostgresControlStore:
             result = await session.execute(delete(AuthToken).where(AuthToken.expires_at <= now))
             return result.rowcount or 0
 
+    # ------------------------------------------------------------------ users
+
+    async def list_users(self) -> list[UserRow]:
+        async with self._session() as session:
+            rows = (await session.execute(_users_select())).all()
+        return [_user_row(user, last_login_at, active) for user, last_login_at, active in rows]
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        name: str,
+        role: str,
+        password_hash: str,
+        now: datetime | None = None,
+    ) -> UserRow | None:
+        now = now or datetime.now(UTC)
+        statement = (
+            insert(User)
+            .values(
+                email=email,
+                name=name,
+                password_hash=password_hash,
+                role=role,
+                created_at=now,
+                updated_at=now,
+            )
+            # The unique index decides, not a prior SELECT: two creates of the same address at
+            # the same moment would both pass a read-then-write check. Same reasoning, and the
+            # same statement, as `adduser.py`.
+            .on_conflict_do_nothing(index_elements=["email"])
+            .returning(User)
+        )
+        async with self._session() as session, session.begin():
+            user = (await session.execute(statement)).scalar_one_or_none()
+            if user is None:
+                return None
+            # A brand-new account has no tokens, so the aggregate is known without asking.
+            return _user_row(user, None, 0)
+
+    async def update_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        name: str | None = None,
+        role: str | None = None,
+        password_hash: str | None = None,
+        now: datetime | None = None,
+    ) -> UserRow | None:
+        now = now or datetime.now(UTC)
+        values: dict[str, object] = {"updated_at": now}
+        if name is not None:
+            values["name"] = name
+        if role is not None:
+            values["role"] = role
+        if password_hash is not None:
+            values["password_hash"] = password_hash
+
+        async with self._session() as session, session.begin():
+            if role == "user":
+                await _refuse_to_strand_the_server(session, user_id)
+            result = await session.execute(update(User).where(User.id == user_id).values(**values))
+            if not result.rowcount:
+                return None
+            return await _one_user(session, user_id)
+
+    async def delete_user(self, user_id: uuid.UUID) -> bool:
+        async with self._session() as session, session.begin():
+            await _refuse_to_strand_the_server(session, user_id)
+            result = await session.execute(delete(User).where(User.id == user_id))
+            return bool(result.rowcount)
+
+    # ------------------------------------------------------------------ the meeting record
+
+    async def list_meetings(
+        self,
+        *,
+        limit: int,
+        before: tuple[datetime, uuid.UUID] | None = None,
+        user_id: uuid.UUID | None = None,
+    ) -> list[MeetingRow]:
+        statement = _meetings_select().limit(limit)
+        if user_id is not None:
+            statement = statement.where(Meeting.user_id == user_id)
+        if before is not None:
+            # Row comparison, which is one index condition rather than the three-way OR a
+            # hand-written keyset predicate turns into.
+            statement = statement.where(tuple_(Meeting.started_at, Meeting.id) < tuple_(*before))
+        async with self._session() as session:
+            rows = (await session.execute(statement)).all()
+        return [_meeting_row(*row) for row in rows]
+
+    async def get_meeting(self, meeting_id: uuid.UUID) -> MeetingDetail | None:
+        async with self._session() as session:
+            row = (
+                await session.execute(_meetings_select().where(Meeting.id == meeting_id))
+            ).first()
+            if row is None:
+                return None
+            connections = (
+                await session.scalars(
+                    select(Connection)
+                    .where(Connection.meeting_id == meeting_id)
+                    .order_by(Connection.seq)
+                )
+            ).all()
+            asks = (
+                await session.scalars(
+                    select(Ask)
+                    .where(Ask.meeting_id == meeting_id)
+                    .order_by(Ask.started_at)
+                    # One extra query for every stage of the page, rather than a join that
+                    # repeats each ask's transcript once per stage.
+                    .options(selectinload(Ask.stages))
+                )
+            ).all()
+        return MeetingDetail(
+            meeting=_meeting_row(*row),
+            connections=tuple(_connection_row(c) for c in connections),
+            asks=tuple(_ask_row(ask) for ask in asks),
+        )
+
+    async def list_turns(
+        self, meeting_id: uuid.UUID, *, limit: int, after_turn_no: int | None = None
+    ) -> list[TurnRow]:
+        statement = (
+            select(TranscriptTurn)
+            .where(TranscriptTurn.meeting_id == meeting_id)
+            # `turn_no` and nothing else, which is also the primary key order -- so this page
+            # is an index scan and never a sort. See models.py for why no timestamp will do.
+            .order_by(TranscriptTurn.turn_no)
+            .limit(limit)
+        )
+        if after_turn_no is not None:
+            statement = statement.where(TranscriptTurn.turn_no > after_turn_no)
+        async with self._session() as session:
+            turns = (await session.scalars(statement)).all()
+        return [
+            TurnRow(
+                turn_no=turn.turn_no,
+                source=turn.source,
+                text=turn.text_,
+                start_s=turn.start_s,
+                end_s=turn.end_s,
+                reason=turn.reason,
+                at=turn.at,
+            )
+            for turn in turns
+        ]
+
+    async def delete_meeting(self, meeting_id: uuid.UUID) -> bool:
+        async with self._session() as session, session.begin():
+            result = await session.execute(delete(Meeting).where(Meeting.id == meeting_id))
+            return bool(result.rowcount)
+
 
 #: `'{}'::jsonb`, for the clear-everything path.
 _EMPTY = text("'{}'::jsonb")
+
+
+async def _refuse_to_strand_the_server(session, user_id: uuid.UUID) -> None:
+    """Raise :class:`LastAdmin` if removing or demoting ``user_id`` leaves no admin.
+
+    ``FOR UPDATE`` on the admin rows, and that is the whole point of the function: a plain
+    count -- in Python or inside the statement -- lets two admins delete each other at the same
+    moment, both having seen two admins, leaving a server whose provider keys and answer
+    settings nobody can ever change again. Admins are a handful of rows, so the lock is free.
+    """
+    admins = set(
+        (await session.scalars(select(User.id).where(User.role == "admin").with_for_update())).all()
+    )
+    if user_id in admins and len(admins) == 1:
+        raise LastAdmin("this is the last admin account")
+
+
+def _users_select():
+    """Every account with its token activity. One query, one outer join to an aggregate."""
+    tokens = (
+        select(
+            AuthToken.user_id.label("user_id"),
+            func.max(AuthToken.created_at).label("last_login_at"),
+            func.count().label("active_tokens"),
+        )
+        # Expired tokens are pruned at startup but not continuously, so the filter is here
+        # rather than assumed: a count that includes them would report somebody as signed in
+        # for as long as the row survives.
+        .where(AuthToken.expires_at > func.now())
+        .group_by(AuthToken.user_id)
+        .subquery()
+    )
+    return (
+        select(User, tokens.c.last_login_at, tokens.c.active_tokens)
+        .outerjoin(tokens, tokens.c.user_id == User.id)
+        .order_by(User.created_at, User.email)
+    )
+
+
+async def _one_user(session, user_id: uuid.UUID) -> UserRow | None:
+    row = (await session.execute(_users_select().where(User.id == user_id))).first()
+    return None if row is None else _user_row(*row)
+
+
+def _meetings_select():
+    """Meetings newest first, with the two counts the list shows.
+
+    Correlated counts rather than joins with GROUP BY: each one is an index-only scan of a
+    meeting's own rows (`connections_meeting_id_started_at_idx`, `asks_meeting_id_started_at_idx`),
+    and a join would otherwise multiply the two counts by each other.
+    """
+    connections = (
+        select(func.count())
+        .select_from(Connection)
+        .where(Connection.meeting_id == Meeting.id)
+        .correlate(Meeting)
+        .scalar_subquery()
+    )
+    asks = (
+        select(func.count())
+        .select_from(Ask)
+        .where(Ask.meeting_id == Meeting.id)
+        .correlate(Meeting)
+        .scalar_subquery()
+    )
+    return (
+        select(Meeting, User.email, connections, asks)
+        .outerjoin(User, Meeting.user_id == User.id)
+        # `id` breaks the tie, and is also the second half of the keyset cursor: two meetings
+        # can share a `started_at`, and a page boundary inside such a pair would otherwise
+        # either repeat a row or skip one.
+        .order_by(Meeting.started_at.desc(), Meeting.id.desc())
+    )
+
+
+def _user_row(user: User, last_login_at: datetime | None, active_tokens: int | None) -> UserRow:
+    return UserRow(
+        id=user.id,
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        created_at=user.created_at,
+        updated_at=user.updated_at,
+        last_login_at=last_login_at,
+        active_tokens=int(active_tokens or 0),
+    )
+
+
+def _meeting_row(
+    meeting: Meeting, user_email: str | None, connections: int, asks: int
+) -> MeetingRow:
+    return MeetingRow(
+        id=meeting.id,
+        client_session_id=meeting.client_session_id,
+        user_id=meeting.user_id,
+        user_email=user_email,
+        started_at=meeting.started_at,
+        ended_at=meeting.ended_at,
+        turn_count=meeting.turn_count,
+        connections=connections,
+        asks=asks,
+    )
+
+
+def _connection_row(connection: Connection) -> ConnectionRow:
+    return ConnectionRow(
+        id=connection.id,
+        seq=connection.seq,
+        started_at=connection.started_at,
+        ended_at=connection.ended_at,
+        client=connection.client,
+        language=connection.language,
+        sources=tuple(connection.sources or ()),
+        whisper_model=connection.whisper_model,
+        whisper_device=connection.whisper_device,
+        whisper_compute_type=connection.whisper_compute_type,
+        close_reason=connection.close_reason,
+    )
+
+
+def _ask_row(ask: Ask) -> AskRow:
+    return AskRow(
+        id=ask.id,
+        client_ask_id=ask.client_ask_id,
+        transcript=ask.transcript,
+        transcript_source=ask.transcript_source,
+        transcript_turns=ask.transcript_turns,
+        transcript_omitted=ask.transcript_omitted,
+        partials=tuple(ask.partials or ()),
+        started_at=ask.started_at,
+        ended_at=ask.ended_at,
+        end_reason=ask.end_reason,
+        quick_only=ask.quick_only,
+        # Quick first, which is the order they appeared on the candidate's screen.
+        stages=tuple(_stage_row(stage) for stage in sorted(ask.stages, key=_stage_order)),
+    )
+
+
+def _stage_order(stage: AnswerStage) -> tuple[int, str]:
+    return (0 if stage.stage == "quick" else 1, stage.stage)
+
+
+def _stage_row(stage: AnswerStage) -> StageRow:
+    return StageRow(
+        stage=stage.stage,
+        provider=stage.provider,
+        model=stage.model,
+        key_fingerprint=stage.key_fingerprint,
+        text=stage.text_,
+        produced_chars=stage.produced_chars,
+        received_chars=stage.received_chars,
+        finish_reason=stage.finish_reason,
+        reason=stage.reason,
+        verdict=stage.verdict,
+        clean=stage.clean,
+        shown=stage.shown,
+        started_at=stage.started_at,
+        first_token_at=stage.first_token_at,
+        ended_at=stage.ended_at,
+        error_code=stage.error_code,
+    )
 
 
 def _stored(config: LlmConfig, email: str | None) -> StoredLlmConfig:

@@ -104,6 +104,14 @@ class Persistence(Protocol):
     ) -> SessionRecorder:
         """A recorder for one connection of one meeting. Never raises."""
 
+    async def purge_meeting(self, meeting_id) -> None:
+        """Drop the live (Redis) copy of a meeting the admin API has just deleted.
+
+        Best effort, and never raises: the durable record is already gone by the time this is
+        called, so a dead Redis must not turn a completed delete into a 500. What is left behind
+        if it fails is a stream that expires on its own TTL.
+        """
+
     def status(self) -> dict[str, str | None]:
         """What ``/healthz`` reports. Cached: never does I/O.
 
@@ -184,6 +192,9 @@ class NullPersistence:
         t0_epoch_ms: int | None = None,
     ) -> SessionRecorder:
         return NULL_RECORDER
+
+    async def purge_meeting(self, meeting_id) -> None:
+        return None
 
     def status(self) -> dict[str, str | None]:
         # `None`, not "off": the same convention as `captions` and `answers` in /healthz, where

@@ -26,6 +26,12 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
 - `PATCH /v1/config/llm`, `DELETE /v1/config/llm/{field}`, `DELETE /v1/config/llm` — admin only
 - `POST|PUT /v1/config/llm/keys/{provider}`,
   `DELETE /v1/config/llm/keys/{provider}/{fingerprint}[/cooldown]` — admin only
+- `GET|POST /v1/users`, `PATCH|DELETE /v1/users/{id}` — admin only, including the reads
+- `GET /v1/sessions`, `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/transcript`,
+  `DELETE /v1/sessions/{id}` — admin only, including the reads
+
+With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
+**Dashboard** below.
 
 ## Configuration
 
@@ -71,6 +77,7 @@ The environment settings worth touching:
 | `MS_PERSIST_DISCARDED`     | `true`  | record echo-suppressed, filtered and dropped utterances        |
 | `MS_LLM_CONFIG_RELOAD_INTERVAL_S` | `60` | how often the stored answer configuration is re-read; 0 reads it once at startup |
 | `MS_AUTH_TOKEN_TTL_S`      | `43200` | how long a login token lasts; 12 hours is a working day        |
+| `MS_DASHBOARD_DIR`         | unset   | `dashboard/dist` after `npm run build`; serves the admin console from `/` |
 
 `MS_WHISPER_LOCAL_FILES_ONLY=true` and `MS_WHISPER_DOWNLOAD_ROOT=/path` are available for
 air-gapped or pre-seeded deployments.
@@ -91,8 +98,9 @@ All paths below are under `src/`.
 | `llm_config.py` | which answer settings the database may override, and how a stored row becomes a `Settings` |
 | `runtime.py`    | the live configuration: one immutable snapshot per ask, and the engine swap |
 | `auth.py`       | login, bearer tokens, the throttle, and the guards on the admin routes   |
-| `adduser.py`    | creates the accounts that can use the admin API                         |
-| `routes/auth.py`, `routes/config.py` | the admin API                                      |
+| `adduser.py`    | creates the first account; everything after that is `routes/users.py`    |
+| `routes/auth.py`, `routes/config.py`, `routes/users.py`, `routes/sessions.py` | the admin API |
+| `routes/dashboard.py` | serves the built dashboard off this origin, with the SPA fallback  |
 | `fetch_models.py` | downloads the streaming caption model                                 |
 | `stabilizer.py` | LocalAgreement-2; needed only by the whisper caption engine              |
 | `session.py`    | one session per connection, holding both sources                        |
@@ -480,6 +488,88 @@ recovers it on a later tick, but a store that was *unusable* (`needs_migration`)
 until a restart, because that half is decided once when the pools open. And the throttle and the
 key health are per process, which is exact today because the server is always a single worker
 (above) and would need revisiting if that ever changed.
+
+### Accounts
+
+`GET|POST /v1/users`, `PATCH|DELETE /v1/users/{id}`. Admin only, **including the reads**, unlike
+the configuration API: the list is an inventory of who has access to a server holding provider
+keys, and the only thing a non-admin could do with it is pick a target.
+
+`adduser.py` makes the first admin and stays the only way to make one without an account; after
+that this API is how accounts are managed. It reports `last_login_at` and `active_tokens` per
+account, so "nobody has ever used this" and "somebody is signed in right now" are different
+answers before you delete one.
+
+Three refusals, each a 409 with its own code, and all three exist to stop one accident — an
+operator locking themselves out of the server whose keys they were in the middle of changing:
+
+- `self_delete` — you may not delete the account you are signed in as. Another admin can.
+- `last_admin` — the last `role = 'admin'` account may be neither deleted nor demoted. Checked
+  over `SELECT ... FOR UPDATE` on the admin rows *inside* the writing transaction, because two
+  admins removing each other at the same moment would otherwise both see a second admin and both
+  succeed.
+- `duplicate_email` — decided by the unique index, not by a prior `SELECT`, which two concurrent
+  creates would both pass.
+
+**A password change or a demotion revokes that account's tokens.** Otherwise a demoted admin
+stays admin for up to `MS_AUTH_TOKEN_TTL_S` after the row says otherwise, which is not what
+anybody clicking "make this a user" means. Changing your own password therefore signs you out.
+
+Deleting an account keeps its meetings (`meetings.user_id` is ON DELETE SET NULL) and keeps the
+configuration it last wrote (`llm_config.updated_by` likewise) — removing an operator must not
+destroy transcripts.
+
+### Sessions
+
+`GET /v1/sessions`, `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/transcript`,
+`DELETE /v1/sessions/{id}`. Admin only, including the reads — a transcript is the most sensitive
+thing this server holds.
+
+A *session* here is a `Meeting`: one interview across however many WebSockets it took. The list
+is newest first and **keyset paginated** — hand back the `next_cursor` from the previous page, so
+a meeting starting mid-paging cannot shift the rows and hide one. The transcript is paged by
+`turn_no` and ordered by it and nothing else; see the note at the bottom of this file about why
+no timestamp will do. Only finals are stored, so what comes back is the record rather than what
+was on screen: the caption that mattered at ask time is kept verbatim in that ask's `transcript`.
+
+The detail response carries the connections and the asks with both answer stages, including a
+primary with `shown: false` — one that was generated, billed for, and then abandoned because the
+pre-answer turned out to be the whole answer. It deliberately omits `role_prompt` and
+`system_prompt`: identical across every ask of a meeting, and most of the payload.
+
+Nothing writes a meeting through this API. Meetings are written by the audio path, and an admin
+API that could edit a transcript would make the record worth less than no record at all.
+
+**A delete is final.** Postgres CASCADE removes the connections, turns, discards, asks and
+stages; the live Redis keys are purged after, best-effort, because the durable record is already
+gone and a dead Redis must not turn a completed delete into a 500. Deleting a meeting whose
+client is still connected is allowed and not special-cased — refusing would mean an operator
+cannot delete the one thing they most urgently might want to, something recorded by accident
+while it is still being recorded. The next reconnect simply opens a fresh meeting.
+
+## Dashboard
+
+```bash
+npm --prefix dashboard install && npm --prefix dashboard run build
+MS_DASHBOARD_DIR=dashboard/dist uv run python server/src/main.py
+```
+
+`/` then serves the admin console — sessions, users, settings — from this process, on the same
+origin as the API. That is the point of serving it here rather than from a static host: no CORS
+middleware, no preflight on every write, no allowed-origins list to keep in step with wherever
+the dashboard moved to, and no bearer token travelling cross-site. In development there is
+nothing to build: `npm --prefix dashboard run dev` serves it on 5173 and proxies `/v1` here.
+
+Two details in `routes/dashboard.py` are load-bearing. The route is a **catch-all registered
+last**, because a single-page app needs every unknown path to return `index.html` or a refresh on
+`/sessions/<id>` is a 404 — and paths under `/v1`, `/healthz` and the generated docs are excluded
+from that fallback, so a mistyped API call stays a `{code, message}` 404 instead of becoming a
+page of HTML with a 200 on it. And `{path:path}` is resolved and checked against the bundle
+directory before anything is opened: it happily captures `../`, and this mount is
+unauthenticated.
+
+A directory with no `index.html` in it logs one warning naming `MS_DASHBOARD_DIR` and mounts
+nothing. The API is unaffected either way.
 
 ## Things that look like details but are not
 

@@ -171,6 +171,42 @@ def sources(overrides: Mapping[str, Any]) -> dict[str, Source]:
     return {name: ("db" if name in overrides else "default") for name in LLM_OVERRIDABLE}
 
 
+def _descriptor(name: str, schema: Mapping[str, Any]) -> dict[str, Any]:
+    """One setting, described well enough for a form field to be built from it.
+
+    ``Optional[int]`` reaches JSON Schema as ``anyOf: [{integer}, {null}]``, so nullability is
+    unpacked here into a flag rather than left as a shape every consumer has to re-handle --
+    and "may be null" is the interesting half for the two token caps, where null *is* a value
+    ("no cap") rather than an absence.
+    """
+    options = list(schema.get("anyOf") or [schema])
+    concrete = [option for option in options if option.get("type") != "null"]
+    first = concrete[0] if concrete else {}
+    return {
+        "type": first.get("type", "string"),
+        # Present only for the `Literal` fields -- the providers and the reasoning efforts --
+        # where it is the complete set of accepted values, so the form offers a select.
+        "enum": first.get("enum"),
+        "nullable": len(concrete) < len(options),
+        "default": schema.get("default"),
+        # The provider key lists are write-only and addressed by fingerprint through their own
+        # routes; a form must not offer them as text inputs. See EDITABLE_FIELDS.
+        "editable": name in EDITABLE_FIELDS,
+    }
+
+
+#: Every overridable setting's type, accepted values, nullability and default.
+#:
+#: Generated from the model rather than written down, for the same reason as
+#: ``LlmOverridePatch``: a dashboard that hard-coded the type of each knob would be wrong the
+#: first time one changed, and silently -- a number rendered as a text box still submits, and
+#: the 422 lands on whoever was mid-interview.
+FIELD_DESCRIPTORS: dict[str, dict[str, Any]] = {
+    name: _descriptor(name, schema)
+    for name, schema in LlmSettings.model_json_schema()["properties"].items()
+}
+
+
 def redact(values: Mapping[str, Any]) -> dict[str, Any]:
     """``values`` with every provider key replaced by its fingerprint.
 

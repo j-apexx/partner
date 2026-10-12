@@ -269,6 +269,11 @@ class Meeting(Base):
             "char_length(client_session_id) BETWEEN 1 AND 200", name="client_session_id_len"
         ),
         Index("meetings_user_id_started_at_idx", "user_id", started_at.desc()),
+        # The dashboard's sessions list is every meeting, newest first, one page at a time, and
+        # the index above cannot serve it: a composite leading with `user_id` is no use to a
+        # query that does not filter on one. Without this, paging a long-lived deployment sorts
+        # the whole table per page.
+        Index("meetings_started_at_idx", started_at.desc()),
     )
 
 

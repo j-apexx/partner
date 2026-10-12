@@ -26,6 +26,11 @@ from argon2.exceptions import Argon2Error, InvalidHashError
 #: One shared hasher. It is stateless and thread-safe, and holds only the cost parameters.
 _HASHER = PasswordHasher()
 
+#: The only rule about what a password may be, enforced wherever one is set -- ``adduser.py``
+#: and the users API. Long rather than ornate: this guards an API that holds provider keys, and
+#: the one thing a complexity rule reliably produces is a password on a sticky note.
+MIN_PASSWORD_CHARS = 12
+
 
 def hash_password(password: str) -> str:
     """The encoded argon2id hash of ``password``, for ``users.password_hash``."""

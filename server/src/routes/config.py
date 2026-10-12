@@ -31,6 +31,7 @@ from auth import AccountDep, AdminDep, ControlDep, error
 from config import ANSWER_PROVIDERS, Settings
 from keypool import fingerprint
 from llm_config import (
+    FIELD_DESCRIPTORS,
     LLM_OVERRIDABLE,
     PROVIDER_KEY_FIELDS,
     LlmOverridePatch,
@@ -283,6 +284,11 @@ async def snapshot(
         "effective": redact(effective),
         "overrides": redact(overrides),
         "sources": sources(overrides),
+        # The type, accepted values and default of each setting, generated from `LlmSettings`.
+        # Constant for the life of the process, and returned on every response rather than from
+        # a route of its own: it is what makes the response renderable without a second request,
+        # and it is a few hundred bytes against a payload that already carries every value.
+        "fields": FIELD_DESCRIPTORS,
         "keys": _keys(run, overrides),
         "engines": {
             "answers": run.answer_engine.description if run.answer_engine else None,

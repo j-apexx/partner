@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from config import Settings
 from passwords import hash_password
 from store.backend import StorePersistence, build_persistence
-from store.control import ControlUnavailable
+from store.control import ControlUnavailable, LastAdmin
 from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
 from store.models import User, meeting_id_for
@@ -908,3 +908,349 @@ async def test_a_recorded_stage_keeps_the_key_fingerprint():
         assert row.key_fingerprint == "ab12cd34"
     finally:
         await persistence.shutdown()
+
+
+# ------------------------------------------------------------------ the users API's SQL
+
+
+async def _a_user(control, *, role: str = "user", email: str | None = None):
+    created = await control.create_user(
+        email=email or f"{role}-{uuid.uuid4().hex[:8]}@example.com",
+        name="Somebody",
+        role=role,
+        password_hash=hash_password("correct-horse-battery-staple"),
+    )
+    assert created is not None
+    return created
+
+
+async def test_an_account_round_trips_and_a_duplicate_email_is_refused():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        created = await _a_user(control, role="admin", email="dup@example.com")
+        assert created.role == "admin"
+        assert created.active_tokens == 0 and created.last_login_at is None
+
+        # The unique index decides, not a prior SELECT.
+        assert (
+            await control.create_user(
+                email="dup@example.com",
+                name="Impostor",
+                role="user",
+                password_hash=hash_password("correct-horse-battery-staple"),
+            )
+            is None
+        )
+        listed = await control.list_users()
+        assert [user.email for user in listed] == ["dup@example.com"]
+    finally:
+        await engine.dispose()
+
+
+async def test_the_users_list_reports_live_tokens_only():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        now = datetime.now(UTC)
+        await control.issue_token(
+            user.id,
+            token_hash=f"live-{uuid.uuid4().hex}",
+            expires_at=now + timedelta(hours=1),
+            now=now,
+        )
+        await control.issue_token(
+            user.id,
+            token_hash=f"stale-{uuid.uuid4().hex}",
+            expires_at=now - timedelta(seconds=1),
+            now=now - timedelta(hours=5),
+        )
+        [row] = await control.list_users()
+        # An expired token is not somebody signed in, and its age must not be reported as a
+        # login either.
+        assert row.active_tokens == 1
+        assert row.last_login_at is not None
+        assert (now - row.last_login_at) < timedelta(minutes=1)
+    finally:
+        await engine.dispose()
+
+
+async def test_a_patch_changes_one_column_and_leaves_the_hash_alone():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        before = await control.credentials_for(user.email)
+
+        renamed = await control.update_user(user.id, name="Renamed")
+        assert renamed.name == "Renamed" and renamed.role == "user"
+        assert renamed.updated_at > user.updated_at
+        after = await control.credentials_for(user.email)
+        assert after.password_hash == before.password_hash
+
+        rehashed = hash_password("a-completely-different-password")
+        await control.update_user(user.id, password_hash=rehashed)
+        assert (await control.credentials_for(user.email)).password_hash == rehashed
+
+        assert await control.update_user(uuid.uuid4(), name="Nobody") is None
+    finally:
+        await engine.dispose()
+
+
+async def test_the_last_admin_can_be_neither_demoted_nor_deleted():
+    """The rule that keeps an operator from locking themselves out of their own server."""
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        first = await _a_user(control, role="admin")
+        with pytest.raises(LastAdmin):
+            await control.update_user(first.id, role="user")
+        with pytest.raises(LastAdmin):
+            await control.delete_user(first.id)
+        assert (await control.list_users())[0].role == "admin"
+
+        # With a second admin, either may go.
+        second = await _a_user(control, role="admin")
+        assert await control.delete_user(second.id) is True
+        assert await control.delete_user(second.id) is False
+        # And the survivor is protected again.
+        with pytest.raises(LastAdmin):
+            await control.delete_user(first.id)
+    finally:
+        await engine.dispose()
+
+
+async def test_deleting_an_account_takes_its_tokens_and_keeps_its_meetings():
+    config = settings()
+    sid = session_id()
+    engine, control = await _control(config)
+    db = Database(create_engine(config))
+    try:
+        user = await _a_user(control, role="admin")
+        await _a_user(control, role="admin")  # so the delete below is allowed
+        now = datetime.now(UTC)
+        await control.issue_token(
+            user.id, token_hash="doomed", expires_at=now + timedelta(hours=1), now=now
+        )
+        meeting_id, _, _ = await db.open_meeting(
+            session_id=sid, sources=[0, 1], client="cli", language="en", t0_epoch_ms=None
+        )
+        async with engine.begin() as conn:
+            await conn.execute(
+                sql("UPDATE meetings SET user_id = :user WHERE id = :id"),
+                {"user": user.id, "id": meeting_id},
+            )
+
+        assert await control.delete_user(user.id) is True
+        assert await control.account_for_token("doomed") is None
+        # SET NULL, not CASCADE: removing an operator must not destroy transcripts.
+        detail = await control.get_meeting(meeting_id)
+        assert detail is not None and detail.meeting.user_id is None
+    finally:
+        await db.close()
+        await engine.dispose()
+
+
+async def test_revoking_for_a_user_logs_out_every_window():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        now = datetime.now(UTC)
+        for name in ("one", "two"):
+            await control.issue_token(
+                user.id, token_hash=name, expires_at=now + timedelta(hours=1), now=now
+            )
+        assert await control.revoke_tokens_for(user.id) == 2
+        assert await control.account_for_token("one") is None
+        assert await control.revoke_tokens_for(user.id) == 0
+    finally:
+        await engine.dispose()
+
+
+# ------------------------------------------------------------------ the sessions API's SQL
+
+
+async def test_meetings_are_listed_newest_first_with_their_counts():
+    config = settings()
+    engine, control = await _control(config)
+    db = Database(create_engine(config))
+    try:
+        ids = []
+        for _ in range(3):
+            meeting_id, _, _ = await db.open_meeting(
+                session_id=session_id(),
+                sources=[0, 1],
+                client="cli",
+                language="en",
+                t0_epoch_ms=None,
+            )
+            ids.append(meeting_id)
+            # A second connection on the last one, so the count is not trivially 1 everywhere.
+            if len(ids) == 3:
+                await db.open_meeting(
+                    session_id=session_id(),
+                    sources=[0],
+                    client="cli",
+                    language="en",
+                    t0_epoch_ms=None,
+                )
+
+        rows = await control.list_meetings(limit=10)
+        by_id = {row.id: row for row in rows}
+        assert set(ids) <= set(by_id)
+        assert by_id[ids[0]].connections == 1
+        assert by_id[ids[0]].asks == 0
+        assert by_id[ids[0]].live is True
+        # Newest first, by started_at descending.
+        assert [row.started_at for row in rows] == sorted(
+            (row.started_at for row in rows), reverse=True
+        )
+    finally:
+        await db.close()
+        await engine.dispose()
+
+
+async def test_the_keyset_cursor_walks_the_whole_list_once():
+    config = settings()
+    engine, control = await _control(config)
+    db = Database(create_engine(config))
+    try:
+        for _ in range(5):
+            await db.open_meeting(
+                session_id=session_id(),
+                sources=[0, 1],
+                client="cli",
+                language="en",
+                t0_epoch_ms=None,
+            )
+
+        seen = []
+        cursor = None
+        while True:
+            page = await control.list_meetings(limit=2, before=cursor)
+            seen.extend(row.id for row in page)
+            if len(page) < 2:
+                break
+            cursor = (page[-1].started_at, page[-1].id)
+        assert len(seen) == len(set(seen)) == 5
+    finally:
+        await db.close()
+        await engine.dispose()
+
+
+async def test_a_meeting_reads_back_with_its_connections_asks_and_turns():
+    config = settings()
+    sid = session_id()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    engine, control = await _control(config)
+    try:
+        recorder = await persistence.open_session(
+            session_id=sid, sources=[0, 1], client="cli", language="en"
+        )
+        await recorder.append_final(
+            source=1,
+            text="how would you lay out VPCs?",
+            start=0.0,
+            end=1.0,
+            seq=0,
+            reason="silence",
+        )
+        await recorder.append_final(
+            source=0, text="hub and spoke", start=0.0, end=1.0, seq=0, reason="silence"
+        )
+        now = datetime.now(UTC)
+        recorder.record_ask(
+            AskRecord(
+                ask_id="ask-1",
+                role_prompt="be brief",
+                started_at=now,
+                ended_at=now,
+                end_reason="stop",
+                quick_only=False,
+                transcript=ResolvedTranscript(text="They: hello", source="server"),
+                stages=(
+                    StageRecord(
+                        stage="quick",
+                        system_prompt="be brief",
+                        started_at=now,
+                        shown=True,
+                        provider="groq",
+                        model="fast",
+                        text="bridge",
+                        produced_chars=6,
+                        verdict=False,
+                        clean=True,
+                    ),
+                    StageRecord(
+                        stage="primary",
+                        system_prompt="be brief",
+                        started_at=now,
+                        shown=True,
+                        provider="groq",
+                        model="strong",
+                        text="answer",
+                        produced_chars=6,
+                    ),
+                ),
+            )
+        )
+        await recorder.close("bye")
+
+        meeting_id = meeting_id_for(sid)
+        detail = await control.get_meeting(meeting_id)
+        assert detail is not None
+        assert detail.meeting.turn_count == 2
+        assert detail.meeting.connections == 1 and detail.meeting.asks == 1
+        assert detail.connections[0].seq == 1
+        assert detail.connections[0].close_reason == "bye"
+        # Quick first: the order they appeared on screen, not the order they finished.
+        assert [stage.stage for stage in detail.asks[0].stages] == ["quick", "primary"]
+
+        turns = await control.list_turns(meeting_id, limit=10)
+        assert [turn.turn_no for turn in turns] == [1, 2]
+        assert [turn.source for turn in turns] == [1, 0]
+        assert await control.list_turns(meeting_id, limit=10, after_turn_no=1) == turns[1:]
+    finally:
+        await persistence.shutdown()
+        await engine.dispose()
+
+
+async def test_deleting_a_meeting_cascades_and_purges_redis():
+    """One delete has to account for five tables and three Redis keys, or the next client on
+    that session id resumes numbering above a transcript that no longer exists."""
+    config = settings()
+    sid = session_id()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    engine, control = await _control(config)
+    client, store = await _redis(config)
+    try:
+        recorder = await persistence.open_session(session_id=sid, sources=[0, 1])
+        await recorder.append_final(
+            source=1, text="hello", start=0.0, end=1.0, seq=0, reason="silence"
+        )
+        await recorder.close("bye")
+        meeting_id = meeting_id_for(sid)
+        assert await client.exists(store.turns_key(meeting_id)) == 1
+
+        assert await control.delete_meeting(meeting_id) is True
+        await persistence.purge_meeting(meeting_id)
+
+        assert await control.get_meeting(meeting_id) is None
+        assert await control.list_turns(meeting_id, limit=10) == []
+        assert await client.exists(store.turns_key(meeting_id)) == 0
+        async with engine.connect() as conn:
+            for table in ("transcript_turns", "connections", "asks"):
+                left = await conn.scalar(
+                    sql(f"SELECT count(*) FROM {table} WHERE meeting_id = :id"), {"id": meeting_id}
+                )
+                assert left == 0, table
+        # Idempotent, and a second delete is not an error to the caller.
+        assert await control.delete_meeting(meeting_id) is False
+    finally:
+        await client.aclose()
+        await persistence.shutdown()
+        await engine.dispose()

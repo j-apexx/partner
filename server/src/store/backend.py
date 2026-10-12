@@ -238,6 +238,20 @@ class StorePersistence:
     def _release(self, recorder: StoreRecorder) -> None:
         self._recorders.discard(recorder)
 
+    async def purge_meeting(self, meeting_id) -> None:
+        """Drop the live keys of a deleted meeting. Best effort; see the protocol."""
+        if self._store is None:
+            return
+        try:
+            await self._store.delete_meeting(meeting_id)
+        except Exception:
+            logger.warning(
+                "could not purge the live transcript of meeting %s; it will expire on its own "
+                "TTL instead",
+                meeting_id,
+                exc_info=True,
+            )
+
     @property
     def db(self) -> Database | None:
         return self._db
