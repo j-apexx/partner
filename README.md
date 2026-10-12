@@ -26,7 +26,8 @@ configure an API key, and the status line says `answers=off` when it has none.
 ## Layout
 
 This is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/) of three
-projects:
+Python projects, plus the dashboard — which is a separate npm project because it is a separate
+language, and which the server serves from its own origin:
 
 ```
 meeting-support/
@@ -41,10 +42,13 @@ meeting-support/
 │   ├── migrations/         env.py + versions/
 │   ├── src/                app.py, config.py, session.py, segmenter.py, store/, ...
 │   └── tests/
-└── client_cli/
-    ├── pyproject.toml      dependencies only
-    ├── src/                cli.py, stream.py, render.py, audio/
-    └── tests/
+├── client_cli/
+│   ├── pyproject.toml      dependencies only
+│   ├── src/                cli.py, stream.py, render.py, audio/
+│   └── tests/
+└── dashboard/              the admin console: React + TypeScript, built by Vite
+    ├── package.json
+    └── src/                pages/ (sign-in, sessions, users, settings), api/, auth/
 ```
 
 `server/` and `client_cli/` are **applications, not libraries**: nothing installs them. Each
@@ -82,6 +86,36 @@ uv run python client_cli/src/main.py --server ws://127.0.0.1:8000/v1/stream
 
 `GET /healthz` returns 503 until the model has finished loading, so you can wait for a usable
 server rather than guessing.
+
+## The dashboard
+
+Everything below that is configured over HTTP — accounts, the answer settings, the provider keys
+— and everything the server records can be read and deleted from a browser instead of with
+`curl`:
+
+```bash
+make run-server      # the API on :8000 and the dashboard on :5173, together; Ctrl-C stops both
+make serve           # or: build it and serve it from the API's own origin, one process
+```
+
+`make help` lists the rest. The long way round, if you would rather not use make:
+
+```bash
+npm --prefix dashboard install
+npm --prefix dashboard run build
+MS_DASHBOARD_DIR=dashboard/dist uv run python server/src/main.py   # then open http://127.0.0.1:8000
+```
+
+One wrinkle worth knowing either way: `Settings(env_file=".env")` resolves against the working
+directory, so a server started from the repository root does not read `server/.env` and comes up
+with no database — no accounts, no sign-in. Every make target passes `--env-file server/.env`
+when it exists, which is why `make run-server` needs no exports.
+
+Three pages: **sessions** (every recorded meeting, its transcript and what was suggested during
+it, and a delete), **users** (create, edit, remove the accounts that may log in), and
+**settings** (the answer configuration and the keys, applied to the next ask). Only an
+`admin` account can sign in; it needs `MS_DATABASE_URL`, and the first admin is still made with
+`adduser.py`. See [dashboard/README.md](dashboard/README.md).
 
 ## Trying it without a microphone
 
@@ -329,6 +363,9 @@ nearby `They:` line) and warns you once. Headphones are the real fix.
 
 ## Development
 
+`make help` lists every target — `run-server`, `serve`, `migrate`, `adduser`, `test`, `lint`.
+Each one is a command from this file or `server/README.md`, so nothing below is hidden by it.
+
 ```bash
 uv run ruff check .
 uv run ruff format .
@@ -338,6 +375,15 @@ uv run ruff format .
 uv run --directory protocol   pytest
 uv run --directory server     pytest
 uv run --directory client_cli pytest
+
+# The store and admin-API tests that need real servers, skipped unless these are set.
+export MS_TEST_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support_test
+export MS_TEST_REDIS_URL=redis://127.0.0.1:6379/15
+uv run --directory server pytest tests/test_store_integration.py
+
+# The dashboard
+npm --prefix dashboard run typecheck
+npm --prefix dashboard run build
 ```
 
 The test suite injects a fake transcriber, so everything except the Windows capture backends is

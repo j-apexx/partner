@@ -1,0 +1,66 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* Dark only, deliberately. This is an operator console that is read next to a terminal, and
+     a theme toggle is a setting to maintain for no stated need. */
+  :root {
+    color-scheme: dark;
+  }
+
+  ::selection {
+    @apply bg-indigo-500/30;
+  }
+
+  /* Every interactive element gets the same visible focus ring: this whole app is navigable
+     from the keyboard, including the dialogs. */
+  :focus-visible {
+    @apply outline-none ring-2 ring-indigo-400 ring-offset-2 ring-offset-zinc-950;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply rounded-lg border border-zinc-800 bg-zinc-900/60;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-sm
+      font-medium transition disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply btn bg-indigo-500 text-white hover:bg-indigo-400;
+  }
+
+  .btn-ghost {
+    @apply btn border border-zinc-700 text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800;
+  }
+
+  .btn-danger {
+    @apply btn bg-red-600 text-white hover:bg-red-500;
+  }
+
+  .btn-link {
+    @apply text-sm font-medium text-indigo-300 underline-offset-4 hover:text-indigo-200
+      hover:underline disabled:opacity-50;
+  }
+
+  .input {
+    @apply w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm
+      text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-400;
+  }
+
+  .label {
+    @apply block text-xs font-medium uppercase tracking-wide text-zinc-400;
+  }
+
+  .th {
+    @apply px-4 py-2 text-left text-xs font-semibold uppercase tracking-wide text-zinc-400;
+  }
+
+  .td {
+    @apply px-4 py-3 align-top text-sm text-zinc-200;
+  }
+}

@@ -1,0 +1,195 @@
+/**
+ * The server's JSON, as TypeScript.
+ *
+ * Hand-written against `server/src/routes/*.py` rather than generated from the OpenAPI schema:
+ * the routes answer with plain dicts (so the schema says `object`), and a generator pointed at
+ * them would produce less than this. Every field below exists in exactly one place on the
+ * server, named in the comment.
+ */
+
+/** `routes/auth.py:account_json`, and the `user` of a login response. */
+export interface Account {
+  id: string
+  email: string
+  name: string
+  role: 'admin' | 'user'
+}
+
+export interface LoginResponse {
+  token: string
+  token_type: 'bearer'
+  expires_at: string
+  user: Account
+}
+
+/** `routes/users.py:user_json`. */
+export interface User extends Account {
+  created_at: string
+  updated_at: string
+  /** Most recent login that still has a live token, or null if nobody is signed in. */
+  last_login_at: string | null
+  active_tokens: number
+}
+
+export interface UserList {
+  users: User[]
+}
+
+export interface CreateUser {
+  email: string
+  name: string
+  role: 'admin' | 'user'
+  password: string
+}
+
+export interface UpdateUser {
+  name?: string
+  role?: 'admin' | 'user'
+  password?: string
+}
+
+/** `routes/sessions.py:session_json`. A "session" is a meeting, across every reconnect. */
+export interface Session {
+  id: string
+  client_session_id: string
+  user: { id: string; email: string | null } | null
+  started_at: string
+  ended_at: string | null
+  /** No connection has closed yet. See the server: that is all the column says. */
+  live: boolean
+  turn_count: number
+  connections: number
+  asks: number
+}
+
+export interface SessionPage {
+  sessions: Session[]
+  /** Pass back verbatim as `cursor`. Null means this was the last page. */
+  next_cursor: string | null
+}
+
+/** `routes/sessions.py:connection_json`. One WebSocket of a meeting. */
+export interface Connection {
+  id: string
+  seq: number
+  started_at: string
+  ended_at: string | null
+  client: string | null
+  language: string | null
+  sources: number[]
+  whisper_model: string | null
+  whisper_device: string | null
+  whisper_compute_type: string | null
+  close_reason: string | null
+}
+
+/** `routes/sessions.py:stage_json`. The pre-answer bridge, or the answer proper. */
+export interface Stage {
+  stage: 'quick' | 'primary'
+  provider: string | null
+  model: string | null
+  key_fingerprint: string | null
+  text: string
+  produced_chars: number
+  received_chars: number | null
+  finish_reason: string | null
+  reason: string | null
+  /** Quick only: true for COMPLETE, false for MORE, null when the bridge never said. */
+  verdict: boolean | null
+  clean: boolean | null
+  /** False for a primary abandoned because the bridge turned out to be the whole answer. */
+  shown: boolean
+  started_at: string
+  first_token_at: string | null
+  ended_at: string | null
+  error_code: string | null
+}
+
+/** `routes/sessions.py:ask_json`. One press of the ask key. */
+export interface Ask {
+  id: string
+  client_ask_id: string
+  transcript: string
+  transcript_source: 'server' | 'client' | 'empty'
+  transcript_turns: number
+  transcript_omitted: boolean
+  partials: { source?: number; text?: string }[]
+  started_at: string
+  ended_at: string | null
+  end_reason: string
+  quick_only: boolean
+  stages: Stage[]
+}
+
+export interface SessionDetail {
+  session: Session
+  connections: Connection[]
+  asks: Ask[]
+}
+
+/** `routes/sessions.py:turn_json`. One stored final, in arrival order. */
+export interface Turn {
+  turn_no: number
+  source: number
+  /** "You" or "They", from the protocol's own table. */
+  speaker: string
+  text: string
+  start_s: number | null
+  end_s: number | null
+  reason: string | null
+  at: string
+}
+
+export interface TranscriptPage {
+  turns: Turn[]
+  next_after_turn_no: number | null
+}
+
+/** `llm_config.FIELD_DESCRIPTORS`, generated from the `LlmSettings` model. */
+export interface FieldDescriptor {
+  type: 'string' | 'integer' | 'number' | 'boolean' | 'array'
+  /** The complete set of accepted values, for the `Literal` settings. */
+  enum: string[] | null
+  nullable: boolean
+  default: unknown
+  /** False for the provider key lists, which are write-only and have their own routes. */
+  editable: boolean
+}
+
+/** One provider key's health, from `routes/config.py:_keys`. Never key material. */
+export interface KeyHealth {
+  fingerprint: string
+  state: string
+  cooling_for_s: number | null
+  failures: number
+  last_error: string | null
+  source: 'db' | 'env'
+}
+
+/** `routes/config.py:snapshot` -- the one shape every config route answers with. */
+export interface ConfigSnapshot {
+  effective: Record<string, unknown>
+  overrides: Record<string, unknown>
+  sources: Record<string, 'db' | 'default'>
+  fields: Record<string, FieldDescriptor>
+  keys: Record<string, KeyHealth[]>
+  engines: { answers: string | null; answers_quick: string | null }
+  revision: number
+  updated_at: string | null
+  updated_by: string | null
+  /** What the operator needs told now -- answers off, a provider with no key, dropped rows. */
+  warnings: string[]
+}
+
+/** `/healthz`, which needs no token. Shown on the sign-in page when the API is reachable. */
+export interface Health {
+  status: 'ok' | 'loading'
+  model: string | null
+  captions: string | null
+  answers: string | null
+  answers_quick: string | null
+  llm_config: 'db' | 'defaults'
+  answer_keys: Record<string, { total: number; cooling: number }> | null
+  database: string | null
+  transcript_store: string | null
+}

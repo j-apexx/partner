@@ -11,3 +11,5 @@ build/
 tests/fixtures/
 models/
 *.wav.raw
+# The dashboard's dependencies; `npm --prefix dashboard install` restores them.
+node_modules/
