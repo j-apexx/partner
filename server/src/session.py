@@ -56,7 +56,6 @@ import numpy as np
 from answers import (
     AnswerEngine,
     AnswerError,
-    compose_quick_system_prompt,
     compose_system_prompt,
     recent_transcript,
     take_quick_verdict,
@@ -1109,7 +1108,9 @@ class Session:
             stages.append(
                 StageRecord(
                     stage="quick",
-                    system_prompt=compose_quick_system_prompt(system_prompt),
+                    system_prompt=compose_system_prompt(
+                        system_prompt, run.settings.answer_quick_output_contract
+                    ),
                     started_at=quick.started_at or asked_at,
                     shown=True,
                     model=quick.model,
@@ -1130,7 +1131,9 @@ class Session:
             stages.append(
                 StageRecord(
                     stage="primary",
-                    system_prompt=compose_system_prompt(system_prompt),
+                    system_prompt=compose_system_prompt(
+                        system_prompt, run.settings.answer_output_contract
+                    ),
                     started_at=primary.started_at or asked_at,
                     shown=primary.shown,
                     model=primary.model,
@@ -1322,9 +1325,11 @@ class Session:
 
         # Composed here rather than inside the engine: the output contract is policy, not
         # transport, so every engine gets it -- and a test can see the prompt that was
-        # actually sent instead of taking the guardrail on faith. The pre-answer composes its
-        # own from the same client role prompt; see _run_quick.
-        prompt = compose_system_prompt(system_prompt)
+        # actually sent instead of taking the guardrail on faith. Per ask rather than per
+        # engine, so an edited contract applies to the next keypress with nothing rebuilt. The
+        # pre-answer composes its own, from the same role prompt and its own setting; see
+        # _run_quick.
+        prompt = compose_system_prompt(system_prompt, run.settings.answer_output_contract)
         recording = self._recorder.enabled
         primary.started_at = datetime.now(UTC)
         primary.model = getattr(engine, "model", None) or engine.description
@@ -1487,7 +1492,7 @@ class Session:
             prefix += piece
             decide()
 
-        prompt = compose_quick_system_prompt(system_prompt)
+        prompt = compose_system_prompt(system_prompt, run.settings.answer_quick_output_contract)
         # The bridge answers the last turn, so it is sent the tail rather than the interview:
         # every character here is paid for in time to first token. See recent_transcript.
         recent = recent_transcript(transcript, max_chars=run.settings.answer_quick_context_chars)

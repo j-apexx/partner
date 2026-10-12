@@ -107,9 +107,10 @@ as an error.
 
 Say nothing about formatting there. The answer comes back as plain speakable sentences, one
 per line, with no markdown, tables, lists or emoji — because you are reading it aloud with
-somebody waiting. That is the server's `OUTPUT_CONTRACT` (`server/src/answers.py`), appended
-after your prompt and winning any disagreement with it, so change the answer's *shape* there
-and its *content* here.
+somebody waiting. That is the server's output contract (`answer_output_contract`, a setting on
+its settings page; the shipped text is in `server/src/contracts.py`), appended after your prompt
+and winning any disagreement with it. So change the answer's *shape* there and its *content*
+here.
 
 The transcript lives here, in `transcript.py`, not on the server: the server builds a fresh
 session per socket, so a reconnect would wipe the interview context. It holds the finals plus

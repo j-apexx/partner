@@ -40,6 +40,11 @@ import {
  *
  * **Keys are write-only.** The server returns a fingerprint and never key material, so there is
  * no edit control for a key: you add one, or you delete the one that keeps failing.
+ *
+ * The two output contracts are settings like any other here, and are the only ones that are
+ * *prose* -- the instructions the model gets about how to shape an answer, appended after the
+ * role prompt the client sends. They arrive flagged `multiline` and get a textarea; blanking
+ * one means the server appends nothing, and Reset restores the built-in text.
  */
 export default function SettingsPage() {
   const config = useConfig()
@@ -223,13 +228,22 @@ function SettingRow({
             {source === 'db' ? 'stored' : 'default'}
           </Badge>
           <span>
-            default: <code className="font-mono">{format(field.default)}</code>
+            {/* A contract's default is a page of prose, so it is described rather than
+                printed -- Reset is how you get it back, and that is what this is telling you. */}
+            default:{' '}
+            {field.multiline ? (
+              <span>the built-in contract, {size(field.default)} characters</span>
+            ) : (
+              <code className="font-mono">{format(field.default)}</code>
+            )}
           </span>
           {changed ? <Badge tone="warn">unsaved</Badge> : null}
         </div>
       </div>
 
-      <div className="w-full sm:w-64">
+      {/* `order-last` puts a textarea on its own line below the label and the Reset link,
+          where the one-line controls sit beside them. */}
+      <div className={field.multiline ? 'order-last w-full' : 'w-full sm:w-64'}>
         <Input id={name} field={field} value={value} onChange={onChange} />
       </div>
 
@@ -311,6 +325,22 @@ function Input({
           if (raw === '') return onChange(field.nullable ? null : '')
           onChange(field.type === 'integer' ? Number.parseInt(raw, 10) : Number(raw))
         }}
+      />
+    )
+  }
+
+  // Prose, not a value: the two output contracts are a couple of thousand characters of
+  // instructions to the model, so they get a box you can actually read a paragraph in. Blank
+  // is a real value here too -- the server appends nothing -- so there is no placeholder
+  // pretending otherwise, and Reset is what restores the built-in text.
+  if (field.multiline) {
+    return (
+      <textarea
+        id={id}
+        className="input h-96 resize-y font-mono text-xs leading-relaxed"
+        spellCheck={false}
+        value={String(value ?? '')}
+        onChange={(event) => onChange(event.target.value)}
       />
     )
   }
@@ -508,6 +538,11 @@ function payload(
     out[name] = value
   }
   return out
+}
+
+/** A long string's length, for a row that describes its default instead of printing it. */
+function size(value: unknown): string {
+  return (typeof value === 'string' ? value.length : 0).toLocaleString()
 }
 
 function format(value: unknown): string {

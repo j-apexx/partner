@@ -151,6 +151,8 @@ export interface FieldDescriptor {
   /** The complete set of accepted values, for the `Literal` settings. */
   enum: string[] | null
   nullable: boolean
+  /** True for the two output contracts: prose, so a textarea rather than a one-line input. */
+  multiline: boolean
   default: unknown
   /** False for the provider key lists, which are write-only and have their own routes. */
   editable: boolean

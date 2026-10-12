@@ -113,7 +113,8 @@ when it exists, which is why `make run-server` needs no exports.
 
 Three pages: **sessions** (every recorded meeting, its transcript and what was suggested during
 it, and a delete), **users** (create, edit, remove the accounts that may log in), and
-**settings** (the answer configuration and the keys, applied to the next ask). Only an
+**settings** (the answer configuration, the two output contracts and the keys, applied to the
+next ask — mid-meeting, with no restart and no reconnect). Only an
 `admin` account can sign in; it needs `MS_DATABASE_URL`, and the first admin is still made with
 `adduser.py`. See [dashboard/README.md](dashboard/README.md).
 
@@ -272,9 +273,10 @@ What it sends, each time you press the key — two requests, in parallel:
 
 - `SYSTEM_PROMPT` from `client_cli/src/config.py` — who you are and what role you are going
   for. **Edit this before your interview.** Both requests get it, unchanged.
-- One of two contracts from `server/src/answers.py`, appended after it: `OUTPUT_CONTRACT` for
-  the full answer, `QUICK_OUTPUT_CONTRACT` for the pre-answer. Same formatting rules, opposite
-  instructions about length.
+- One of the server's two **output contracts**, appended after it: `answer_output_contract` for
+  the full answer, `answer_quick_output_contract` for the pre-answer. Same formatting rules,
+  opposite instructions about length. Both are settings you can edit on the settings page; the
+  defaults, and the reasoning behind every line of them, are in `server/src/contracts.py`.
 - The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`. The
   full answer gets all of it; the pre-answer gets only the last `answer_quick_context_chars`
   of it, since it is answering the last turn and every extra character costs it time.
@@ -282,7 +284,9 @@ What it sends, each time you press the key — two requests, in parallel:
 The prompt is split that way on purpose. *What* to say depends on the role, which only you
 know, so it lives in the client. *How it is shaped* depends on the medium — text read aloud
 off a terminal — which the server owns, so a client prompt cannot ask for a table of emoji and
-get one. The contract is appended last, so it wins any disagreement.
+get one. The contract is appended last, so it wins any disagreement. Owned by the server does
+not mean fixed, though: it is a stored setting, so an operator can rewrite either contract and
+the next keypress gets the new one.
 
 The transcript is accumulated **by the client**, not the server. That is what lets it survive a
 reconnect: the server builds a fresh session per socket, so holding the interview there would
@@ -320,8 +324,8 @@ curl -sX PATCH localhost:8000/v1/config/llm -H "authorization: Bearer $TOKEN" \
 ```
 
 That is the whole setup, and it is the last time a restart is involved: every answer setting —
-provider, model, timeouts, the pre-answer stage, the token caps — is changed the same way and
-takes effect on your **next keypress**, mid-meeting, with no reconnect. The server also re-reads
+provider, model, timeouts, the pre-answer stage, the token caps, both output contracts — is
+changed the same way and takes effect on your **next keypress**, mid-meeting, with no reconnect. The server also re-reads
 the row once a minute, so editing it in `psql` works just as well as the API.
 
 `GET /v1/config/llm` lists every setting, whether its value is yours or the default, and the

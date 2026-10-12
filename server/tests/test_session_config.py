@@ -12,7 +12,9 @@ import asyncio
 
 from conftest import FakeAnswerEngine, FakeTranscriber
 
+from answers import VERDICT_MORE
 from config import LlmSettings, Settings
+from contracts import OUTPUT_CONTRACT
 from meeting_protocol import SOURCE_MIC
 from runtime import LlmRuntime, LlmRuntimeHolder
 from session import Session
@@ -181,6 +183,47 @@ async def test_an_ask_path_setting_takes_effect_on_the_next_ask():
     warnings = [f for f in frames if f["type"] == "warning"]
     assert warnings and warnings[0]["code"] == "bad_ask"
     assert len([f for f in frames if f["type"] == "answer_end"]) == 1
+    await session.close()
+
+
+async def test_an_edited_output_contract_applies_to_the_next_ask():
+    """The contracts are prose an operator edits mid-meeting, so this is the whole feature.
+
+    Composed per ask rather than frozen into an engine, which is why it costs nothing -- see
+    `test_the_ask_path_settings_need_no_rebuild` for that half.
+    """
+    engine = FakeAnswerEngine(["ok"])
+    llm = holder([engine, engine], answer_provider="groq", groq_api_keys=["k"])
+    session = session_for(llm)
+
+    assert text_of(await answer(session, "a1")) == "ok"
+    await llm.apply({"answer_output_contract": "Answer only in Latin."}, reason="test")
+    assert text_of(await answer(session, "a2")) == "ok"
+
+    assert engine.calls[0][0].endswith(OUTPUT_CONTRACT)
+    assert engine.calls[1][0] == f"{PROMPT}\n\nAnswer only in Latin."
+    await session.close()
+
+
+async def test_each_stage_reads_its_own_contract_setting():
+    """Two settings, and the stages must not be able to pick up each other's."""
+    primary = FakeAnswerEngine(["the full answer"], first_delay=0.05)
+    quick = FakeAnswerEngine([f"{VERDICT_MORE}\nthe bridge"])
+    llm = holder(
+        [primary],
+        quick=quick,
+        answer_provider="groq",
+        answer_quick_provider="groq",
+        groq_api_keys=["k"],
+        answer_output_contract="Answer at length.",
+        answer_quick_output_contract="Answer briefly.",
+    )
+    session = session_for(llm)
+
+    await answer(session, "a1")
+
+    assert primary.calls[0][0] == f"{PROMPT}\n\nAnswer at length."
+    assert quick.calls[0][0] == f"{PROMPT}\n\nAnswer briefly."
     await session.close()
 
 

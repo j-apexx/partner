@@ -8,8 +8,9 @@ Two factories over that one implementation, because an ask is answered in one or
 small fast *pre-answer* the candidate can start speaking within a couple of seconds, and --
 unless the pre-answer reports that it was the whole answer -- the answer proper behind it. The
 difference between the two requests is entirely configuration, how much transcript they are
-sent, and which output contract gets appended: see OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT and
-recent_transcript below.
+sent, and which output contract gets appended -- `answer_output_contract` or
+`answer_quick_output_contract`, both stored settings whose defaults are in `contracts.py`.
+See `compose_system_prompt` and `recent_transcript` below.
 
 The server deliberately holds no conversation state. The client sends its own system prompt
 and its own assembled transcript with every ask, so this module is a pure function of its
@@ -51,71 +52,43 @@ def _is_quota(detail: str) -> bool:
 
 
 #: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
-#: and how to shape it lives in OUTPUT_CONTRACT below.
+#: and how to shape it lives in the output contract (see compose_system_prompt below).
 TRANSCRIPT_PREAMBLE = 'Interview transcript so far. "You" is me; "They" is the interviewer.\n\n'
 
 ASK_SUFFIX = "\n\nWhat should I say?"
 
-#: Appended to every system prompt, after the caller's own. The answer is read aloud off a
-#: terminal, seconds after it appears and with somebody waiting, so its *shape* belongs to
-#: the medium rather than to the caller: decoration like bold, tables and emoji is unreadable
-#: out loud, and a client prompt must not be able to opt out of that. What role the candidate
-#: is interviewing for stays the client's business -- see SYSTEM_PROMPT in client_cli.
-#:
-#: Layout, though, is read with the eye rather than spoken: paragraph breaks and dashed lines
-#: are how the candidate finds their place in a 400-word answer while still talking. They are
-#: asked for, not merely tolerated. Only the markup that has to be pronounced is banned.
-#:
-#: Depth lives here for the same reason, and not in the client prompt: a thin answer is as
-#: useless out loud as a decorated one, and a prompt the client can rewrite at will cannot be
-#: where the floor is set. Measured, a model left to its own judgement of "an interview
-#: answer" settles at ~1100 characters and stops before the recommendation; asked plainly for
-#: the full thing, the same model gives ~4600 and `finish_reason: stop`. So ask plainly.
-#:
-#: Deliberately no word count. A number anchors in both directions -- it lifts an answer the
-#: model would have cut short, and caps the one that deserved twice as much. Naming what has
-#: to be covered instead makes length a consequence of the question rather than a target.
-#:
-#: QUICK_OUTPUT_CONTRACT below inverts both of those decisions in its MORE mode, and does so
-#: on purpose rather than by oversight: the medium is the same, the moment is not. This contract
-#: is read by a candidate who has the floor; that one is read by a candidate who has two
-#: seconds. Its COMPLETE mode is a third thing again -- a short answer that is nonetheless the
-#: whole of it, for a turn where this contract would never have been worth running.
-#:
-#: "No explanation of your answer" used to sit in the formatting section, which read as "do
-#: not reason" rather than the intended "do not add notes about the answer". Reasoning is the
-#: substance now, so the two are kept apart and named.
-OUTPUT_CONTRACT = """\
-These rules override any conflicting instruction above.
 
-Substance. Give the whole answer rather than a summary of it. Do not stop before you have
-covered why the situation is the way it is, the options and what each one costs, the one I
-should pick, and how I would know it worked -- and where the question deserves more than
-that, keep going. Length follows from what the question needs: a genuinely simple question
-gets a short answer, a hard one gets as much as it takes, and nothing gets compressed into
-three sentences. Reasoning belongs inside the words I speak, not in notes about the answer
-afterwards.
+def compose_system_prompt(role_prompt: str, contract: str) -> str:
+    """The caller's role prompt, then the stage's output contract.
 
-Form. Reply with only the words I should say, in the first person, as plain speakable
-sentences. Nothing else: no preamble, no sign-off, no restating of the question, no commentary
-on your own answer, no mention of the transcript or of being a model.
+    The contract goes last on purpose: the closing instruction is the one a model weights most
+    heavily, so a client prompt that asks for bullet points loses to it rather than fighting
+    it. That ordering is the whole mechanism, which is why composition happens here -- in the
+    server, for every engine -- rather than being left to the client.
 
-Lay it out so I can find my place while I am talking. Break it into short paragraphs, one
-point each, with a blank line between them. Where the answer really is a list -- options,
-steps, checks -- give me one item per line starting with a dash, each short enough to say in
-a single breath.
+    One function for both stages. *What* to say is the client's business and identical either
+    way; only the contract differs, and which one that is belongs to the caller: the answer
+    proper passes ``answer_output_contract`` and the pre-answer ``answer_quick_output_contract``
+    (see Session._run_primary and Session._run_quick). Passed in rather than defaulted here, so
+    a contract is resolved from the settings and from nowhere else.
 
-No markdown decoration, though, because I have to pronounce what you write: no asterisks for
-bold or italic, no backticks, no headings, no tables, no emoji or decorative symbols, no
-square-bracket annotations.
-
-Write what a person would actually say out loud."""
+    A blank contract appends nothing, leaving the role prompt as the whole system prompt -- an
+    allowed configuration, and an unguarded one; see contracts.py.
+    """
+    role_prompt = role_prompt.strip()
+    contract = contract.strip()
+    if not contract:
+        return role_prompt
+    return f"{role_prompt}\n\n{contract}"
 
 
 #: The pre-answer's two possible verdicts on whether the answer proper is needed, emitted as
 #: its own first line and stripped before any text reaches the client. Constants rather than
-#: literals because QUICK_OUTPUT_CONTRACT asks for exactly these words, and a parser that
-#: drifts from the prompt is a parser that silently never fires again.
+#: literals because the pre-answer contract asks for exactly these words, and a parser that
+#: drifts from the prompt is a parser that silently never fires again. They are the one part of
+#: that contract this module knows: an operator who edits `answer_quick_output_contract` into
+#: something that no longer asks for a verdict gets no verdict, and so always gets the answer
+#: proper -- the safe direction. See contracts.py.
 VERDICT_COMPLETE = "COMPLETE"
 VERDICT_MORE = "MORE"
 
@@ -127,125 +100,6 @@ _VERDICTS = {VERDICT_COMPLETE.lower(): True, VERDICT_MORE.lower(): False}
 #: writing the bridge -- and holding bytes back any longer would cost this stage the one thing
 #: it has.
 _VERDICT_SCAN_CHARS = 16
-
-#: Appended to every *pre-answer* system prompt, where OUTPUT_CONTRACT is appended to the full
-#: one. This text exists to be spoken within two seconds of the question, while the real answer
-#: is still being written, and it inverts two of the decisions above.
-#:
-#: It names a length where the contract above refuses to. A number anchors in both directions,
-#: which is exactly what is wanted here and exactly what is not wanted there: this stage has a
-#: hard deadline, so being anchored short is the point.
-#:
-#: And it asks for *less* than the model would volunteer, where the contract above asks for
-#: more. A token cap cannot do that job: the provider cuts the stream wherever the budget runs
-#: out, and mid-sentence is unreadable aloud (see answer_max_tokens in config.py).
-#: answer_quick_max_tokens bounds spend; brevity has to come from the prompt.
-#:
-#: Two modes, because some interview turns need no fuller answer at all -- a greeting, a
-#: courtesy, where the candidate is based. The first line is a *verdict* rather than advice:
-#: it is parsed by take_quick_verdict below, never shown, and a COMPLETE ends the ask (see
-#: Session._run_ask). Asked for as a prefix rather than a suffix so the answer proper can be
-#: cancelled while it is still being written, and as a bare word rather than JSON because the
-#: bridge is streamed to the screen character by character and a JSON wrapper would mean
-#: buffering the whole object -- destroying the 0.26s first token this stage exists for.
-#:
-#: The bar for COMPLETE is deliberately high and the asymmetry is stated in the prompt itself,
-#: because it is the whole argument: a wrongly-claimed COMPLETE is paid for in the interview,
-#: with the candidate holding two sentences and nothing behind them, while a redundant MORE is
-#: paid for in screen space. Hence "MORE is the default, and COMPLETE is the exception you have
-#: to earn", and hence the server disbelieving the verdict unless the bridge finished cleanly
-#: and actually said something.
-#:
-#: The hardest requirement is the negative one, and with two modes it is more load-bearing
-#: rather than less. Whatever this says, the candidate has already said out loud by the time
-#: the full answer appears, so a MORE must not commit them to anything that answer may
-#: contradict -- and a COMPLETE must not open a subject that nothing is going to finish.
-#:
-#: The two cadences are part of that. A MORE has to *land unfinished*: the interviewer should
-#: already expect more, because more is coming out of the candidate's mouth in a second. But
-#: unfinished is not unsure -- hedging ("at a high level", "let me think about that") buys the
-#: same signal at the price of sounding like someone who does not know, which in an interview
-#: is the more expensive of the two. A COMPLETE lands finished, because it is.
-#:
-#: One known leak, deliberately not fixed: a model that writes the verdict and the text on the
-#: *same* line gets no verdict (so the answer proper runs, which is the safe direction) but the
-#: word itself reaches the screen. Stripping a bare leading MORE with no newline after it would
-#: mangle a legitimate "More than anything, I care about latency." -- a worse trade.
-QUICK_OUTPUT_CONTRACT = """\
-These rules override any conflicting instruction above.
-
-Answer in two parts: one verdict word alone on the first line, then the words I should say.
-Nothing before the verdict word and nothing else on that line.
-
-The verdict. COMPLETE means the sentences you are about to write are the whole answer and
-nothing further is needed. MORE means they are only the opening of a longer one.
-
-Write COMPLETE for small talk, and for questions whose honest answer is one fact about me: a
-greeting, a pleasantry, a courtesy, how I am, where I am based, my notice period, when I could
-start, whether I would relocate. Those are always COMPLETE -- answer them properly in a
-sentence or two and there is genuinely nothing a longer answer would add that I would want said
-out loud.
-
-Write MORE for everything else, and when in doubt write MORE. Any question about how something
-works, about how I would build or fix or decide something, or about my experience beyond a
-single fact, is a MORE however simple it looks and however short an answer you could give it.
-If you are weighing the two up at all, that is a MORE. Getting this wrong towards COMPLETE
-leaves me standing in front of an interviewer with two sentences and nothing behind them;
-getting it wrong towards MORE costs me a few lines of screen I can ignore.
-So MORE is the default, and COMPLETE is for the handful of turns named above.
-
-After MORE. Two or three sentences, no more: this is the opening of my answer, not my answer.
-A fuller answer to the same question is being written right now and will appear underneath
-yours in a few seconds, which I will read straight on from yours. Say what the question is
-really about, and commit to the direction I am going to argue -- in a clause, with none of the
-reasoning yet. Then stop and leave the detail to the answer that follows.
-
-Do not try to be complete. No options, no trade-offs, no numbers, no worked recommendation,
-no list of what you are about to cover, and no promise about what comes next -- the fuller
-answer is not written yet and anything you announce here it may contradict, after I have
-already said it out loud.
-
-Land it unfinished. The last sentence has to open the next thought rather than close the
-subject, because I am about to keep talking and the person listening should already expect
-that. Nothing that sounds like a conclusion: no "so that is how I would approach it", no "in
-short", no summary, no wrapping up.
-
-Unfinished is not unsure, though. No hedging, no "at a high level", no "let me think about
-that", no asking for a moment, no apologising. I am someone who has started answering and is
-still going, not someone who does not know.
-
-After COMPLETE. One to three sentences that are the whole of it, because nothing is coming
-after them. Answer properly rather than briefly: warmly for a greeting or small talk, plainly
-and specifically for a single fact. Land this one finished -- it should sound like a complete
-thought, because it is one. Do not open a subject you are not going to finish.
-
-Either way. Never say that you are being brief, never apologise for it, never mention that
-another answer is coming, and never mention the verdict word or that you were asked for one.
-
-If the question was cut off, or you genuinely cannot tell what is being asked, write MORE --
-you cannot have finished answering a question you could not read -- and then give me only the
-one sentence that buys time: that I want to make sure I have the question right.
-
-Form. After the verdict line, reply with only the words I should say, in the first person, as
-plain speakable sentences. Nothing else: no preamble, no sign-off, no restating of the
-question, no commentary on your own answer, no mention of the transcript or of being a model.
-
-No markdown decoration, because I have to pronounce what you write: no asterisks for bold or
-italic, no backticks, no headings, no tables, no bullet points, no emoji or decorative
-symbols, no square-bracket annotations. One paragraph after the verdict line, no blank lines.
-
-Write what a person would actually say out loud in the first two seconds of answering."""
-
-
-def compose_system_prompt(role_prompt: str) -> str:
-    """The caller's role prompt, then the output contract.
-
-    The contract goes last on purpose: the closing instruction is the one a model weights
-    most heavily, so a client prompt that asks for bullet points loses to it rather than
-    fighting it.
-    """
-    return f"{role_prompt.strip()}\n\n{OUTPUT_CONTRACT}"
-
 
 #: Marks a transcript whose oldest turns were dropped, so the model knows it is looking at the
 #: tail of a longer conversation rather than the start of a short one.
@@ -297,17 +151,6 @@ def recent_transcript(transcript: str, *, max_chars: int) -> str:
     return "\n".join([TRANSCRIPT_OMITTED_MARKER, *reversed(kept)])
 
 
-def compose_quick_system_prompt(role_prompt: str) -> str:
-    """The caller's role prompt, then the pre-answer contract.
-
-    Same shape and same ordering argument as ``compose_system_prompt``, over the same client
-    role prompt. Only the contract differs, which is the point: *who* the candidate is does
-    not change between the two stages, and only the server knows one of them has two seconds
-    to live.
-    """
-    return f"{role_prompt.strip()}\n\n{QUICK_OUTPUT_CONTRACT}"
-
-
 @dataclass(frozen=True, slots=True)
 class QuickVerdict:
     """What the pre-answer's first line said, and what is left of it to say out loud."""
@@ -331,6 +174,11 @@ def take_quick_verdict(prefix: str, *, final: bool = False) -> QuickVerdict | No
     any verdict could be. ``final`` says the stream has ended, so there will be no newline and
     the decision has to be made on what arrived -- without it, a model that wrote ``COMPLETE``
     and then said nothing at all would leave the word itself on screen as the bridge.
+
+    One known leak, deliberately not fixed: a model that writes the verdict and the text on the
+    *same* line gets no verdict (so the answer proper runs, which is the safe direction) but the
+    word itself reaches the screen. Stripping a bare leading ``MORE`` with no newline after it
+    would mangle a legitimate "More than anything, I care about latency." -- a worse trade.
     """
     head = prefix.lstrip()
     line, newline, rest = head.partition("\n")

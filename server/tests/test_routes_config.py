@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from app import create_app, reload_llm_config
 from config import LlmSettings, Settings
+from contracts import QUICK_OUTPUT_CONTRACT
 from keypool import fingerprint
 from store.control import NEEDS_MIGRATION, NULL_CONTROL, NullControlStore
 
@@ -185,6 +186,48 @@ def test_an_override_can_be_dropped_by_name():
     assert body["effective"]["answer_model"] == ""
     assert body["sources"]["answer_model"] == "default"
     assert control.overrides == {}
+
+
+def test_an_output_contract_is_edited_and_reset_like_any_other_setting():
+    """Which is the whole point of their being settings: the prompt the model is held to used
+    to be a deployment, and is now a textarea an operator can put back with Reset.
+
+    The `multiline` flag is asserted here rather than in a unit test because it only matters as
+    part of this response -- it is what the dashboard renders that textarea from, and a form
+    that offered a one-line input for two kilobytes of prose would be unusable.
+    """
+    control = FakeControlStore()
+    with make_client(control) as client:
+        headers = headers_for(client)
+        body = client.patch(
+            "/v1/config/llm",
+            json={"answer_quick_output_contract": "One sentence. No verdict."},
+            headers=headers,
+        ).json()
+        assert body["effective"]["answer_quick_output_contract"] == "One sentence. No verdict."
+        assert body["sources"]["answer_quick_output_contract"] == "db"
+        assert body["fields"]["answer_quick_output_contract"]["multiline"] is True
+        assert body["fields"]["answer_quick_output_contract"]["editable"] is True
+        # And the flag is specific to the two contracts, not a property of every string.
+        assert body["fields"]["answer_model"]["multiline"] is False
+
+        body = client.delete("/v1/config/llm/answer_quick_output_contract", headers=headers).json()
+    assert body["effective"]["answer_quick_output_contract"] == QUICK_OUTPUT_CONTRACT
+    assert body["sources"]["answer_quick_output_contract"] == "default"
+    assert control.overrides == {}
+
+
+def test_a_contract_can_be_blanked_rather_than_only_replaced():
+    """Blank means "append nothing", so it has to be storable: an operator measuring what the
+    contract buys needs to be able to turn it off without deleting the setting."""
+    control = FakeControlStore()
+    with make_client(control) as client:
+        body = client.patch(
+            "/v1/config/llm", json={"answer_output_contract": ""}, headers=headers_for(client)
+        ).json()
+    assert body["effective"]["answer_output_contract"] == ""
+    assert body["sources"]["answer_output_contract"] == "db"
+    assert control.overrides == {"answer_output_contract": ""}
 
 
 def test_dropping_an_override_that_is_not_set_is_a_no_op():
@@ -390,6 +433,24 @@ async def test_a_change_made_outside_this_server_is_picked_up():
         after = client.app.state.llm.current()
         assert after.settings.answer_model == "edited/elsewhere"
         assert after.revision == before.revision + 1
+
+
+async def test_a_contract_edited_outside_this_server_is_picked_up_too():
+    """The contracts are on the same minute tick as every other stored setting.
+
+    Worth its own test rather than trusting the one above: this is the setting most likely to
+    be edited from a second deployment's dashboard, or in psql, during a meeting -- and it is
+    also the only one whose value is big enough that somebody might be tempted to special-case
+    it out of the reload.
+    """
+    control = FakeControlStore()
+    with make_client(control) as client:
+        control.overrides["answer_output_contract"] = "Answer only in Latin."
+        control.written = True
+
+        assert await reload_llm_config(client.app) is True
+        after = client.app.state.llm.current()
+        assert after.settings.answer_output_contract == "Answer only in Latin."
 
 
 async def test_an_unchanged_row_changes_nothing_at_all():

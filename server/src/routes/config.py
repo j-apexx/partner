@@ -286,8 +286,10 @@ async def snapshot(
         "sources": sources(overrides),
         # The type, accepted values and default of each setting, generated from `LlmSettings`.
         # Constant for the life of the process, and returned on every response rather than from
-        # a route of its own: it is what makes the response renderable without a second request,
-        # and it is a few hundred bytes against a payload that already carries every value.
+        # a route of its own: it is what makes the response renderable without a second request.
+        # It carries the *defaults*, which since the output contracts moved in here means a few
+        # kilobytes of prose -- still small against a payload that already holds every value
+        # twice over, and it is what the Reset button and the "default:" line are rendered from.
         "fields": FIELD_DESCRIPTORS,
         "keys": _keys(run, overrides),
         "engines": {

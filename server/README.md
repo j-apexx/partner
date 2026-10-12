@@ -42,9 +42,9 @@ transcription, captions, segmentation, echo, the HTTP bind, the store URLs. Deci
 process starts, unchanged while it runs.
 
 **The database** configures how the server answers: everything in `LlmSettings`
-(`src/config.py`) — provider, model, timeouts, token caps, key rotation, `ask_context_chars` —
-and the provider API keys. No `MS_` variable sets any of them; they are written through the
-admin API and take effect on the next ask. `MS_ANSWER_MODEL` or `GROQ_API_KEY` left in a `.env`
+(`src/config.py`) — provider, model, timeouts, token caps, key rotation, `ask_context_chars`,
+the two output contracts — and the provider API keys. No `MS_` variable sets any of them; they
+are written through the admin API and take effect on the next ask. `MS_ANSWER_MODEL` or `GROQ_API_KEY` left in a `.env`
 configures nothing, and the server says so at startup rather than leaving you to wonder.
 
 So `MS_DATABASE_URL` is the hinge: without it there is no stored configuration, hence no API
@@ -93,7 +93,8 @@ All paths below are under `src/`.
 | `transcriber.py`| faster-whisper wrapper and thread pool                                  |
 | `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
 | `captions.py`   | the caption engines: streaming transducer, and the whisper fallback      |
-| `answers.py`    | "what should I say?": SSE decoding, one engine for all three providers, and the two output contracts |
+| `answers.py`    | "what should I say?": SSE decoding, one engine for all three providers, prompt composition |
+| `contracts.py`  | the default output contract for each stage — prose, and the reasoning behind every line |
 | `keypool.py`    | several keys per provider: rotation order, per-key cooldown, and the health an operator reads |
 | `llm_config.py` | which answer settings the database may override, and how a stored row becomes a `Settings` |
 | `runtime.py`    | the live configuration: one immutable snapshot per ask, and the engine swap |
@@ -143,16 +144,29 @@ re-sends on every reconnect — in a store that outlives the connection, so a re
 *gains* the interview instead of losing it.
 
 The prompt is two layers, and the split is the point. The client's text says *what* to answer —
-the role, the seniority, the domain. `OUTPUT_CONTRACT` in `answers.py` says *how*: plain
-speakable sentences, no markdown, tables, lists or emoji. Shape belongs here rather than to the
-caller because it is a property of the medium — text read off a terminal and spoken aloud
-seconds later — and because a guardrail a client can opt out of is not one.
+the role, the seniority, the domain. The server's **output contract** says *how*: plain speakable
+sentences, no markdown, tables or emoji. Shape belongs here rather than to the caller because it
+is a property of the medium — text read off a terminal and spoken aloud seconds later — and
+because a guardrail a client can opt out of is not one.
 
 `compose_system_prompt` appends the contract **after** the role prompt: the closing instruction
 is the one a model weights most, so a client asking for bullet points loses to it instead of
 fighting it. Composition happens in `Session._run_ask`, not inside the engine, because it is
 policy rather than transport — every engine inherits it, and a test can read the prompt that
 was actually sent rather than assume the guardrail was applied.
+
+The contract is a **setting**, one per stage: `answer_output_contract` and
+`answer_quick_output_contract`, stored in Postgres with the rest of `LlmSettings` and edited from
+the settings page like any other. The defaults — the text this repository ships, and the one every
+measurement in `contracts.py` and `config.py` was taken against — are `OUTPUT_CONTRACT` and
+`QUICK_OUTPUT_CONTRACT` in `src/contracts.py`, where the reasoning behind each line of them
+lives; read that before editing one, because most of the text is load-bearing and some of it is
+the opposite of what it looks like.
+
+It is composed per ask rather than frozen into an engine, so an edit applies to the next keypress
+of a meeting already running, with no rebuild and no warm connection pool thrown away. A blank
+contract appends nothing and leaves the client's prompt as the whole system prompt — which is how
+you measure what the contract is buying, and otherwise not a thing to run an interview on.
 
 A prompt is guidance, not a guarantee, so the client never trusts it: answer text reaches the
 terminal through `rich.text.Text`, never as a markup string. Otherwise `console.print` reads
@@ -214,8 +228,8 @@ talking within two. So each ask fires **two** requests in parallel: a small, fas
 sentences are a bridge to start speaking from; the answer streams in underneath it.
 
 Each stage composes its own contract from the *same* client role prompt —
-`compose_quick_system_prompt` and `QUICK_OUTPUT_CONTRACT` for the bridge. That contract
-inverts two of `OUTPUT_CONTRACT`'s decisions on purpose: it names a length, and it asks for
+`answer_quick_output_contract` for the bridge. That contract inverts two of the full answer's
+decisions on purpose: it names a length, and it asks for
 less than the model would volunteer. A token cap cannot do that job, because the provider cuts
 the stream wherever the budget runs out and mid-sentence is unreadable aloud —
 `answer_quick_max_tokens` bounds spend, and the prompt is what keeps the bridge short. The
@@ -244,7 +258,9 @@ dropped was never on screen, and the verdict is always known before the hold ope
 is asymmetric — a hard question wrongly called `COMPLETE` leaves the candidate with two
 sentences and nothing behind them — so the bar in the contract is high, the verdict is
 disbelieved unless the bridge finished cleanly and actually said something
-(`Session._bridge_was_enough`), and `answer_quick_can_finish=false` turns it off entirely.
+(`Session._bridge_was_enough`), and `answer_quick_can_finish=false` turns it off entirely. An
+`answer_quick_output_contract` edited to stop asking for the verdict word turns it off by
+accident, in the same safe direction: no verdict line, so the answer proper always runs.
 `answer_end` says `quick_only: true` so the client can tell the candidate nothing more is
 coming. An abandoned answer is still billed for the tokens it generated before the cancel.
 

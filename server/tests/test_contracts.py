@@ -1,0 +1,135 @@
+"""The default output contracts: what the text has to say, and still say after an edit.
+
+These are the *defaults* for `answer_output_contract` and `answer_quick_output_contract` (see
+``contracts.py``) -- the two prompts a server with no stored row answers on. An operator can
+replace either one, and nothing here constrains what they put there; what it constrains is the
+text this repository ships, which is the one version every measurement in ``contracts.py`` and
+``config.py`` was taken against.
+
+So these read as assertions about prose, which is unusual and deliberate. Each one is a
+decision that was arrived at by measuring a model's behaviour and that a later edit would
+silently undo: a contract is not type-checked, and a dropped requirement costs a worse answer
+in somebody's interview rather than a failing import.
+
+The one hard coupling to code is the verdict line, which ``answers.take_quick_verdict`` parses
+out of what the model writes. That is pinned here, from both ends.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from answers import VERDICT_COMPLETE, VERDICT_MORE, QuickVerdict, take_quick_verdict
+from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+
+# ---------------------------------------------------------------- the answer proper
+
+
+@pytest.mark.parametrize(
+    "banned",
+    ["markdown", "tables", "emoji", "backticks", "first person"],
+)
+def test_the_contract_names_what_it_forbids(banned):
+    """A vague contract is a contract a model talks itself out of."""
+    assert banned in OUTPUT_CONTRACT
+
+
+@pytest.mark.parametrize("wanted", ["paragraph", "dash", "blank line"])
+def test_the_contract_asks_for_layout(wanted):
+    """Layout is read with the eye, not pronounced, so it is asked for rather than banned.
+
+    Bulleted lists used to be forbidden here alongside markdown. They are not markup to be
+    pronounced: they are how the candidate keeps their place in a 400-word answer while
+    talking, so the contract now requests them and only decoration stays banned.
+    """
+    assert wanted in OUTPUT_CONTRACT
+
+
+# ---------------------------------------------------------------- the pre-answer
+
+
+@pytest.mark.parametrize(
+    "banned",
+    ["markdown", "tables", "emoji", "backticks", "first person"],
+)
+def test_the_quick_contract_keeps_the_rules_that_are_about_the_medium(banned):
+    """The moment differs between the stages; the medium does not. Both are read aloud."""
+    assert banned in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_asks_for_an_opening_rather_than_an_answer():
+    """The guard against the two contracts drifting into each other.
+
+    Note it is not a length comparison: this contract is the *longer* text, because asking a
+    model for less than it wants to give takes more words than asking for more.
+    """
+    assert "Two or three sentences" in QUICK_OUTPUT_CONTRACT
+    assert "Do not try to be complete" in QUICK_OUTPUT_CONTRACT
+    # The primary's demands for depth are exactly what must not leak in here.
+    assert "Give the whole answer" not in QUICK_OUTPUT_CONTRACT
+    assert "keep going" not in QUICK_OUTPUT_CONTRACT
+    # And the inverse, so the pair cannot converge from the other side either.
+    assert "Two or three sentences" not in OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_covers_both_a_bridge_and_a_whole_answer():
+    """Two modes, because some turns need no fuller answer at all."""
+    assert "After MORE" in QUICK_OUTPUT_CONTRACT
+    assert "After COMPLETE" in QUICK_OUTPUT_CONTRACT
+    # The COMPLETE mode must not inherit the bridge's "do not finish the thought".
+    assert "the whole of it" in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_sets_a_high_bar_for_claiming_completeness():
+    """The asymmetry is in the prompt because it is the whole argument.
+
+    A hard question wrongly called COMPLETE leaves the candidate holding two sentences with
+    nothing behind them; a redundant full answer costs some screen.
+    """
+    assert "MORE is the default" in QUICK_OUTPUT_CONTRACT
+    assert "when in doubt write MORE" in QUICK_OUTPUT_CONTRACT
+    # A technical question is a MORE however simple it looks -- "what is BGP used for" must not
+    # end an ask just because two sentences could cover it.
+    assert "however simple it looks" in QUICK_OUTPUT_CONTRACT
+    # But the turns that *are* COMPLETE are named rather than left to judgement. Measured:
+    # with only the bias and no list, gpt-oss-20b called "hi, how are you" and "what is your
+    # notice period" MORE and answered each one twice.
+    assert "always COMPLETE" in QUICK_OUTPUT_CONTRACT
+    for named in ("greeting", "notice period", "where I am based"):
+        assert named in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_quick_contract_asks_for_both_cadences():
+    """A bridge has to sound unfinished, and a whole answer has to sound finished.
+
+    And unfinished is not unsure: hedging buys the same "more is coming" signal at the price
+    of sounding like someone who does not know, which in an interview costs more.
+    """
+    assert "Land it unfinished" in QUICK_OUTPUT_CONTRACT
+    assert "Land this one finished" in QUICK_OUTPUT_CONTRACT
+    assert "Unfinished is not unsure" in QUICK_OUTPUT_CONTRACT
+    assert "No hedging" in QUICK_OUTPUT_CONTRACT
+
+
+def test_a_cut_off_question_asks_for_more_rather_than_claiming_completeness():
+    """You cannot have finished answering a question you could not read."""
+    index = QUICK_OUTPUT_CONTRACT.index("cannot tell what is being asked")
+    assert VERDICT_MORE in QUICK_OUTPUT_CONTRACT[index : index + 120]
+
+
+def test_the_quick_contract_asks_for_the_verdict_the_parser_reads():
+    """The prompt and the parser cannot be allowed to drift: the parse would silently stop."""
+    for verdict in (VERDICT_COMPLETE, VERDICT_MORE):
+        assert verdict in QUICK_OUTPUT_CONTRACT
+    assert take_quick_verdict(f"{VERDICT_COMPLETE}\ntext") == QuickVerdict(True, "text")
+    assert take_quick_verdict(f"{VERDICT_MORE}\ntext") == QuickVerdict(False, "text")
+
+
+def test_the_quick_contract_forbids_promising_what_comes_next():
+    """Whatever this stage says has been spoken by the time the full answer exists.
+
+    So a bridge that announces "there are three options" commits the candidate to a shape the
+    answer behind it never agreed to. Named in a test because it is the requirement a future
+    edit is most likely to drop.
+    """
+    assert "no promise about what comes next" in QUICK_OUTPUT_CONTRACT

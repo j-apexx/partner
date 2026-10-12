@@ -23,6 +23,8 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
 #: dialect, so one engine drives them and the choice is a config string.
 ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
@@ -118,6 +120,21 @@ class LlmSettings(BaseModel):
     #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
     #: during testing, which is otherwise impossible to point this at.
     answer_base_url: str = ""
+    #: *How* to answer: appended after the client's role prompt, which says what to answer
+    #: (see compose_system_prompt in answers.py). The default is OUTPUT_CONTRACT in
+    #: contracts.py, where the reasoning behind every line of it lives -- read that before
+    #: editing this, because most of the text is load-bearing and some of it is the opposite
+    #: of what it looks like.
+    #:
+    #: A setting rather than a constant because it is prose: it wants rereading between
+    #: interviews, it is the first thing to try when answers come back the wrong shape, and
+    #: until it moved here changing a word of it meant a deployment. Not frozen into the engine
+    #: either -- it is composed per ask, so an edit applies to the very next keypress.
+    #:
+    #: Blank means append nothing, leaving the client's prompt as the whole system prompt.
+    answer_output_contract: str = Field(
+        default=OUTPUT_CONTRACT, json_schema_extra={"multiline": True}
+    )
     #: Low but not zero: a steady answer rather than one rigid phrasing.
     answer_temperature: float = 0.3
     #: Unset, and then `max_completion_tokens` is left out of the request entirely and each
@@ -130,7 +147,7 @@ class LlmSettings(BaseModel):
     #: normal ask spends ~200 tokens on visible text and a wordy one ~390, and an ask where the
     #: model chose to deliberate got 16 tokens into the answer before `finish_reason: length`.
     #: So set it only to bound spend per ask. Answer length belongs to the prompt (see
-    #: OUTPUT_CONTRACT in answers.py), and how long the model may think to
+    #: `answer_output_contract` above), and how long the model may think to
     #: `answer_stall_timeout_s` below. `answer_quick_max_tokens` *is* set, which is not the
     #: same decision made differently: there the cap bounds a stage that must not outlive its
     #: two seconds, and truncation is survivable because the full answer follows it.
@@ -153,7 +170,7 @@ class LlmSettings(BaseModel):
     answer_stall_timeout_s: float = 25.0
     #: Wall clock for one whole answer, enforced with asyncio.timeout.
     #:
-    #: A full answer is ~4600 characters (see OUTPUT_CONTRACT in answers.py), which streams in
+    #: A full answer is ~4600 characters (see `answer_output_contract` above), which streams in
     #: well under a minute even from a provider running at half the measured rate. So 120s is a
     #: backstop against a wedged request, not a patience budget -- deltas stream, so the
     #: candidate is reading text the whole time, and a stream that truly dies goes through the
@@ -191,11 +208,26 @@ class LlmSettings(BaseModel):
     #: the primary, the right model here is the smallest fast one rather than the best one.
     answer_quick_model: str = ""
     answer_quick_base_url: str = ""
+    #: The bridge's contract, the sibling of `answer_output_contract` above and the same kind
+    #: of setting. The default is QUICK_OUTPUT_CONTRACT in contracts.py, which inverts two of
+    #: the other contract's decisions on purpose -- it names a length, and it asks for less
+    #: than the model would volunteer.
+    #:
+    #: One line of it is read by the server as well as by the model: the verdict word on the
+    #: first line, which is what lets this stage end an ask (see `answer_quick_can_finish` and
+    #: take_quick_verdict in answers.py). An edit that stops asking for COMPLETE or MORE does
+    #: not break anything -- there is simply never a verdict, so the answer proper always runs.
+    #:
+    #: Blank means append nothing, which for this stage leaves the model with no instruction to
+    #: be brief at all; `answer_quick_max_tokens` then truncates it mid-sentence instead.
+    answer_quick_output_contract: str = Field(
+        default=QUICK_OUTPUT_CONTRACT, json_schema_extra={"multiline": True}
+    )
     answer_quick_temperature: float = 0.3
     #: A real cap, where `answer_max_tokens` is deliberately unset. Measured, a bridge is
     #: ~300 characters of visible text -- about 75 tokens -- plus whatever the model thinks
     #: first, so this is comfortable headroom rather than a target: the prompt (see
-    #: QUICK_OUTPUT_CONTRACT in answers.py) is what keeps the bridge short, and this only
+    #: `answer_quick_output_contract` above) is what keeps the bridge short, and this only
     #: bounds a model that decides to write an essay inside our two seconds.
     #:
     #: Truncation here is survivable in a way it is not for the primary, and now guaranteed to
@@ -255,7 +287,7 @@ class LlmSettings(BaseModel):
     #: The failure is asymmetric, and everything around it is built on that. A hard question
     #: wrongly called `COMPLETE` leaves the candidate with two sentences and nothing behind
     #: them, mid-interview; a redundant full answer costs some screen. Hence the high bar in
-    #: QUICK_OUTPUT_CONTRACT, a verdict ignored unless the bridge finished cleanly and actually
+    #: `answer_quick_output_contract`, a verdict ignored unless the bridge finished cleanly and
     #: said something (Session._bridge_was_enough), and this as the valve for a model that
     #: over-claims regardless.
     answer_quick_can_finish: bool = True

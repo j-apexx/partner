@@ -63,6 +63,12 @@ the value is stored or the default and can be reset to the default individually.
 by fingerprint with their rotation health, can be added or removed, and a cooling key can be put
 back in rotation now.
 
+Two of those settings are the **output contracts** — the instructions the model is held to about
+how an answer is shaped, one per stage, appended after the role prompt the client sends. They
+arrive flagged `multiline` and get a textarea rather than an input, because they are a page of
+prose each. Editing one applies to the next ask of a meeting already running; blanking it means
+the server appends nothing at all, and Reset puts the built-in text back.
+
 ## Design notes
 
 **No API base URL, and no CORS.** Requests are relative: in development Vite proxies them, and in

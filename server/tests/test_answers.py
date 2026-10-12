@@ -8,24 +8,20 @@ import httpx
 import pytest
 
 from answers import (
-    OUTPUT_CONTRACT,
-    QUICK_OUTPUT_CONTRACT,
     TRANSCRIPT_OMITTED_MARKER,
-    VERDICT_COMPLETE,
-    VERDICT_MORE,
     AnswerError,
     OpenAICompatibleAnswerEngine,
     QuickVerdict,
     build_answer_engine,
     build_key_pools,
     build_quick_answer_engine,
-    compose_quick_system_prompt,
     compose_system_prompt,
     parse_sse_delta,
     recent_transcript,
     take_quick_verdict,
 )
 from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, LlmSettings
+from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
 from keypool import KeyPool, fingerprint
 
 
@@ -81,142 +77,52 @@ def test_parse_sse_delta(line, expected):
     assert parse_sse_delta(line) == expected
 
 
-# ---------------------------------------------------------------- the output contract
+# ---------------------------------------------------------------- composing a system prompt
 
 
 def test_the_role_prompt_comes_first_and_the_contract_last():
     """Order is the mechanism: the closing instruction is the one a model weights most."""
-    composed = compose_system_prompt("I am a candidate for a networking role.")
+    composed = compose_system_prompt("I am a candidate for a networking role.", OUTPUT_CONTRACT)
     assert composed.startswith("I am a candidate for a networking role.")
     assert composed.endswith(OUTPUT_CONTRACT)
 
 
 def test_a_role_prompt_demanding_markup_still_gets_the_contract_after_it():
     """A client cannot opt out of being readable; the contract is a guardrail, not advice."""
-    composed = compose_system_prompt("Reply as a markdown table with emoji in every cell.")
+    composed = compose_system_prompt(
+        "Reply as a markdown table with emoji in every cell.", OUTPUT_CONTRACT
+    )
     assert "markdown table with emoji" in composed
     assert composed.index("markdown table") < composed.index(OUTPUT_CONTRACT)
 
 
 def test_surrounding_whitespace_in_the_role_prompt_is_tidied():
-    composed = compose_system_prompt("\n  be helpful  \n\n")
+    composed = compose_system_prompt("\n  be helpful  \n\n", OUTPUT_CONTRACT)
     assert composed.startswith("be helpful\n\n")
 
 
-@pytest.mark.parametrize(
-    "banned",
-    ["markdown", "tables", "emoji", "backticks", "first person"],
-)
-def test_the_contract_names_what_it_forbids(banned):
-    """A vague contract is a contract a model talks itself out of."""
-    assert banned in OUTPUT_CONTRACT
+@pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
+def test_both_stages_compose_the_same_way(contract):
+    """One function, two settings: the stages differ in contract and in nothing else here."""
+    assert compose_system_prompt("who I am", contract) == f"who I am\n\n{contract}"
 
 
-@pytest.mark.parametrize("wanted", ["paragraph", "dash", "blank line"])
-def test_the_contract_asks_for_layout(wanted):
-    """Layout is read with the eye, not pronounced, so it is asked for rather than banned.
+def test_a_configured_contract_is_sent_exactly_as_stored():
+    """The contract is a setting now, so what an operator typed is what the model gets --
+    no defaulting, no merging with the built-in text, nothing else appended."""
+    composed = compose_system_prompt("who I am", "  Answer in Latin.  ")
+    assert composed == "who I am\n\nAnswer in Latin."
 
-    Bulleted lists used to be forbidden here alongside markdown. They are not markup to be
-    pronounced: they are how the candidate keeps their place in a 400-word answer while
-    talking, so the contract now requests them and only decoration stays banned.
+
+@pytest.mark.parametrize("contract", ["", "   \n\n  "])
+def test_a_blank_contract_leaves_the_role_prompt_alone(contract):
+    """Blanking the setting means "append nothing" rather than "append the default".
+
+    An operator measuring what the contract buys needs to be able to turn it off, and a blank
+    that silently restored the default would be the one edit with no visible effect. Note the
+    trailing blank lines go too: the engine sends this as the system message verbatim.
     """
-    assert wanted in OUTPUT_CONTRACT
-
-
-# ---------------------------------------------------------------- the pre-answer contract
-
-
-def test_the_role_prompt_comes_first_and_the_quick_contract_last():
-    composed = compose_quick_system_prompt("I am a candidate for a networking role.")
-    assert composed.startswith("I am a candidate for a networking role.")
-    assert composed.endswith(QUICK_OUTPUT_CONTRACT)
-
-
-@pytest.mark.parametrize(
-    "banned",
-    ["markdown", "tables", "emoji", "backticks", "first person"],
-)
-def test_the_quick_contract_keeps_the_rules_that_are_about_the_medium(banned):
-    """The moment differs between the stages; the medium does not. Both are read aloud."""
-    assert banned in QUICK_OUTPUT_CONTRACT
-
-
-def test_the_quick_contract_asks_for_an_opening_rather_than_an_answer():
-    """The guard against the two contracts drifting into each other.
-
-    Note it is not a length comparison: this contract is the *longer* text, because asking a
-    model for less than it wants to give takes more words than asking for more.
-    """
-    assert "Two or three sentences" in QUICK_OUTPUT_CONTRACT
-    assert "Do not try to be complete" in QUICK_OUTPUT_CONTRACT
-    # The primary's demands for depth are exactly what must not leak in here.
-    assert "Give the whole answer" not in QUICK_OUTPUT_CONTRACT
-    assert "keep going" not in QUICK_OUTPUT_CONTRACT
-    # And the inverse, so the pair cannot converge from the other side either.
-    assert "Two or three sentences" not in OUTPUT_CONTRACT
-
-
-def test_the_quick_contract_covers_both_a_bridge_and_a_whole_answer():
-    """Two modes, because some turns need no fuller answer at all."""
-    assert "After MORE" in QUICK_OUTPUT_CONTRACT
-    assert "After COMPLETE" in QUICK_OUTPUT_CONTRACT
-    # The COMPLETE mode must not inherit the bridge's "do not finish the thought".
-    assert "the whole of it" in QUICK_OUTPUT_CONTRACT
-
-
-def test_the_quick_contract_sets_a_high_bar_for_claiming_completeness():
-    """The asymmetry is in the prompt because it is the whole argument.
-
-    A hard question wrongly called COMPLETE leaves the candidate holding two sentences with
-    nothing behind them; a redundant full answer costs some screen.
-    """
-    assert "MORE is the default" in QUICK_OUTPUT_CONTRACT
-    assert "when in doubt write MORE" in QUICK_OUTPUT_CONTRACT
-    # A technical question is a MORE however simple it looks -- "what is BGP used for" must not
-    # end an ask just because two sentences could cover it.
-    assert "however simple it looks" in QUICK_OUTPUT_CONTRACT
-    # But the turns that *are* COMPLETE are named rather than left to judgement. Measured:
-    # with only the bias and no list, gpt-oss-20b called "hi, how are you" and "what is your
-    # notice period" MORE and answered each one twice.
-    assert "always COMPLETE" in QUICK_OUTPUT_CONTRACT
-    for named in ("greeting", "notice period", "where I am based"):
-        assert named in QUICK_OUTPUT_CONTRACT
-
-
-def test_the_quick_contract_asks_for_both_cadences():
-    """A bridge has to sound unfinished, and a whole answer has to sound finished.
-
-    And unfinished is not unsure: hedging buys the same "more is coming" signal at the price
-    of sounding like someone who does not know, which in an interview costs more.
-    """
-    assert "Land it unfinished" in QUICK_OUTPUT_CONTRACT
-    assert "Land this one finished" in QUICK_OUTPUT_CONTRACT
-    assert "Unfinished is not unsure" in QUICK_OUTPUT_CONTRACT
-    assert "No hedging" in QUICK_OUTPUT_CONTRACT
-
-
-def test_a_cut_off_question_asks_for_more_rather_than_claiming_completeness():
-    """You cannot have finished answering a question you could not read."""
-    index = QUICK_OUTPUT_CONTRACT.index("cannot tell what is being asked")
-    assert VERDICT_MORE in QUICK_OUTPUT_CONTRACT[index : index + 120]
-
-
-def test_the_quick_contract_asks_for_the_verdict_the_parser_reads():
-    """The prompt and the parser cannot be allowed to drift: the parse would silently stop."""
-    for verdict in (VERDICT_COMPLETE, VERDICT_MORE):
-        assert verdict in QUICK_OUTPUT_CONTRACT
-    assert take_quick_verdict(f"{VERDICT_COMPLETE}\ntext") == QuickVerdict(True, "text")
-    assert take_quick_verdict(f"{VERDICT_MORE}\ntext") == QuickVerdict(False, "text")
-
-
-def test_the_quick_contract_forbids_promising_what_comes_next():
-    """Whatever this stage says has been spoken by the time the full answer exists.
-
-    So a bridge that announces "there are three options" commits the candidate to a shape the
-    answer behind it never agreed to. Named in a test because it is the requirement a future
-    edit is most likely to drop.
-    """
-    assert "no promise about what comes next" in QUICK_OUTPUT_CONTRACT
+    assert compose_system_prompt("who I am", contract) == "who I am"
 
 
 # ---------------------------------------------------------------- the verdict line

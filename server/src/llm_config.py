@@ -88,8 +88,9 @@ _ADAPTERS: dict[str, TypeAdapter] = {
 
 #: The settings `OpenAICompatibleAnswerEngine` freezes into itself at construction, per stage.
 #: A change to any of these needs a new engine; a change to anything else -- the total timeout,
-#: the delta flush window, the context sizes, `answer_quick_can_finish` -- is read from
-#: `Settings` on the ask path and takes effect with no rebuild at all.
+#: the delta flush window, the context sizes, the two output contracts,
+#: `answer_quick_can_finish` -- is read from `Settings` on the ask path and takes effect with no
+#: rebuild at all.
 #:
 #: The key lists are in both sets unconditionally: they are cheap to compare and a rotated key
 #: must never be left live in an engine whose provider happens not to have changed.
@@ -188,6 +189,11 @@ def _descriptor(name: str, schema: Mapping[str, Any]) -> dict[str, Any]:
         # where it is the complete set of accepted values, so the form offers a select.
         "enum": first.get("enum"),
         "nullable": len(concrete) < len(options),
+        # Declared on the field (`json_schema_extra`), not guessed from the value: the two
+        # output contracts are pages of prose and a one-line text input cannot edit them, but
+        # "the current value happens to contain a newline" is not the same statement -- a
+        # contract blanked to "" still needs the textarea to be typed back into.
+        "multiline": bool(schema.get("multiline")),
         "default": schema.get("default"),
         # The provider key lists are write-only and addressed by fingerprint through their own
         # routes; a form must not offer them as text inputs. See EDITABLE_FIELDS.
@@ -222,6 +228,12 @@ def redact(values: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: How much of a long string value the log line shows. The output contracts are a couple of
+#: kilobytes of prose each, and a log nobody can read is a log nobody reads: what matters there
+#: is *that* one is overridden, which the first few words say as well as all of them.
+_DESCRIBE_MAX_CHARS = 60
+
+
 def describe(overrides: Mapping[str, Any]) -> str:
     """The override map as one log line, with the keys counted rather than shown.
 
@@ -234,6 +246,9 @@ def describe(overrides: Mapping[str, Any]) -> str:
     for name, value in sorted(overrides.items()):
         if name in PROVIDER_KEY_FIELDS:
             parts.append(f"{name}=<{len(value or [])} key(s)>")
+        elif isinstance(value, str) and len(value) > _DESCRIBE_MAX_CHARS:
+            head = value[:_DESCRIBE_MAX_CHARS]
+            parts.append(f"{name}={head!r}... ({len(value)} chars)")
         else:
             parts.append(f"{name}={value!r}")
     return ", ".join(parts)

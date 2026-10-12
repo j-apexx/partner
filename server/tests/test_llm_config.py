@@ -32,6 +32,8 @@ from llm_config import (
 def test_the_answer_settings_and_the_keys_are_overridable():
     assert "answer_provider" in LLM_OVERRIDABLE
     assert "answer_quick_can_finish" in LLM_OVERRIDABLE
+    assert "answer_output_contract" in LLM_OVERRIDABLE
+    assert "answer_quick_output_contract" in LLM_OVERRIDABLE
     assert "answer_key_attempts" in LLM_OVERRIDABLE
     assert "ask_context_chars" in LLM_OVERRIDABLE
     assert set(PROVIDER_KEY_FIELDS) <= set(LLM_OVERRIDABLE)
@@ -234,6 +236,15 @@ def test_the_log_line_counts_keys_instead_of_printing_them():
     assert describe({}) == "none"
 
 
+def test_the_log_line_truncates_a_setting_that_is_a_page_of_prose():
+    """Two kilobytes of contract in a log line is a log line nobody reads, and it is logged on
+    every change and at every startup. *That* it is overridden is the whole message."""
+    line = describe({"answer_output_contract": "word " * 500})
+    assert len(line) < 200
+    assert line.startswith("answer_output_contract='word word")
+    assert "(2500 chars)" in line
+
+
 # ---------------------------------------------------------------- the rebuild predicate
 
 
@@ -265,6 +276,8 @@ def test_a_rotated_key_always_rebuilds_both_engines():
         "answer_quick_total_timeout_s",
         "answer_quick_context_chars",
         "answer_quick_can_finish",
+        "answer_output_contract",
+        "answer_quick_output_contract",
         "ask_context_chars",
     ],
 )

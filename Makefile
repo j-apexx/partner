@@ -37,7 +37,7 @@ DASHBOARD_PORT ?= 5173
 #
 # or, better for anything but editing the dashboard itself, `make serve`: that builds the
 # bundle and serves it from the API's own port, which is already open for the client.
-DASHBOARD_HOST ?= 127.0.0.1
+DASHBOARD_HOST ?= 0.0.0.0
 
 UV := uv
 NPM := npm --prefix dashboard

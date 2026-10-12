@@ -520,7 +520,7 @@ def test_the_output_contract_is_appended_to_the_client_prompt():
     The client's role prompt survives intact; the server's formatting contract follows it,
     which is what stops an answer coming back as a table full of emoji.
     """
-    from answers import OUTPUT_CONTRACT
+    from contracts import OUTPUT_CONTRACT
 
     engine = FakeAnswerEngine(["ok"])
     with make_client(answer_engine=engine) as client:
@@ -994,7 +994,7 @@ def test_two_stages_still_produce_exactly_one_answer_end(broken):
 
 
 def test_each_stage_gets_its_own_contract():
-    from answers import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+    from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
 
     quick = FakeAnswerEngine(["bridge"])
     primary = FakeAnswerEngine(["answer"], first_delay=0.05)
