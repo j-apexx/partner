@@ -26,39 +26,20 @@ what the dashboard says it will do.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import re
 import uuid
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from auth import AdminDep, ControlDep, error
-from passwords import MIN_PASSWORD_CHARS, hash_password
+from routes.fields import Name, Password, hash_password_async, normalise_email
 from store.control import Account, LastAdmin, UserRow
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/users", tags=["users"])
-
-#: Deliberately loose: one `@`, something either side, no whitespace. The alternative is
-#: `pydantic[email]` and its dependency, to reject addresses that are legal and deliverable --
-#: and the only thing this field is ever compared against is itself, since it is an identity
-#: here rather than something the server posts mail to.
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-#: The password field, with the one rule there is. Shared so a create and a reset cannot drift.
-Password = Annotated[str, Field(min_length=MIN_PASSWORD_CHARS)]
-Name = Annotated[str, Field(min_length=1, max_length=200)]
-
-
-def _normalise_email(value: str) -> str:
-    email = value.strip().lower()
-    if not _EMAIL.match(email):
-        raise ValueError("is not an email address")
-    return email
 
 
 class CreateBody(BaseModel):
@@ -76,7 +57,7 @@ class CreateBody(BaseModel):
     def _email(cls, value: str) -> str:
         # Lowercased here rather than in SQL, to match the `email = lower(email)` CHECK that
         # exists so one address cannot become two accounts.
-        return _normalise_email(value)
+        return normalise_email(value)
 
 
 class UpdateBody(BaseModel):
@@ -116,7 +97,7 @@ async def list_users(control: ControlDep, admin: AdminDep) -> dict:
 @router.post("", status_code=201)
 async def create_user(body: CreateBody, control: ControlDep, admin: AdminDep) -> dict:
     """Create an account. The password is set here and never returned."""
-    password_hash = await _hash(body.password)
+    password_hash = await hash_password_async(body.password)
     user = await control.create_user(
         email=body.email, name=body.name, role=body.role, password_hash=password_hash
     )
@@ -139,7 +120,7 @@ async def update_user(
     # them, since "somebody changed this account's password" is the entry worth having.
     changed = ", ".join(sorted(values))
     password = values.pop("password", None)
-    password_hash = await _hash(password) if password is not None else None
+    password_hash = await hash_password_async(password) if password is not None else None
     try:
         user = await control.update_user(
             user_id,
@@ -214,12 +195,3 @@ def _refuse_self(user_id: uuid.UUID, admin: Account) -> None:
             "self_delete",
             "that is the account you are signed in as. Another admin can delete it.",
         )
-
-
-async def _hash(password: str) -> str:
-    """argon2id, off the event loop -- the rule ``passwords.py`` exists to state.
-
-    50-100 ms of deliberate CPU, in a process that is also transcribing audio in real time. The
-    same ``asyncio.to_thread`` that ``auth.login`` uses, for the same reason.
-    """
-    return await asyncio.to_thread(hash_password, password)

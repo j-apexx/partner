@@ -94,6 +94,7 @@ class Database:
         whisper_model: str | None = None,
         whisper_device: str | None = None,
         whisper_compute_type: str | None = None,
+        user_id: uuid.UUID | None = None,
         now: datetime | None = None,
     ) -> tuple[uuid.UUID, int, uuid.UUID]:
         """Get-or-create the meeting, then open a connection on it.
@@ -103,6 +104,12 @@ class Database:
 
         The meeting insert conflicts on a *derived* primary key, so a reconnect needs no SELECT
         and cannot race: ``meeting_id_for`` is a uuid5 of the client's session_id.
+
+        ``user_id`` is adopted but never reassigned: a meeting that already has an owner keeps
+        it. The ``WHERE user_id IS NULL`` below is what makes that true even though the insert
+        above does nothing on a reconnect -- so a session that started before the user signed
+        in can still become theirs, while a token swapped mid-meeting cannot take an interview
+        off the account that recorded it.
         """
         now = now or datetime.now(UTC)
         meeting_id = meeting_id_for(session_id)
@@ -113,12 +120,19 @@ class Database:
                 .values(
                     id=meeting_id,
                     client_session_id=session_id,
+                    user_id=user_id,
                     started_at=now,
                     turn_count=0,
                 )
                 # A reconnect: the meeting already exists and keeps its original started_at.
                 .on_conflict_do_nothing(index_elements=["id"])
             )
+            if user_id is not None:
+                await session.execute(
+                    update(Meeting)
+                    .where(Meeting.id == meeting_id, Meeting.user_id.is_(None))
+                    .values(user_id=user_id)
+                )
             turn_count = await session.scalar(
                 select(Meeting.turn_count).where(Meeting.id == meeting_id)
             )

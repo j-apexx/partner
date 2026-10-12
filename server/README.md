@@ -17,7 +17,13 @@ not exposed.
   Also reports `captions`, `answers`, `answers_quick`, `llm_config` (`db` or `env`) and
   `answer_keys` (how many provider keys are in rotation and how many are cooling), which are
   `null` when those are unavailable. No authentication, so no fingerprints and no names.
+  It also reports `signup`, which is the one capability a client has to know about *before* it
+  has an account to authenticate with.
 - `WS /v1/stream` — the transcription session. See `protocol/README.md` for the frame format.
+  The hello may carry a `token`, which attributes the meeting to that account; see **Whose
+  meeting it is** below.
+- `POST /v1/auth/signup` — create a `user` account and sign it in. Unauthenticated, and off when
+  `MS_SIGNUP_ENABLED=false`. Never mints an admin.
 
 The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Admin API** below.
 
@@ -28,7 +34,7 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
   `DELETE /v1/config/llm/keys/{provider}/{fingerprint}[/cooldown]` — admin only
 - `GET|POST /v1/users`, `PATCH|DELETE /v1/users/{id}` — admin only, including the reads
 - `GET /v1/sessions`, `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/transcript`,
-  `DELETE /v1/sessions/{id}` — admin only, including the reads
+  `DELETE /v1/sessions/{id}` — your own meetings; an admin's are everybody's
 
 With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
 **Dashboard** below.
@@ -406,20 +412,37 @@ The recorder's lifecycle belongs to the **route**, not the session: `Session.clo
 own tasks before the drain loop has produced the meeting's last finals, which are exactly the
 turns the close-time snapshot exists to save.
 
-### One thing to know before populating `user_id`
+### Whose meeting it is
 
-`session_id` is client-chosen and unvalidated, and the meeting key is unique on it. Two clients
-that pick the same value share a meeting and interleave transcripts — which means one person's
-interview can appear in another's prompt, and a reconnect is indistinguishable from a collision
-on the wire. That is an accepted risk for a single-user local server, and the server logs a
-warning when a hello joins a meeting that already has an open connection. It stops being
-acceptable the moment `meetings.user_id` is actually populated: the key then has to become
-`(user_id, client_session_id)`, with `user_id` `NOT NULL`, since Postgres treats NULLs as
-distinct in a unique index. There is a migration attached to that decision.
+The hello may carry a bearer token (`Hello.token`, from a login or a signup). When it does, the
+account is resolved before the model wait and written to `meetings.user_id` — which is what lets
+the desktop client list and delete *its own* sessions. When it does not, everything behaves as it
+always has and the meeting belongs to nobody; that is what `client_cli` sends and it stays
+supported.
 
-The `users` table now does authenticate — for the admin API below, not for the WebSocket, which
-is still identified by nothing but the `session_id` in its hello. So the warning above stands
-unchanged, and is one step closer to mattering.
+Three details of that, each a decision rather than an implementation:
+
+* **A token the store rejects closes the socket** (`bad_token`, close code 1008) rather than
+  downgrading to anonymous. A client that believed it was signed in and silently was not would
+  show an empty session list with nothing to explain it, and "sign in again" is something the
+  user has to be told. A token the store cannot *check* — no control plane, or an unreachable
+  one — is the opposite call and degrades to anonymous with a log line: transcription is entirely
+  local, so refusing a live interview over a database hiccup would cost a session for something
+  it does not need. Nothing recoverable is lost either way, since an existing meeting keeps the
+  owner it was opened with (adoption only fills a NULL).
+* **The owner is adopted, never reassigned.** The meeting insert does nothing on a reconnect (the
+  primary key is a uuid5 of `client_session_id`), so adoption is a separate
+  `UPDATE ... WHERE user_id IS NULL`. A meeting that already has an owner keeps it, so a token
+  swapped mid-meeting cannot take an interview off the account that recorded it — and a session
+  that started before the user signed in can still become theirs.
+* **The column is still nullable, and the meeting key is still `client_session_id` alone.**
+  `session_id` is client-chosen and unvalidated, so two clients that pick the same value share a
+  meeting and interleave transcripts: one person's interview can appear in another's prompt. The
+  server logs a warning when a hello joins a meeting that already has an open connection. This
+  is why the key is documented as wanting to become `(user_id, client_session_id)` with
+  `user_id NOT NULL` — which cannot happen while unauthenticated streams are accepted, since
+  Postgres treats NULLs as distinct in a unique index. A uuid4 minted per session makes the
+  collision a non-issue in practice; the migration is the fix if that stops being true.
 
 ## Admin API
 
@@ -512,7 +535,17 @@ the configuration API: the list is an inventory of who has access to a server ho
 keys, and the only thing a non-admin could do with it is pick a target.
 
 `adduser.py` makes the first admin and stays the only way to make one without an account; after
-that this API is how accounts are managed. It reports `last_login_at` and `active_tokens` per
+that this API is how accounts are managed.
+
+`POST /v1/auth/signup` is the one account route that is not an admin operation: it is how
+somebody installing the desktop client gets an account at all. It creates `role = 'user'` and
+returns a token, so signing up signs you in — being asked to log in with the password you just
+typed is two round trips for one intention. It is unauthenticated and it burns a core, so the
+argon2 hash runs behind the same semaphore as a login, for the same denial-of-service reason;
+`extra="forbid"` on the body is what makes `{"role": "admin"}` a 422 rather than a field quietly
+ignored. `MS_SIGNUP_ENABLED=false` turns it off, answering `403 signup_disabled` and naming this
+API as the way accounts are made instead; `/healthz` reports the flag so a client hides the tab
+rather than offering one that fails on submit. It reports `last_login_at` and `active_tokens` per
 account, so "nobody has ever used this" and "somebody is signed in right now" are different
 answers before you delete one.
 
@@ -538,8 +571,22 @@ destroy transcripts.
 ### Sessions
 
 `GET /v1/sessions`, `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/transcript`,
-`DELETE /v1/sessions/{id}`. Admin only, including the reads — a transcript is the most sensitive
-thing this server holds.
+`DELETE /v1/sessions/{id}`. **Your own meetings, or everybody's if you are an admin.**
+
+That a transcript is the most sensitive thing this server holds — both sides of somebody's
+interview, verbatim, with the text that was suggested to them mid-conversation — is now the
+argument *for* letting a `user` account read it: it is their interview, the desktop client exists
+to show it back to them, and the delete is how they remove it. What they must not reach is
+anybody else's, so every route takes the account and scopes to it:
+
+* the list filters on `user_id`; a non-admin asking for another account's is a 403 rather than
+  being quietly handed their own page back;
+* a meeting that is not yours is a **404**, not a 403 — the id is a uuid5 of a client-minted
+  session id, and confirming that one exists is already more than a stranger should learn;
+* the transcript and the delete are scoped **in SQL** (`list_turns`/`delete_meeting` take an
+  `owner_id`) rather than checked after a second read: one predicate cannot be forgotten at one
+  call site out of four, and there is no window between "whose is this" and "give me it";
+* an admin sees the meetings nobody owns, which is every `client_cli` session.
 
 A *session* here is a `Meeting`: one interview across however many WebSockets it took. The list
 is newest first and **keyset paginated** — hand back the `next_cursor` from the previous page, so

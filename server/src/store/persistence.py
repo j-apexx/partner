@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from typing import Protocol
 
 from store.control import NULL_CONTROL, ControlStore
@@ -101,8 +102,14 @@ class Persistence(Protocol):
         client: str | None = None,
         language: str | None = None,
         t0_epoch_ms: int | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> SessionRecorder:
-        """A recorder for one connection of one meeting. Never raises."""
+        """A recorder for one connection of one meeting. Never raises.
+
+        ``user_id`` is whose meeting this is, from the hello's optional token, and ``None`` for
+        an unauthenticated stream. It is recorded on the meeting rather than the connection:
+        a reconnect is the same meeting and cannot change hands.
+        """
 
     async def purge_meeting(self, meeting_id) -> None:
         """Drop the live (Redis) copy of a meeting the admin API has just deleted.
@@ -190,6 +197,7 @@ class NullPersistence:
         client: str | None = None,
         language: str | None = None,
         t0_epoch_ms: int | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> SessionRecorder:
         return NULL_RECORDER
 

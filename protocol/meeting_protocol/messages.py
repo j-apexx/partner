@@ -19,6 +19,24 @@ class Hello(TypedDict):
     language: NotRequired[str | None]
     t0_epoch_ms: NotRequired[int]
     client: NotRequired[str]
+    #: A bearer token from ``POST /v1/auth/login`` or ``/signup``, which names the account this
+    #: meeting belongs to.
+    #:
+    #: Optional, and what it buys is attribution rather than access: the meeting is recorded
+    #: against that account, so the desktop client can list the sessions that are *yours* and
+    #: delete them. A stream without one is transcribed and recorded exactly as before, just
+    #: owned by nobody -- which is what ``client_cli`` does and will keep doing.
+    #:
+    #: In the hello rather than a header or a query parameter, because the one client that has
+    #: a token is a browser-grade WebSocket: it cannot set headers, and a token in a URL ends
+    #: up in access logs.
+    #:
+    #: A token the server *rejects* closes the socket (``bad_token``): a client that thought it
+    #: was signed in and silently was not would show an empty session list and no way to tell
+    #: why. A token it cannot *check*, because its database is unreachable, degrades to
+    #: anonymous instead -- transcription is local, and a live interview must not be lost to a
+    #: store being down.
+    token: NotRequired[str]
 
 
 class Flush(TypedDict):

@@ -1112,6 +1112,99 @@ async def test_meetings_are_listed_newest_first_with_their_counts():
         await engine.dispose()
 
 
+async def test_a_meeting_is_attributed_to_the_account_that_streamed_it():
+    """And keeps that owner across a reconnect, whoever reconnects.
+
+    The insert does nothing on a reconnect (the primary key is derived), so adoption is a
+    separate UPDATE -- which is also what must *not* fire for a second account. An interview
+    cannot change hands halfway through.
+    """
+    config = settings()
+    sid = session_id()
+    engine, control = await _control(config)
+    db = Database(create_engine(config))
+    try:
+        owner = await _a_user(control)
+        other = await _a_user(control)
+        meeting_id, _, _ = await db.open_meeting(
+            session_id=sid,
+            sources=[0, 1],
+            client="desktop",
+            language="en",
+            t0_epoch_ms=None,
+            user_id=owner.id,
+        )
+        # A reconnect under a different token: a new connection on the same meeting, which
+        # keeps the owner it started with.
+        await db.open_meeting(
+            session_id=sid,
+            sources=[0, 1],
+            client="desktop",
+            language="en",
+            t0_epoch_ms=None,
+            user_id=other.id,
+        )
+        detail = await control.get_meeting(meeting_id)
+        assert detail is not None
+        assert detail.meeting.user_id == owner.id
+        assert detail.meeting.user_email == owner.email
+        assert len(detail.connections) == 2
+
+        # An unauthenticated meeting, which an owner can later adopt -- the client signed in
+        # between two connections of the same session.
+        adopted = session_id()
+        later_id, _, _ = await db.open_meeting(
+            session_id=adopted, sources=[0], client="cli", language="en", t0_epoch_ms=None
+        )
+        assert (await control.get_meeting(later_id)).meeting.user_id is None
+        await db.open_meeting(
+            session_id=adopted,
+            sources=[0],
+            client="desktop",
+            language="en",
+            t0_epoch_ms=None,
+            user_id=other.id,
+        )
+        assert (await control.get_meeting(later_id)).meeting.user_id == other.id
+
+        # And the list scopes to the owner, which is what the client's session list is.
+        mine = await control.list_meetings(limit=10, user_id=owner.id)
+        assert [row.id for row in mine] == [meeting_id]
+    finally:
+        await db.close()
+        await engine.dispose()
+
+
+async def test_a_transcript_and_a_delete_are_scoped_to_the_owner_in_sql():
+    config = settings()
+    engine, control = await _control(config)
+    persistence = StorePersistence(config)
+    await persistence.start()
+    try:
+        owner = await _a_user(control)
+        stranger = await _a_user(control)
+        sid = session_id()
+        recorder = await persistence.open_session(
+            session_id=sid, sources=[0, 1], client="desktop", language="en", user_id=owner.id
+        )
+        await recorder.append_final(
+            source=1, text="how would you lay out VPCs?", start=0.0, end=1.0, seq=0, reason="s"
+        )
+        await recorder.close("bye")
+        meeting_id = meeting_id_for(sid)
+
+        assert await control.list_turns(meeting_id, limit=10, owner_id=owner.id)
+        # Somebody else's transcript is an empty page, and their delete does nothing.
+        assert await control.list_turns(meeting_id, limit=10, owner_id=stranger.id) == []
+        assert await control.delete_meeting(meeting_id, owner_id=stranger.id) is False
+        assert await control.get_meeting(meeting_id) is not None
+        assert await control.delete_meeting(meeting_id, owner_id=owner.id) is True
+        assert await control.get_meeting(meeting_id) is None
+    finally:
+        await persistence.shutdown()
+        await engine.dispose()
+
+
 async def test_the_keyset_cursor_walks_the_whole_list_once():
     config = settings()
     engine, control = await _control(config)

@@ -5,13 +5,26 @@ however many WebSockets it took. That distinction is the whole reason this API i
 wrapper over one table -- a reconnect is a new ``Connection`` with its per-source ``seq``
 restarting at 0, and the thing a human means by "the session" spans all of them.
 
-Admin only, including the reads, and for a stronger reason than the users API: a transcript is
-the most sensitive thing this server holds. It is a verbatim recording of both sides of somebody's
-interview, and an `Ask` carries the text that was suggested to them mid-conversation.
+**Your own meetings, or anybody's if you are an admin.** A transcript is the most sensitive thing
+this server holds -- a verbatim recording of both sides of somebody's interview, with an `Ask`
+carrying the text that was suggested to them mid-conversation -- and that is now the argument for
+letting a `user` account read it rather than against: it is *their* interview, the desktop client
+exists to show it back to them, and the one thing they must not reach is somebody else's.
+
+So every route here takes the account and scopes to it. The scoping is a filter in SQL, not a
+check after the fact (``list_turns``/``delete_meeting`` take an ``owner_id``), because a predicate
+in the query cannot be forgotten at one call site out of four, and because "whose is this" and
+"give me it" as two statements is a window where the answer can change. A meeting belonging to
+someone else is a 404 and not a 403: the id is a uuid5 of a client-minted session id, and
+confirming one exists is itself more than a stranger should learn.
+
+Attribution comes from the token in the stream hello (``routes/stream.py``). A meeting recorded
+without one -- every ``client_cli`` session -- belongs to nobody and is visible only to an admin.
 
 Three reads and one delete. Nothing writes a meeting here: meetings are written by the audio
-path, and an admin API that could edit a transcript would make the record worth less than no
-record at all.
+path, and an API that could edit a transcript would make the record worth less than no record at
+all. A delete is offered to the owner as well as to an admin, because "remove the recording of my
+interview" is exactly the request this data should be able to satisfy.
 
 **Ordering is ``turn_no``.** Not a timestamp -- see ``store/models.py``: the two sources have
 independent sample timelines, both restart at 0 when a device is reopened, and ``source_restart``
@@ -38,7 +51,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
 
-from auth import AdminDep, ControlDep, error
+from auth import Account, AccountDep, ControlDep, error
 from meeting_protocol import SOURCE_LABELS
 from store.control import AskRow, ConnectionRow, MeetingRow, StageRow, TurnRow
 
@@ -54,19 +67,40 @@ TURN_PAGE = 500
 TURN_PAGE_MAX = 2000
 
 
+def _scope(account: Account) -> uuid.UUID | None:
+    """The owner filter for this account: itself, or ``None`` for an admin, which means no filter.
+
+    One function so the four routes below cannot disagree about who sees what -- and so the
+    answer to "what does an admin see" is written down once: everything, including the meetings
+    that belong to nobody because the client that recorded them did not sign in.
+    """
+    return None if account.is_admin else account.id
+
+
 @router.get("")
 async def list_sessions(
     control: ControlDep,
-    admin: AdminDep,
+    account: AccountDep,
     limit: Annotated[int, Query(ge=1, le=SESSION_PAGE_MAX)] = SESSION_PAGE,
     #: Opaque to the caller: hand back whatever `next_cursor` said. Keyset rather than an
     #: offset, so a meeting starting mid-page cannot shift the rows and hide one.
     cursor: str | None = None,
     user_id: uuid.UUID | None = None,
 ) -> dict:
-    """Meetings newest first, one page at a time."""
+    """Meetings newest first, one page at a time.
+
+    Yours, unless you are an admin -- in which case ``user_id`` filters to one account's, which
+    is what the dashboard's per-user view uses. A non-admin asking for somebody else's gets a
+    403 rather than their own page back: silently answering a different question than the one
+    asked is how a client ends up displaying the wrong thing confidently.
+    """
+    scope = _scope(account)
+    if scope is not None and user_id not in (None, scope):
+        raise error(403, "forbidden", "only an admin can list another account's sessions")
     rows = await control.list_meetings(
-        limit=limit, before=_parse_cursor(cursor) if cursor else None, user_id=user_id
+        limit=limit,
+        before=_parse_cursor(cursor) if cursor else None,
+        user_id=scope or user_id,
     )
     return {
         "sessions": [session_json(row) for row in rows],
@@ -77,14 +111,19 @@ async def list_sessions(
 
 
 @router.get("/{meeting_id}")
-async def get_session(meeting_id: uuid.UUID, control: ControlDep, admin: AdminDep) -> dict:
+async def get_session(meeting_id: uuid.UUID, control: ControlDep, account: AccountDep) -> dict:
     """One meeting with its connections and its asks, but not its transcript.
 
     The transcript is a separate, paged read below: a long meeting is thousands of turns and
     this response is what the page renders its header from.
+
+    Scoped after the read rather than in it, unlike the two below: the row already carries
+    ``user_id``, so a second query to learn whose it is would be a round trip to answer a
+    question we have the answer to.
     """
     detail = await control.get_meeting(meeting_id)
-    if detail is None:
+    scope = _scope(account)
+    if detail is None or (scope is not None and detail.meeting.user_id != scope):
         raise error(404, "unknown_session", "no session with that id")
     return {
         "session": session_json(detail.meeting),
@@ -97,7 +136,7 @@ async def get_session(meeting_id: uuid.UUID, control: ControlDep, admin: AdminDe
 async def get_transcript(
     meeting_id: uuid.UUID,
     control: ControlDep,
-    admin: AdminDep,
+    account: AccountDep,
     limit: Annotated[int, Query(ge=1, le=TURN_PAGE_MAX)] = TURN_PAGE,
     after_turn_no: int | None = None,
 ) -> dict:
@@ -110,9 +149,12 @@ async def get_transcript(
 
     An unknown meeting is an empty page rather than a 404. There is nothing to distinguish it
     from a meeting whose turns were all evicted before a flush, and the detail route above is
-    where a page that cares has already asked.
+    where a page that cares has already asked. Somebody else's meeting is the same empty page,
+    for the same reason it is a 404 above: it tells a stranger nothing.
     """
-    turns = await control.list_turns(meeting_id, limit=limit, after_turn_no=after_turn_no)
+    turns = await control.list_turns(
+        meeting_id, limit=limit, after_turn_no=after_turn_no, owner_id=_scope(account)
+    )
     return {
         "turns": [turn_json(turn) for turn in turns],
         "next_after_turn_no": turns[-1].turn_no if len(turns) == limit else None,
@@ -121,15 +163,20 @@ async def get_transcript(
 
 @router.delete("/{meeting_id}", status_code=204, response_class=Response)
 async def delete_session(
-    meeting_id: uuid.UUID, request: Request, control: ControlDep, admin: AdminDep
+    meeting_id: uuid.UUID, request: Request, control: ControlDep, account: AccountDep
 ) -> Response:
-    """Delete a meeting, its transcript, and every ask that was answered from it."""
-    if not await control.delete_meeting(meeting_id):
+    """Delete a meeting, its transcript, and every ask that was answered from it.
+
+    Yours, or anybody's if you are an admin. Somebody else's is the 404 a missing one gets --
+    the delete itself is the ownership check, in one statement, so there is no moment between
+    deciding and deleting.
+    """
+    if not await control.delete_meeting(meeting_id, owner_id=_scope(account)):
         raise error(404, "unknown_session", "no session with that id")
     # After the durable delete, and never before: a purged Redis stream with a failed Postgres
     # delete behind it would leave a meeting whose transcript resumes from nothing.
     await request.app.state.persistence.purge_meeting(meeting_id)
-    logger.info("deleted session %s by %s", meeting_id, admin.email)
+    logger.info("deleted session %s by %s", meeting_id, account.email)
     return Response(status_code=204)
 
 

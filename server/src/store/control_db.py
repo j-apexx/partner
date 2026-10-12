@@ -363,7 +363,12 @@ class PostgresControlStore:
         )
 
     async def list_turns(
-        self, meeting_id: uuid.UUID, *, limit: int, after_turn_no: int | None = None
+        self,
+        meeting_id: uuid.UUID,
+        *,
+        limit: int,
+        after_turn_no: int | None = None,
+        owner_id: uuid.UUID | None = None,
     ) -> list[TurnRow]:
         statement = (
             select(TranscriptTurn)
@@ -375,6 +380,15 @@ class PostgresControlStore:
         )
         if after_turn_no is not None:
             statement = statement.where(TranscriptTurn.turn_no > after_turn_no)
+        if owner_id is not None:
+            # An EXISTS rather than a join: the page is still driven by the `transcript_turns`
+            # primary key, with one indexed lookup of the meeting bolted on, so scoping the
+            # read costs nothing per row.
+            statement = statement.where(
+                select(Meeting.id)
+                .where(Meeting.id == meeting_id, Meeting.user_id == owner_id)
+                .exists()
+            )
         async with self._session() as session:
             turns = (await session.scalars(statement)).all()
         return [
@@ -390,9 +404,14 @@ class PostgresControlStore:
             for turn in turns
         ]
 
-    async def delete_meeting(self, meeting_id: uuid.UUID) -> bool:
+    async def delete_meeting(
+        self, meeting_id: uuid.UUID, *, owner_id: uuid.UUID | None = None
+    ) -> bool:
+        statement = delete(Meeting).where(Meeting.id == meeting_id)
+        if owner_id is not None:
+            statement = statement.where(Meeting.user_id == owner_id)
         async with self._session() as session, session.begin():
-            result = await session.execute(delete(Meeting).where(Meeting.id == meeting_id))
+            result = await session.execute(statement)
             return bool(result.rowcount)
 
 

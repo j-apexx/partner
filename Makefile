@@ -41,11 +41,15 @@ DASHBOARD_HOST ?= 0.0.0.0
 
 UV := uv
 NPM := npm --prefix dashboard
+# The desktop client is a third npm project, and the one that needs a newer Node than the
+# dashboard: electron-vite wants >= 20.19. `make run-client` says so rather than failing inside
+# a bundler.
+CLIENT_NPM := npm --prefix client
 SERVER_ARGS := --port $(PORT) $(if $(HOST),--host $(HOST),)
 
 .DEFAULT_GOAL := help
-.PHONY: help install run-server run-backend run-frontend serve build migrate adduser \
-        test test-integration lint format clean
+.PHONY: help install run-server run-backend run-frontend run-client serve build package-client \
+        migrate adduser test test-integration test-wire lint format clean
 
 help: ## Show this help
 	@echo "meeting-support"
@@ -60,7 +64,7 @@ help: ## Show this help
 	  echo "        cp server/.env.example $(ENV_FILE) and set MS_DATABASE_URL."; \
 	fi
 
-install: dashboard/node_modules ## Install every dependency (Python workspace + dashboard)
+install: dashboard/node_modules client/node_modules ## Install every dependency (Python, dashboard, client)
 	$(UV) sync --all-packages
 
 # ------------------------------------------------------------------ running
@@ -124,6 +128,11 @@ run-frontend: dashboard/node_modules ## Run just the dashboard dev server
 	MS_SERVER=http://127.0.0.1:$(PORT) \
 	  $(NPM) run dev -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT)
 
+run-client: client/node_modules ## Run the desktop client (Electron) against the API
+	@# No MS_SERVER here, unlike the dashboard: the client has the server URL on its sign-in
+	@# screen and remembers it, because it is installed on a laptop that is not this box.
+	$(CLIENT_NPM) run dev
+
 serve: build ## Run the API serving the built dashboard from / (one process, one origin)
 	@echo "  http://127.0.0.1:$(PORT)  -- dashboard and API on the same origin"
 	MS_DASHBOARD_DIR=dashboard/dist \
@@ -146,13 +155,21 @@ adduser: ## Create the first admin: make adduser EMAIL=you@example.com [NAME=You
 build: dashboard/node_modules ## Build the dashboard into dashboard/dist
 	$(NPM) run build
 
-test: dashboard/node_modules ## Run every test suite
+package-client: client/node_modules ## Build the client as one portable .exe for Windows
+	@# Cross-builds from any host -- electron-builder ships a native makensis -- but only a
+	@# Windows host can sign the result. The script says so, and says what SmartScreen does
+	@# about an unsigned exe. ~95 MB in client/dist.
+	$(CLIENT_NPM) run package:portable
+
+test: dashboard/node_modules client/node_modules ## Run every test suite
 	@# One project at a time: both apps have a src/ on sys.path and a main.py and config.py in
 	@# each, so a combined run would import the wrong one.
 	$(UV) run --directory protocol pytest -q
 	$(UV) run --directory server pytest -q
 	$(UV) run --directory client_cli pytest -q
 	$(NPM) run typecheck
+	$(CLIENT_NPM) run typecheck
+	$(CLIENT_NPM) run test
 
 test-integration: ## Run the store and admin-API tests that need a real Postgres and Redis
 	@test -n "$$MS_TEST_DATABASE_URL" -a -n "$$MS_TEST_REDIS_URL" || { \
@@ -162,16 +179,25 @@ test-integration: ## Run the store and admin-API tests that need a real Postgres
 	  exit 2; }
 	$(UV) run --directory server pytest tests/test_store_integration.py -q
 
-lint: dashboard/node_modules ## Lint and typecheck everything, changing nothing
+test-wire: client/node_modules ## Drive a real session against a running server, with no window
+	@# What no unit test can tell you: that this server accepted the hello, recognised the frame
+	@# header, transcribed the audio, answered the ask and attributed the meeting to the account
+	@# that streamed it. Needs `make run-backend` (or run-server) up, and a WAV to replay:
+	@#   make test-wire WAV=/path/to/16k-mono.wav
+	cd client && node scripts/wire-test.mjs --server http://127.0.0.1:$(PORT) \
+	  $(if $(WAV),--wav '$(WAV)',)
+
+lint: dashboard/node_modules client/node_modules ## Lint and typecheck everything, changing nothing
 	$(UV) run ruff check .
 	$(UV) run ruff format --check .
 	$(NPM) run typecheck
+	$(CLIENT_NPM) run typecheck
 
 format: ## Reformat the Python
 	$(UV) run ruff format .
 
-clean: ## Remove the built dashboard and the Python caches
-	rm -rf dashboard/dist
+clean: ## Remove the built dashboard and client, and the Python caches
+	rm -rf dashboard/dist client/out
 	find . -name __pycache__ -type d -prune -not -path './.venv/*' -exec rm -rf {} +
 	rm -rf server/.pytest_cache .ruff_cache
 
@@ -183,4 +209,10 @@ clean: ## Remove the built dashboard and the Python caches
 
 dashboard/node_modules: dashboard/package-lock.json dashboard/package.json
 	$(NPM) install
+	@touch $@
+
+client/node_modules: client/package-lock.json client/package.json
+	@# Electron's own download is ~100 MB, so this is the slow one, and it is also the one with
+	@# a Node floor: electron-vite needs >= 20.19, while the dashboard is happy on 18.
+	$(CLIENT_NPM) install
 	@touch $@

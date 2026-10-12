@@ -35,6 +35,12 @@ async def healthz(request: Request) -> JSONResponse:
         # somebody's provider accounts, and this endpoint is unauthenticated. `null` means no
         # keys are configured at all, the same convention as `answers` above.
         "answer_keys": run.key_counts() or None,
+        # Whether `POST /v1/auth/signup` works. Here because the desktop client needs it before
+        # it has an account to authenticate with -- so it cannot be behind a token -- and a
+        # sign-up tab that 403s on submit is worse than one that is not offered. A boolean
+        # rather than the null-means-unconfigured convention above: this one is a setting with
+        # two states, not a capability that may be missing.
+        "signup": state.settings.signup_enabled,
         # Cached by the persistence layer, never measured here: /healthz is polled, and a
         # blackholed Redis must not hang it. `null` means "not configured on this server",
         # the same convention as `captions` and `answers` above.

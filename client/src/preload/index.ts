@@ -1,0 +1,98 @@
+/**
+ * The bridge. Everything the renderer can do that a web page could not.
+ *
+ * A fixed list of functions rather than a generic `invoke(channel, ...)`: the point of context
+ * isolation is that the web context cannot name a channel the main process did not mean to
+ * expose, and a pass-through would hand that back.
+ *
+ * Errors cross as envelopes (see `handle` in `src/main/index.ts`) and are thrown here as
+ * `ApiError`, so a page can branch on `error.code` -- `duplicate_email`, `signup_disabled`,
+ * `unreachable` -- exactly as the dashboard's pages do on the same codes.
+ */
+
+import { contextBridge, ipcRenderer } from 'electron'
+
+import type {
+  Account,
+  ApiErrorShape,
+  ClientSettings,
+  Health,
+  SessionConfig,
+  SessionsPage,
+  StartSessionOptions,
+} from '@shared/types'
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly retryAfterS?: number
+
+  constructor(shape: ApiErrorShape) {
+    super(shape.message)
+    this.name = 'ApiError'
+    this.status = shape.status
+    this.code = shape.code
+    this.retryAfterS = shape.retryAfterS
+  }
+}
+
+type Envelope<T> = { ok: true; value: T } | { ok: false; error: ApiErrorShape }
+
+async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
+  const result = (await ipcRenderer.invoke(channel, ...args)) as Envelope<T>
+  if (!result.ok) throw new ApiError(result.error)
+  return result.value
+}
+
+/** `on(...)` returns its own unsubscribe, which is what a React effect needs back. */
+function on(channel: string, listener: (payload?: unknown) => void): () => void {
+  const wrapped = (_event: unknown, payload?: unknown) => listener(payload)
+  ipcRenderer.on(channel, wrapped as never)
+  return () => ipcRenderer.removeListener(channel, wrapped as never)
+}
+
+const bridge = {
+  health: () => invoke<Health>('ms:health'),
+
+  auth: {
+    signIn: (email: string, password: string) => invoke<Account>('ms:auth:signIn', email, password),
+    signUp: (email: string, name: string, password: string) =>
+      invoke<Account>('ms:auth:signUp', email, name, password),
+    signOut: () => invoke<void>('ms:auth:signOut'),
+    /** Whoever this install is signed in as, from the stored (unexpired) token. */
+    current: () => invoke<Account | null>('ms:auth:session'),
+  },
+
+  settings: {
+    get: () => invoke<ClientSettings>('ms:settings:get'),
+    save: (patch: Partial<ClientSettings>) => invoke<ClientSettings>('ms:settings:save', patch),
+  },
+
+  sessions: {
+    list: (cursor?: string | null) => invoke<SessionsPage>('ms:sessions:list', cursor ?? null),
+    remove: (id: string) => invoke<void>('ms:sessions:delete', id),
+  },
+
+  session: {
+    start: (options: StartSessionOptions) => invoke<void>('ms:session:start', options),
+    end: () => invoke<void>('ms:session:end'),
+    config: () => invoke<SessionConfig>('ms:session:config'),
+  },
+
+  dev: {
+    readWav: (path: string) => invoke<ArrayBuffer>('ms:dev:readWav', path),
+    pickWav: () => invoke<string | null>('ms:dev:pickWav'),
+  },
+
+  /** The global shortcut fired. The overlay's only inbound event that matters. */
+  onAsk: (listener: () => void) => on('ms:event:ask', listener),
+  /** A 401 anywhere: the stored session is already gone by the time this arrives. */
+  onSignedOut: (listener: () => void) => on('ms:event:signedOut', listener),
+  /** `{accelerator, registered}` -- sent only when the registration failed. */
+  onShortcut: (listener: (payload: { accelerator: string; registered: boolean }) => void) =>
+    on('ms:event:shortcut', (payload) => listener(payload as { accelerator: string; registered: boolean })),
+}
+
+export type MsBridge = typeof bridge
+
+contextBridge.exposeInMainWorld('ms', bridge)

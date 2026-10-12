@@ -312,6 +312,9 @@ class FakePersistence:
         self.control = control if control is not None else NULL_CONTROL
         self.started = False
         self.purged: list[uuid.UUID] = []
+        #: The kwargs of the last `open_session`, or None if no meeting was ever opened --
+        #: which is itself an assertion a refused hello needs to be able to make.
+        self.opened: dict | None = None
 
     async def start(self) -> None:
         self.started = True
@@ -378,11 +381,16 @@ def fake_meeting(
     turn_count: int = 2,
     ended: bool = True,
     asks: int = 1,
+    owner: Account | uuid.UUID | None = None,
 ) -> MeetingDetail:
     """One meeting with a connection and, by default, one two-stage ask.
 
     ``minutes`` offsets ``started_at`` from :data:`FAKE_EPOCH`, which is how the ordering and
     pagination tests build a sequence without touching the clock.
+
+    ``owner`` is the account the stream was signed in as -- an ``Account`` or a bare id -- and
+    ``None`` means a meeting nobody owns, which is what an unauthenticated client (every
+    ``client_cli`` session) records and what only an admin can see.
     """
     meeting_id = meeting_id or uuid.uuid4()
     started = FAKE_EPOCH + timedelta(minutes=minutes)
@@ -403,8 +411,8 @@ def fake_meeting(
         meeting=MeetingRow(
             id=meeting_id,
             client_session_id=f"session-{minutes}",
-            user_id=None,
-            user_email=None,
+            user_id=owner.id if isinstance(owner, Account) else owner,
+            user_email=owner.email if isinstance(owner, Account) else None,
             started_at=started,
             ended_at=connection.ended_at,
             turn_count=turn_count,
@@ -682,15 +690,23 @@ class FakeControlStore:
     async def get_meeting(self, meeting_id):
         return self.meetings.get(meeting_id)
 
-    async def list_turns(self, meeting_id, *, limit, after_turn_no=None):
+    async def list_turns(self, meeting_id, *, limit, after_turn_no=None, owner_id=None):
+        if owner_id is not None and not self._owns(meeting_id, owner_id):
+            return []
         turns = sorted(self.turns.get(meeting_id, ()), key=lambda turn: turn.turn_no)
         if after_turn_no is not None:
             turns = [turn for turn in turns if turn.turn_no > after_turn_no]
         return turns[:limit]
 
-    async def delete_meeting(self, meeting_id):
+    async def delete_meeting(self, meeting_id, *, owner_id=None):
+        if owner_id is not None and not self._owns(meeting_id, owner_id):
+            return False
         self.turns.pop(meeting_id, None)
         return self.meetings.pop(meeting_id, None) is not None
+
+    def _owns(self, meeting_id, owner_id) -> bool:
+        detail = self.meetings.get(meeting_id)
+        return detail is not None and detail.meeting.user_id == owner_id
 
 
 class BoomRecorder(FakeRecorder):

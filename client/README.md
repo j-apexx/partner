@@ -1,0 +1,166 @@
+# client
+
+The desktop client: Electron + React + TypeScript + Tailwind. Three screens.
+
+```
+sign in / sign up  ->  dashboard  ->  session overlay
+                       your sessions
+                       system prompt
+                       [Start session]
+```
+
+Starting a session **closes the other windows** and leaves one small frameless panel on top of
+your meeting. That panel shows the streaming answers and nothing else -- no transcript. The
+transcript is for the model: reading it costs exactly the attention that is supposed to be on
+the other person, and it pushes the answer you are trying to read aloud off the screen.
+
+`client_cli/` is unchanged and still the right tool for development and for a headless box. The
+differences that matter:
+
+| | `client_cli` | this |
+| - | - | - |
+| needs | Python, a terminal, 66 MB of site-packages | an installed app |
+| accounts | none | sign in / sign up; sessions are **yours** |
+| system prompt | a constant you edit in `config.py` | a field on the dashboard |
+| on screen | transcript, captions, answers | answers |
+| asking | `?` in the focused terminal | a global shortcut, from inside your meeting app |
+
+## Running it
+
+Needs **Node >= 20.19** (electron-vite's floor; the dashboard is happy on 18).
+
+```bash
+npm install          # ~100 MB: Electron's own binary
+npm run dev          # the app, with hot reload
+npm run typecheck
+npm run test         # vitest, over src/shared
+npm run build        # out/{main,preload,renderer}
+npm run package:portable   # one portable .exe for Windows -- see below
+npm run package      # electron-builder's default target for the host platform
+```
+
+Or `make run-client` from the repository root, which is the same thing with the dependencies
+checked first. The server URL is typed on the sign-in screen and remembered -- there is no
+`MS_SERVER` here, because this app is installed on a laptop that is not the server's box.
+
+## Shipping it: one portable .exe
+
+```bash
+npm run package:portable       # -> dist/meeting-support-<version>-portable.exe, ~95 MB
+```
+
+`scripts/build-portable.mjs`: typecheck, bundle, then electron-builder's `portable` target —
+**a single self-extracting exe**, no installer, no UAC prompt, no uninstall entry. Copy it to a
+USB stick and run it. That shape is chosen for the person who needs it: somebody about to sit an
+interview on a laptop they may not administer, under time pressure.
+
+What it still writes, because it has to, is `%APPDATA%\meeting-support\client.json` — the server
+URL, the system prompt and the bearer token, the last of which goes through DPAPI (see
+`src/main/store.ts`). *Portable* here means no install, not no trace: sign out before handing
+the machine back, which revokes the token server-side rather than merely forgetting it.
+
+Two things to know before giving the file to somebody else:
+
+* **It cross-builds, but it cannot be signed off Windows.** electron-builder ships a native
+  `makensis`, so the exe above was in fact built on headless Linux. Authenticode signing is the
+  part that needs Windows (or `osslsigncode` and a certificate), and an unsigned exe gets a
+  "Windows protected your PC — unknown publisher" dialog from SmartScreen. The script says so
+  on every non-Windows build rather than letting it be discovered by whoever double-clicks it.
+* **There is no icon and no publisher yet.** electron-builder logs `default Electron icon is
+  used` and `author is missed in package.json`; drop a 256×256 `build/icon.ico` in and set
+  `author` when this is something you hand out rather than something you run.
+
+The packaged app is six files — `out/{main,preload,renderer}` and a `package.json` — because
+React is a devDependency (the renderer bundle already contains it) and `!out/**/*.map` keeps the
+1.1 MB renderer sourcemap out of the exe while leaving it in `out/` for local debugging.
+`--skip-build` repackages what is already there; `--max-compression` is measured at 0.4% off 95
+MB, since almost all of that is Electron's own binaries.
+
+## How it is put together
+
+```
+src/
+├── shared/     no Electron, no DOM. Imported by all three sides, and unit-tested.
+│   ├── protocol.ts    the 8-byte frame header, and the JSON message types
+│   ├── transcript.ts  a port of client_cli/src/transcript.py
+│   ├── answers.ts     the two-stage answer state machine and its labels
+│   └── prompt.ts      the system prompt a new install starts with
+├── main/       the Node side: windows, IPC, HTTP, the store, the global shortcut
+├── preload/    one `contextBridge` surface, five groups of functions
+└── renderer/   React: three pages, the audio pipeline, the WebSocket
+```
+
+Three decisions are worth knowing before reading it.
+
+**HTTP goes through the main process; the WebSocket does not.** A `fetch` from the renderer
+would be cross-origin -- this app is loaded from a dev server or `file://`, not served by the API
+-- so it would need CORS middleware on a server that deliberately has none (see
+`dashboard/src/api/client.ts` for why that server is same-origin only). Node's `fetch` in the
+main process has no such check, and the bearer token then never enters the web context. A
+WebSocket is exempt from CORS, so the audio path needs nothing and stays where the audio is.
+
+**The protocol exists twice in this repository, and that is the cost of a third language.**
+`protocol/` is an installed Python package precisely so the two Python sides cannot drift; a
+TypeScript renderer cannot import it. `src/shared/protocol.ts` is the copy, and
+`protocol.test.ts` pins the same bytes `protocol/tests/test_frames.py` pins, so a change to the
+header breaks two test suites rather than one client at runtime.
+
+**The window layout is the feature.** The overlay is `frame: false`, always on top at the
+`floating` level, parked top-right, dragged by its header. A normal window would sit behind
+Teams the moment you clicked back into it, which is every moment that matters.
+
+## Audio
+
+```
+getUserMedia({ audio })               -> source 0 (mic)      "You:"
+getDisplayMedia({ audio: 'loopback' }) -> source 1 (speaker)  "They:"
+        |
+   AudioContext({ sampleRate: 16000 })   the browser's own resampler
+        |
+   AudioWorklet: downmix to mono, float32 -> int16, 20 ms frames
+        |
+   one WebSocket: 8-byte header + PCM, both sources, tagged
+```
+
+The context runs at 16 kHz, so the resampling is the browser's rather than the hand-written
+polyphase filter in `client_cli/src/audio/resample.py`. That is the single biggest reason this
+capture layer is a tenth of the size.
+
+**Meeting audio is a Windows capability.** `audio: 'loopback'` is answered by the main process
+(`serveLoopbackAudio`) and is the system output -- the same thing WASAPI loopback gives the CLI.
+Elsewhere the request succeeds with no audio track, and the client degrades to mic-only and says
+so in the status line, exactly as the server degrades when a caption model is missing. Echo
+cancellation is left **on** for the microphone: on laptop speakers your mic also hears the other
+participants, and removing that at the source beats suppressing it server-side afterwards.
+
+### Replaying a WAV instead
+
+The GUI equivalent of `--wav-mic/--wav-speaker`, and the only way to exercise this app on a
+machine with no microphone and no loopback -- a CI box, or the headless host it was written on.
+`npm run dev` shows a file picker for it under the system prompt. It plays through an
+`AudioBufferSourceNode`, so the frames arrive at the same cadence a device produces them and the
+server's VAD sees silences of real length; the file must be 16-bit PCM (any rate, any channel
+count).
+
+### Or with no window at all
+
+```bash
+make run-backend                                   # the API
+make test-wire WAV=/path/to/16k-mono-16bit.wav     # scripts/wire-test.mjs
+```
+
+That signs up, opens `/v1/stream` with the token in the hello, replays the WAV through this
+app's own `encodeAudioFrame`, asks, and checks that the answer arrives, that the meeting is in
+*that* account's session list, that another account can see neither it nor its transcript, and
+that a stale token closes the socket. It is the check that no unit test can make, and it needs
+no display.
+
+## What the server needs to be
+
+* **An account.** `POST /v1/auth/signup` creates one, which is on unless the operator sets
+  `MS_SIGNUP_ENABLED=false`; the sign-up tab is hidden when `/healthz` says so. Otherwise an
+  admin makes you one on the dashboard.
+* **Postgres**, for the session list to exist at all. Without it the client still runs a session
+  perfectly well -- it simply is not recorded, and the list says so.
+* **A provider key**, for answers. Without one the status line reads `answers=off` and the
+  overlay says so on connect, rather than at the moment you needed it.

@@ -17,7 +17,7 @@ import pytest
 from conftest import FAKE_PASSWORD, FakeControlStore, FakePersistence, FakeTranscriber
 from fastapi.testclient import TestClient
 
-import routes.users
+import routes.fields
 from app import create_app
 from config import LlmSettings, Settings
 from store.control import NEEDS_MIGRATION, NULL_CONTROL, NullControlStore
@@ -145,13 +145,13 @@ def test_hashing_happens_off_the_event_loop(monkeypatch):
     """argon2 is 50-100ms of CPU by design, in a process that is also transcribing audio in
     real time. The same assertion `test_auth.py` makes about the login path."""
     threads: list[str] = []
-    real = routes.users.hash_password
+    real = routes.fields.hash_password
 
     def spy(password: str) -> str:
         threads.append(threading.current_thread().name)
         return real(password)
 
-    monkeypatch.setattr(routes.users, "hash_password", spy)
+    monkeypatch.setattr(routes.fields, "hash_password", spy)
     with make_client(FakeControlStore()) as client:
         assert (
             client.post("/v1/users", json=NEW_USER, headers=headers_for(client)).status_code == 201

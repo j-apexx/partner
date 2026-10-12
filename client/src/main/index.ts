@@ -1,0 +1,280 @@
+/**
+ * The main process: windows, IPC, the global ask shortcut, and the loopback permission.
+ *
+ * Everything privileged lives here. The renderer gets five groups of functions over
+ * `contextBridge` (see `src/preload/index.ts`) and one thing it does for itself: the audio
+ * WebSocket, because that is where the audio is.
+ */
+
+import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+
+import { BrowserWindow, app, desktopCapturer, dialog, globalShortcut, ipcMain, session } from 'electron'
+
+import type {
+  Account,
+  ClientSettings,
+  Health,
+  SessionConfig,
+  SessionsPage,
+  StartSessionOptions,
+} from '@shared/types'
+
+import { ApiError, api, setBearer, setOrigin, setUnauthorizedHandler, streamUrlFor } from './api'
+import * as store from './store'
+import { broadcast, openMain, sessionWindow, toMain, toSession } from './windows'
+
+/** What `startSession` minted, or null between sessions. */
+let current: { sessionId: string; systemPrompt: string } | null = null
+
+// ---------------------------------------------------------------- IPC plumbing
+//
+// `ipcMain.handle` turns a rejection into an Error whose message has been rewritten ("Error
+// invoking remote method ..."), which would throw away the server's `{code, message}` -- the
+// thing every error screen in this app displays. So every handler answers with an envelope and
+// the preload turns it back into a typed error on the other side.
+
+type Envelope<T> = { ok: true; value: T } | { ok: false; error: { status: number; code: string; message: string; retryAfterS?: number } }
+
+function handle<T>(channel: string, handler: (...args: never[]) => Promise<T> | T): void {
+  ipcMain.handle(channel, async (_event, ...args): Promise<Envelope<T>> => {
+    try {
+      return { ok: true, value: await handler(...(args as never[])) }
+    } catch (cause) {
+      if (cause instanceof ApiError) return { ok: false, error: cause.toShape() }
+      const message = cause instanceof Error ? cause.message : String(cause)
+      return { ok: false, error: { status: 0, code: 'client_error', message } }
+    }
+  })
+}
+
+// ---------------------------------------------------------------- the API, as the renderer sees it
+
+function accountOf(response: { token: string; expires_at: string; user: Account }): Account {
+  store.setSession({ token: response.token, expiresAt: response.expires_at, user: response.user })
+  setBearer(response.token)
+  return response.user
+}
+
+function register(): void {
+  handle('ms:health', () => api<Health>('/healthz', { token: null, anonymous: true }))
+
+  handle('ms:auth:signIn', async (email: string, password: string) =>
+    accountOf(
+      await api('/v1/auth/login', {
+        method: 'POST',
+        body: { email, password },
+        token: null,
+        anonymous: true,
+      }),
+    ),
+  )
+
+  handle('ms:auth:signUp', async (email: string, name: string, password: string) =>
+    accountOf(
+      await api('/v1/auth/signup', {
+        method: 'POST',
+        body: { email, name, password },
+        token: null,
+        anonymous: true,
+      }),
+    ),
+  )
+
+  handle('ms:auth:signOut', async () => {
+    const stored = store.session()
+    // Cleared first, so a failing request cannot leave the UI signed in. Revoking server-side
+    // is the point of the button: this token stops working, rather than merely being forgotten.
+    store.setSession(null)
+    setBearer(null)
+    if (stored) {
+      await api('/v1/auth/logout', { method: 'POST', token: stored.token, anonymous: true }).catch(
+        () => undefined,
+      )
+    }
+  })
+
+  handle('ms:auth:session', () => store.session()?.user ?? null)
+
+  handle('ms:settings:get', () => store.settings())
+
+  handle('ms:settings:save', (patch: Partial<ClientSettings>) => {
+    const next = store.updateSettings(patch)
+    // The origin is read per request, so a server URL changed here applies to the next call --
+    // no restart, which matters because a wrong URL is the first thing a new install gets wrong.
+    setOrigin(next.serverUrl)
+    return next
+  })
+
+  handle('ms:sessions:list', (cursor?: string | null) => {
+    const query = new URLSearchParams({ limit: '50' })
+    if (cursor) query.set('cursor', cursor)
+    return api<SessionsPage>(`/v1/sessions?${query.toString()}`)
+  })
+
+  handle('ms:sessions:delete', (id: string) =>
+    api<void>(`/v1/sessions/${id}`, { method: 'DELETE' }),
+  )
+
+  handle('ms:session:start', (options: StartSessionOptions) => {
+    const settings = store.updateSettings({ systemPrompt: options.systemPrompt })
+    // Minted once per session and re-sent on every reconnect, which is what lets the server
+    // treat a dropped socket as the same meeting and keep the transcript behind it.
+    current = { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
+    toSession()
+    registerAskShortcut(settings.askShortcut)
+  })
+
+  handle('ms:session:end', () => {
+    current = null
+    globalShortcut.unregisterAll()
+    toMain()
+  })
+
+  handle('ms:session:config', (): SessionConfig => {
+    const settings = store.settings()
+    const signedIn = store.session()
+    // A window reloaded mid-session still gets a usable config: the session id is the one thing
+    // that must not be re-minted, so an absent `current` is a new session rather than a crash.
+    current ??= { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
+    return {
+      streamUrl: streamUrlFor(settings.serverUrl),
+      token: signedIn?.token ?? null,
+      sessionId: current.sessionId,
+      systemPrompt: current.systemPrompt,
+      askShortcut: settings.askShortcut,
+      // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
+      // between them. The server's own default is the same.
+      language: 'en',
+      captureMic: settings.captureMic,
+      captureSpeaker: settings.captureSpeaker,
+      wavMic: settings.wavMic,
+      wavSpeaker: settings.wavSpeaker,
+      wavMicDelayS: settings.wavMicDelayS,
+    }
+  })
+
+  // ---------------------------------------------------------------- dev: WAV replay
+  //
+  // The GUI equivalent of the CLI's `--wav-mic/--wav-speaker`, and the only way to exercise this
+  // client on a machine with no microphone and no loopback -- which includes every CI box and
+  // the headless Linux host this was written on. Reading the file is here because the renderer
+  // has no filesystem.
+
+  handle('ms:dev:readWav', async (path: string) => {
+    const bytes = await readFile(path)
+    // A copy into a plain ArrayBuffer: a Buffer is a view into a shared pool, and structured
+    // clone would carry the whole pool across.
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+  })
+
+  handle('ms:dev:pickWav', async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Pick a 16-bit PCM WAV to replay',
+      filters: [{ name: 'WAV', extensions: ['wav'] }],
+      properties: ['openFile'],
+    } as Electron.OpenDialogOptions)
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+}
+
+// ---------------------------------------------------------------- the ask shortcut
+
+/**
+ * The key that asks "what should I say?", registered globally.
+ *
+ * Global because of where the user's attention is: during the interview the focused window is
+ * Teams or Zoom, not this overlay, so a key handled by the renderer would never arrive. A
+ * registration can fail -- another app may own the combination -- and that is reported rather
+ * than thrown: the Ask button still works, and losing the session over a hotkey would be absurd.
+ */
+function registerAskShortcut(accelerator: string): void {
+  globalShortcut.unregisterAll()
+  let registered = false
+  try {
+    registered = globalShortcut.register(accelerator, () => {
+      sessionWindow()?.webContents.send('ms:event:ask')
+    })
+  } catch {
+    registered = false
+  }
+  if (!registered) {
+    broadcast('ms:event:shortcut', { accelerator, registered: false })
+  }
+}
+
+// ---------------------------------------------------------------- capture permissions
+
+/**
+ * Hand the renderer the meeting audio when it asks for a display-media stream.
+ *
+ * `audio: 'loopback'` is what makes this client possible without a virtual audio device: it is
+ * the system output, the same thing the CLI captures through WASAPI loopback. It is a **Windows**
+ * capability; elsewhere the request still succeeds and simply carries no audio track, and the
+ * renderer degrades to mic-only and says so in the status line.
+ *
+ * A video track is requested because `getDisplayMedia` requires one; the renderer stops it
+ * immediately. Nothing here captures the screen -- `desktopCapturer` is the only way to name a
+ * source for the audio to come from.
+ */
+function serveLoopbackAudio(): void {
+  session.defaultSession.setDisplayMediaRequestHandler(
+    (_request, callback) => {
+      desktopCapturer
+        .getSources({ types: ['screen'], fetchWindowIcons: false })
+        .then((sources) => {
+          const display = sources[0]
+          if (!display) {
+            // No screen to hang the request on (a headless box). An empty response is a clean
+            // refusal, which the renderer reads as "no meeting audio here".
+            callback({})
+            return
+          }
+          callback({ video: display, audio: 'loopback' })
+        })
+        .catch(() => callback({}))
+    },
+    // The system picker would ask the user which window to share, which is the wrong question:
+    // there is nothing to pick, the audio is the whole output.
+    { useSystemPicker: false },
+  )
+
+  // The microphone, for this app's own windows only.
+  session.defaultSession.setPermissionRequestHandler((_contents, permission, done) => {
+    done(permission === 'media')
+  })
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+app.whenReady().then(() => {
+  store.load()
+  const settings = store.settings()
+  setOrigin(settings.serverUrl)
+  setBearer(store.session()?.token ?? null)
+  // Any 401 ends the session: the server revokes tokens on logout, on a password change, on a
+  // demotion and when an account is deleted, so the request that discovers it has to act.
+  setUnauthorizedHandler(() => {
+    store.setSession(null)
+    setBearer(null)
+    broadcast('ms:event:signedOut')
+  })
+
+  register()
+  serveLoopbackAudio()
+  openMain()
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) openMain()
+  })
+})
+
+app.on('window-all-closed', () => {
+  // macOS keeps an app alive with no windows; everywhere else closing the last window is
+  // quitting, and an invisible process holding a global hotkey is the worst of both.
+  if (process.platform !== 'darwin') app.quit()
+})
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll()
+})

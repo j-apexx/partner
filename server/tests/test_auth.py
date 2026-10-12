@@ -1,4 +1,4 @@
-"""Login, tokens and the guards on the admin routes.
+"""Logging in, signing up, tokens, and the guards on the admin routes.
 
 Against the in-memory control store from `conftest`, so no Postgres. The argon2 hashing is
 real, because the two properties worth asserting -- that it happens off the event loop, and
@@ -15,6 +15,7 @@ from conftest import FAKE_PASSWORD, FakeControlStore, FakePersistence, FakeTrans
 from fastapi.testclient import TestClient
 
 import auth
+import routes.fields
 from app import create_app
 from auth import LoginThrottle, hash_token
 from config import LlmSettings, Settings
@@ -215,6 +216,91 @@ def test_the_token_ttl_comes_from_the_settings():
     with make_client(FakeControlStore(), auth_token_ttl_s=3600) as client:
         expires_at = datetime.fromisoformat(login(client).json()["expires_at"])
     assert timedelta(minutes=50) < expires_at - datetime.now(UTC) < timedelta(minutes=70)
+
+
+# ---------------------------------------------------------------- signing up
+
+NEW_ACCOUNT = {"email": "candidate@example.com", "name": "Candidate", "password": "a-long-enough-1"}
+
+
+def signup(client: TestClient, **changes):
+    return client.post("/v1/auth/signup", json={**NEW_ACCOUNT, **changes})
+
+
+def test_signup_creates_a_user_and_signs_it_in():
+    """One round trip, because being asked to log in with the password you just typed is the
+    first thing a new account could get wrong."""
+    control = FakeControlStore()
+    with make_client(control) as client:
+        body = signup(client).json()
+        assert body["user"]["role"] == "user"
+        assert body["user"]["email"] == "candidate@example.com"
+        # The token works, which is the part that makes it a sign-in rather than a 201.
+        me = client.get("/v1/auth/me", headers={"authorization": f"Bearer {body['token']}"})
+    assert me.status_code == 200
+    assert me.json()["email"] == "candidate@example.com"
+    # And the password really was stored, so the next launch can log in with it.
+    with make_client(control) as client:
+        again = login(client, email="candidate@example.com", password=NEW_ACCOUNT["password"])
+    assert again.status_code == 200
+
+
+def test_signup_cannot_mint_an_admin():
+    """`extra="forbid"`, so asking for a role is a 422 rather than a field quietly dropped by a
+    reader who assumed it was honoured."""
+    control = FakeControlStore()
+    with make_client(control) as client:
+        assert signup(client, role="admin").status_code == 422
+        assert signup(client).json()["user"]["role"] == "user"
+    assert [user.role for user in control.users.values()].count("admin") == 1
+
+
+def test_signup_normalises_the_email_like_the_users_api():
+    with make_client(FakeControlStore()) as client:
+        body = signup(client, email="  Candidate@Example.COM ").json()
+    # Lowercased to match the `email = lower(email)` CHECK, so one address cannot become two
+    # accounts -- the rule `routes/fields.py` exists to keep in one place.
+    assert body["user"]["email"] == "candidate@example.com"
+
+
+def test_signup_refuses_an_address_that_already_has_an_account():
+    with make_client(FakeControlStore()) as client:
+        response = signup(client, email="admin@example.com")
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "duplicate_email"
+
+
+def test_signup_enforces_the_one_password_rule_there_is():
+    with make_client(FakeControlStore()) as client:
+        assert signup(client, password="short").status_code == 422
+
+
+def test_signup_can_be_turned_off():
+    control = FakeControlStore()
+    with make_client(control, signup_enabled=False) as client:
+        response = signup(client)
+        # And /healthz says so unauthenticated, which is how the client knows not to offer the
+        # tab rather than finding out when somebody submits it.
+        assert client.get("/healthz").json()["signup"] is False
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "signup_disabled"
+    assert "POST /v1/users" in response.json()["detail"]["message"]
+    assert "candidate@example.com" not in control.accounts
+
+
+def test_signup_hashing_happens_off_the_event_loop(monkeypatch):
+    """Unauthenticated and it burns a core, exactly like the login above."""
+    threads: list[str] = []
+    real = routes.fields.hash_password
+
+    def spy(password: str) -> str:
+        threads.append(threading.current_thread().name)
+        return real(password)
+
+    monkeypatch.setattr(routes.fields, "hash_password", spy)
+    with make_client(FakeControlStore()) as client:
+        assert signup(client).status_code == 201
+    assert threads and all(name != "MainThread" for name in threads)
 
 
 # ---------------------------------------------------------------- no store

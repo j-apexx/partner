@@ -671,6 +671,19 @@ class Settings(BaseSettings):
     #: is the bound on a token nobody remembers to revoke.
     auth_token_ttl_s: int = 43200
 
+    #: Whether `POST /v1/auth/signup` works, which is how the desktop client creates an account.
+    #:
+    #: On by default, because a client with a sign-up screen that 403s is worse than no screen,
+    #: and because the accounts it makes are `role="user"`: they may read and delete *their own*
+    #: sessions (`routes/sessions.py`) and read the answer settings, and nothing else. An admin
+    #: is still only made by `adduser.py` or by another admin.
+    #:
+    #: Turn it off on a server reachable by anybody you would not hand an account to. What it
+    #: costs is self-service: an operator then creates accounts through the users API, and the
+    #: client hides the tab -- it reads this off `/healthz` rather than discovering it by being
+    #: refused.
+    signup_enabled: bool = True
+
     #: Where the built dashboard lives -- `dashboard/dist` after `npm run build`. Unset means
     #: this process serves the API only, which is also what a development setup wants: Vite
     #: serves the app on its own port and proxies `/v1` here, so there is nothing to rebuild

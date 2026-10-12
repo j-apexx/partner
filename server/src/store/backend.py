@@ -189,6 +189,7 @@ class StorePersistence:
         client: str | None = None,
         language: str | None = None,
         t0_epoch_ms: int | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> SessionRecorder:
         """A recorder for one connection. Never raises; degrades to the null recorder.
 
@@ -210,6 +211,7 @@ class StorePersistence:
                         client=client,
                         language=language,
                         t0_epoch_ms=t0_epoch_ms,
+                        user_id=user_id,
                         whisper_model=self._settings.whisper_model,
                         whisper_device=self._settings.whisper_device,
                         whisper_compute_type=self._settings.whisper_compute_type,

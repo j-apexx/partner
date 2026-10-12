@@ -10,6 +10,7 @@ import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from auth import hash_token
 from meeting_protocol import (
     SOURCE_LABELS,
     SOURCE_MIC,
@@ -72,6 +73,20 @@ async def stream(ws: WebSocket) -> None:
 
     session_id = str(hello.get("session_id") or uuid.uuid4())
 
+    # Who this meeting belongs to, if the client said. Resolved before the model wait below, so
+    # a client with a dead token is told now rather than after a 480 MB download.
+    try:
+        user_id = await _account_id(state, hello.get("token"))
+    except _BadToken:
+        await _close_with_error(
+            ws,
+            "bad_token",
+            "that token is not valid; sign in again. Omit it entirely to stream without an "
+            "account, as the CLI client does.",
+            status=1008,
+        )
+        return
+
     # Wait for the model rather than failing: the first run of a fresh install downloads
     # several hundred MB, and the client shows this as a status line.
     if not state.ready.is_set():
@@ -103,6 +118,7 @@ async def stream(ws: WebSocket) -> None:
         client=hello.get("client"),
         language=hello.get("language"),
         t0_epoch_ms=hello.get("t0_epoch_ms"),
+        user_id=user_id,
     )
     session = Session(
         session_id=session_id,
@@ -149,10 +165,11 @@ async def stream(ws: WebSocket) -> None:
         }
     )
     logger.info(
-        "session %s started (sources=%s, client=%s)",
+        "session %s started (sources=%s, client=%s, account=%s)",
         session_id,
         [SOURCE_LABELS[s] for s in sources],
         hello.get("client", "unknown"),
+        user_id or "anonymous",
     )
 
     close_reason = "disconnected"
@@ -183,6 +200,53 @@ async def stream(ws: WebSocket) -> None:
         with contextlib.suppress(Exception):
             await ws.close()
         logger.info("session %s closed", session_id)
+
+
+class _BadToken(Exception):
+    """The hello carried a token this server does not recognise."""
+
+
+async def _account_id(state, token: object) -> uuid.UUID | None:
+    """Whose meeting this is, from the hello's optional token.
+
+    ``None`` for a stream that sent no token -- the anonymous case, which is every ``client_cli``
+    session and stays supported.
+
+    A token the store **rejects** raises, and the socket closes. Treating a dead token as
+    anonymous would leave a client that believed it was signed in looking at an empty session
+    list with nothing to explain it, and the fix -- sign in again -- is one the user has to be
+    told about.
+
+    A token the store cannot **check** does not raise: a missing or unreachable control plane
+    degrades to anonymous, with a log line. Transcription is entirely local, and refusing a
+    session over a database hiccup would stop a live interview for something it does not need --
+    the same "degrade rather than fail" call the persistence layer makes everywhere else. It
+    costs nothing that is recoverable, either: with Postgres down there is no meeting row to
+    attribute, and an existing meeting keeps the owner it was opened with, because adoption only
+    ever fills a ``user_id`` that is NULL.
+    """
+    if token is None:
+        return None
+    if not isinstance(token, str) or not token.strip():
+        # Present and unusable is a client bug, not a server condition, and it is the one shape
+        # of this that is worth reporting rather than ignoring.
+        raise _BadToken
+    control = state.control
+    if not control.available:
+        logger.warning(
+            "a stream sent a token but this server has no usable control plane (%s), so the "
+            "meeting is recorded against no account",
+            control.unavailable_reason,
+        )
+        return None
+    try:
+        account = await control.account_for_token(hash_token(token.strip()))
+    except Exception:
+        logger.exception("could not resolve the token on a stream hello; continuing anonymously")
+        return None
+    if account is None:
+        raise _BadToken
+    return account.id
 
 
 async def _receive_loop(ws: WebSocket, session: Session) -> str:
@@ -286,7 +350,13 @@ async def _writer(ws: WebSocket, session: Session) -> None:
             session.out.task_done()
 
 
-async def _close_with_error(ws: WebSocket, code: str, message: str) -> None:
+async def _close_with_error(ws: WebSocket, code: str, message: str, *, status: int = 1002) -> None:
+    """Say what was wrong in this protocol's own ``{code, message}`` shape, then close.
+
+    ``status`` is the WebSocket close code: 1002 (protocol error) for a malformed hello, 1008
+    (policy violation) for one that was well-formed and refused. The error frame is what a
+    client actually displays; the close code is for everything in between.
+    """
     with contextlib.suppress(Exception):
         await ws.send_json({"type": "error", "code": code, "message": message})
-        await ws.close(code=1002)
+        await ws.close(code=status)

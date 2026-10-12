@@ -1,6 +1,9 @@
 # meeting-protocol
 
-Zero-dependency definition of the WebSocket wire protocol shared by the server and the CLI client.
+Zero-dependency definition of the WebSocket wire protocol shared by the server and its clients:
+the Python CLI, which imports this package, and the desktop client, which cannot — it is
+TypeScript, and keeps the one copy of the frame header that exists in this repository, in
+`client/src/shared/protocol.ts`.
 
 A session is a **single** WebSocket connection carrying **both** audio sources:
 
@@ -10,6 +13,18 @@ A session is a **single** WebSocket connection carrying **both** audio sources:
 The `session_id` in the hello names something longer-lived than one connection, though: the
 client mints one per process and re-sends it on every reconnect, so a server with a transcript
 store treats all of those connections as a single meeting.
+
+The hello may also carry a `token` — a bearer token from `POST /v1/auth/login` or `/signup`.
+It is optional, and what it buys is **attribution** rather than access: the meeting is recorded
+against that account, so a client can list and delete the sessions that are its user's. A stream
+without one is transcribed and recorded exactly as before, owned by nobody. It travels in the
+hello rather than a header or a query parameter because the client that has a token is a
+browser-grade WebSocket: it cannot set headers, and a token in a URL ends up in access logs. A
+token the server **rejects** closes the socket (`bad_token`, 1008) instead of downgrading to
+anonymous — a client that thought it was signed in and silently was not would show an empty
+session list and nothing to explain it. A token it cannot *check*, because its database is
+unreachable, is a different thing and degrades to anonymous: transcription is entirely local and
+must not be lost to a store that is down.
 
 ## Handshake
 

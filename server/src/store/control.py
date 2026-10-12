@@ -400,19 +400,34 @@ class ControlStore(Protocol):
         """One meeting with its connections and asks, or ``None``."""
 
     async def list_turns(
-        self, meeting_id: uuid.UUID, *, limit: int, after_turn_no: int | None = None
+        self,
+        meeting_id: uuid.UUID,
+        *,
+        limit: int,
+        after_turn_no: int | None = None,
+        owner_id: uuid.UUID | None = None,
     ) -> list[TurnRow]:
         """Stored finals in ``turn_no`` order -- the only ordering there is; see ``models.py``.
 
         Only finals are stored, so a transcript read back here is missing whatever was still
         being spoken. The caption that mattered at ask time is in ``Ask.transcript`` instead.
+
+        ``owner_id`` restricts the read to a meeting that account owns, and an empty page is
+        the answer when it does not. A filter rather than a check the route makes after a
+        second read: one predicate cannot be forgotten at a call site, and there is no window
+        between "whose is it" and "give me it".
         """
 
-    async def delete_meeting(self, meeting_id: uuid.UUID) -> bool:
+    async def delete_meeting(
+        self, meeting_id: uuid.UUID, *, owner_id: uuid.UUID | None = None
+    ) -> bool:
         """Delete a meeting and everything under it. ``False`` when there was no such meeting.
 
         Connections, turns, discards, asks and stages go with it by CASCADE. The live Redis
         copy is a separate, best-effort purge -- see ``Persistence.purge_meeting``.
+
+        ``owner_id`` scopes it like ``list_turns``: somebody else's meeting is ``False``, which
+        the route turns into the same 404 a missing one gets.
         """
 
 
@@ -486,10 +501,10 @@ class NullControlStore:
     async def get_meeting(self, meeting_id):
         self._fail()
 
-    async def list_turns(self, meeting_id, *, limit, after_turn_no=None):
+    async def list_turns(self, meeting_id, *, limit, after_turn_no=None, owner_id=None):
         self._fail()
 
-    async def delete_meeting(self, meeting_id):
+    async def delete_meeting(self, meeting_id, *, owner_id=None):
         self._fail()
 
 

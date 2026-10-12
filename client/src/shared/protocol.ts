@@ -1,0 +1,145 @@
+/**
+ * The wire protocol, in TypeScript.
+ *
+ * `protocol/` is an installed Python package precisely so the two Python sides cannot drift; a
+ * third language cannot import it, so this is the one place in the repository where the frame
+ * header exists twice. It is kept honest by `protocol.test.ts`, which asserts the exact bytes
+ * against the values `protocol/tests/test_frames.py` pins -- so a change to the header fails
+ * here as well as there.
+ *
+ * Everything on the wire is 16 kHz mono signed 16-bit little-endian PCM, one 8-byte header per
+ * frame, with the source in it: both capture sources travel over a *single* socket, which is
+ * what lets the server correlate them for echo suppression.
+ */
+
+/** 16 kHz mono int16 -- mirrors `meeting_protocol.frames`. */
+export const SAMPLE_RATE = 16000
+export const BYTES_PER_SAMPLE = 2
+
+/** The local user, rendered "You:" by the server's labels. */
+export const SOURCE_MIC = 0
+/** System output / speaker loopback -- the other participants, "They:". */
+export const SOURCE_SPEAKER = 1
+
+export type Source = typeof SOURCE_MIC | typeof SOURCE_SPEAKER
+
+export const SOURCE_LABELS: Record<number, string> = { [SOURCE_MIC]: 'You', [SOURCE_SPEAKER]: 'They' }
+export const SOURCE_NAMES: Record<number, string> = { [SOURCE_MIC]: 'mic', [SOURCE_SPEAKER]: 'speaker' }
+
+export const PROTOCOL_VERSION = 1
+export const HEADER_SIZE = 8
+/** `sample_index` is a uint32: it wraps after ~74.5 hours of audio per source. */
+export const SAMPLE_INDEX_MODULUS = 2 ** 32
+
+export function label(source: number): string {
+  return SOURCE_LABELS[source] ?? `src${source}`
+}
+
+/**
+ * `<version:u8><source:u8><reserved:u16><sample_index:u32>` little-endian, then the PCM.
+ *
+ * Returns a fresh buffer rather than writing into the caller's: the worklet transfers its
+ * frames across a message port, so the PCM arrives as a buffer we do not own a second copy of.
+ */
+export function encodeAudioFrame(source: number, sampleIndex: number, pcm: Int16Array): ArrayBuffer {
+  if (!(source in SOURCE_LABELS)) throw new Error(`unknown source ${source}`)
+  const frame = new ArrayBuffer(HEADER_SIZE + pcm.byteLength)
+  const view = new DataView(frame)
+  view.setUint8(0, PROTOCOL_VERSION)
+  view.setUint8(1, source)
+  view.setUint16(2, 0, true)
+  // `>>> 0` is the modulus: callers keep a monotonically growing counter, exactly as the
+  // Python client does, and the header is the only place it wraps.
+  view.setUint32(4, sampleIndex % SAMPLE_INDEX_MODULUS >>> 0, true)
+  new Int16Array(frame, HEADER_SIZE).set(pcm)
+  return frame
+}
+
+/** Byte length of an `ms`-long frame of wire audio. */
+export function frameBytes(ms: number): number {
+  return Math.round((ms * SAMPLE_RATE) / 1000) * BYTES_PER_SAMPLE
+}
+
+// ---------------------------------------------------------------- messages
+//
+// The JSON half of the protocol, as the client needs it: everything it sends, and everything it
+// reads. Mirrors `protocol/meeting_protocol/messages.py`, which documents the semantics -- in
+// particular why `transcript` on an ask is optional, and why `answer_end` arrives exactly once.
+
+export interface Hello {
+  type: 'hello'
+  session_id: string
+  sample_rate: number
+  sources: number[]
+  language?: string | null
+  t0_epoch_ms?: number
+  client?: string
+  /** A bearer token, which attributes the meeting to the signed-in account. */
+  token?: string
+}
+
+export interface Ask {
+  type: 'ask'
+  ask_id: string
+  system_prompt: string
+  /** Only sent when the server does not own the transcript; see `Ready.transcript_owner`. */
+  transcript?: string
+}
+
+export type ClientMessage =
+  | Hello
+  | Ask
+  | { type: 'flush'; source?: number | null }
+  | { type: 'source_restart'; source: number; reason?: string }
+  | { type: 'bye' }
+
+/** Which of an answer's two stages some text belongs to. Absent means `primary`. */
+export type AnswerStage = 'quick' | 'primary'
+
+export interface Ready {
+  type: 'ready'
+  session_id: string
+  model: string
+  device: string
+  compute_type: string
+  language: string | null
+  partials: boolean
+  captions?: string | null
+  answers?: string | null
+  answers_quick?: string | null
+  transcript_owner?: 'server' | 'client'
+}
+
+export interface Transcript {
+  type: 'partial' | 'final'
+  source: number
+  text: string
+  start: number
+  end: number
+  seq?: number
+  reason?: string
+  committed?: string
+}
+
+export type ServerMessage =
+  | Ready
+  | Transcript
+  | { type: 'loading'; message: string }
+  | { type: 'answer_start'; ask_id: string; model?: string; stage?: AnswerStage; quick_model?: string | null }
+  | { type: 'answer_delta'; ask_id: string; text: string; stage?: AnswerStage }
+  | { type: 'answer_end'; ask_id: string; reason: string; quick_only?: boolean }
+  | { type: 'warning'; code: string; message: string; source?: number | null }
+  | { type: 'error'; code: string; message: string }
+
+/** A defensive parse: a malformed frame must cost one line, never the receive loop. */
+export function parseServerMessage(raw: string): ServerMessage | null {
+  try {
+    const value = JSON.parse(raw)
+    if (value && typeof value === 'object' && typeof value.type === 'string') {
+      return value as ServerMessage
+    }
+  } catch {
+    // Not JSON at all. Ignored, like the Python client ignores it.
+  }
+  return null
+}

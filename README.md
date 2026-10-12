@@ -23,11 +23,15 @@ Transcription is entirely local. [Interview support](#interview-support) is not:
 the ask key, the transcript *text* is sent to a hosted language model. It is off unless you
 configure an API key, and the status line says `answers=off` when it has none.
 
+There are two clients. The command line above is the one to develop against; the one to actually
+interview with is a desktop app — sign in, write who you are, press start, and read the answers
+off a panel that stays on top of your meeting. See [the desktop client](#the-desktop-client).
+
 ## Layout
 
 This is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/) of three
-Python projects, plus the dashboard — which is a separate npm project because it is a separate
-language, and which the server serves from its own origin:
+Python projects, plus two npm projects — the dashboard and the desktop client, which are separate
+because they are a separate language:
 
 ```
 meeting-support/
@@ -46,9 +50,13 @@ meeting-support/
 │   ├── pyproject.toml      dependencies only
 │   ├── src/                cli.py, stream.py, render.py, audio/
 │   └── tests/
-└── dashboard/              the admin console: React + TypeScript, built by Vite
+├── dashboard/              the admin console: React + TypeScript, built by Vite
+│   ├── package.json
+│   └── src/                pages/ (sign-in, sessions, users, settings), api/, auth/
+└── client/                 the desktop client: Electron + React + TypeScript
     ├── package.json
-    └── src/                pages/ (sign-in, sessions, users, settings), api/, auth/
+    ├── scripts/            wire-test.mjs -- a real session, with no window
+    └── src/                shared/ (protocol, transcript), main/, preload/, renderer/
 ```
 
 `server/` and `client_cli/` are **applications, not libraries**: nothing installs them. Each
@@ -66,7 +74,10 @@ CTranslate2, onnxruntime or faster-whisper (66 MB of site-packages against 464 M
 
 `protocol/` is the exception: it is a real installed package, because it is a library both
 sides import rather than an application either one runs. Keeping it installed instead of
-copied is what stops the wire format from drifting between the two.
+copied is what stops the wire format from drifting between the two. The desktop client cannot
+import it — it is TypeScript — so `client/src/shared/protocol.ts` is the one copy of the frame
+header in this repository, and its test pins the same bytes `protocol/tests/test_frames.py`
+does, so a change to the header breaks two suites rather than one client at runtime.
 
 ## Quick start
 
@@ -86,6 +97,40 @@ uv run python client_cli/src/main.py --server ws://127.0.0.1:8000/v1/stream
 
 `GET /healthz` returns 503 until the model has finished loading, so you can wait for a usable
 server rather than guessing.
+
+## The desktop client
+
+```bash
+make run-client      # Electron + React, needs Node >= 20.19
+```
+
+Three screens. **Sign in or sign up** against the server URL you type there. The **dashboard**
+lists your past sessions, holds the system prompt — who you are and what role you are going for,
+which is a constant you edit in `config.py` on the CLI — and has one button. Pressing it closes
+every other window and leaves the **session overlay**: a small frameless panel, always on top,
+parked in the corner of the screen next to your meeting.
+
+The overlay shows the answers and nothing else. No transcript, which is the deliberate
+subtraction: the transcript is for the model, reading it costs the attention that is supposed to
+be on the other person, and it scrolls the answer you are reading aloud off the screen. Asking
+is a **global** shortcut (`Ctrl/Cmd+Shift+Space`), because during the interview the focused
+window is Teams, not this app.
+
+A session needs an account, and that is new: `POST /v1/auth/signup` creates a `user` account —
+on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which the client reads
+off `/healthz` and hides the tab for. A signed-in client puts its token in the stream hello, so
+**the meeting is recorded against that account** and the client can list and delete its own
+sessions. A stream with no token is recorded exactly as before, owned by nobody — which is what
+`client_cli` does and will keep doing.
+
+To hand it to somebody, `make package-client` builds **one portable `.exe`** (~95 MB,
+`client/dist/`): a self-extracting Windows binary with no installer, no UAC prompt and nothing
+to uninstall — copy it to a USB stick and run it. It cross-builds from Linux or macOS; signing
+it needs Windows, and the script says so, because an unsigned exe gets a SmartScreen warning.
+
+See [client/README.md](client/README.md) for the audio path per platform (meeting audio needs
+Windows), the WAV-replay dev mode, `make test-wire`, which drives a whole session with no window
+at all, and what the portable build does and does not leave behind.
 
 ## The dashboard
 
@@ -118,6 +163,13 @@ next ask — mid-meeting, with no restart and no reconnect). Only an
 `admin` account can sign in; it needs `MS_DATABASE_URL`, and the first admin is still made with
 `adduser.py`. See [dashboard/README.md](dashboard/README.md).
 
+An admin sees every meeting here, including the ones nobody owns. A `user` account — what the
+desktop client signs up as — sees its own and no others, through the same
+`GET /v1/sessions`: somebody else's meeting is a 404 and their transcript an empty page, scoped
+in SQL rather than checked afterwards. That a transcript is the most sensitive thing this server
+holds is the argument *for* letting its owner read and delete it, and against letting anybody
+else.
+
 ## Trying it without a microphone
 
 Any machine can replay WAV files as if they were live capture devices, in real time. This is
@@ -132,6 +184,10 @@ uv run python client_cli/src/main.py \
 
 The files must be 16-bit PCM WAV; any sample rate and channel count works (they are downmixed
 and resampled like real device audio).
+
+The desktop client has the same thing — a file picker under the system prompt in `npm run dev`,
+replaying through the real capture pipeline — and `make test-wire` drives a whole session,
+answer included, with no window at all. See [client/README.md](client/README.md).
 
 ## How it works
 
@@ -388,6 +444,11 @@ uv run --directory server pytest tests/test_store_integration.py
 # The dashboard
 npm --prefix dashboard run typecheck
 npm --prefix dashboard run build
+
+# The desktop client (Node >= 20.19)
+npm --prefix client run typecheck
+npm --prefix client run test              # vitest, over client/src/shared
+npm --prefix client run package:portable  # one portable .exe for Windows
 ```
 
 The test suite injects a fake transcriber, so everything except the Windows capture backends is

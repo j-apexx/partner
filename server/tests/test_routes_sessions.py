@@ -2,13 +2,13 @@
 
 Against the in-memory control store, so no Postgres -- which is why the assertions here are
 about the contract rather than the SQL: the ordering, the keyset cursor, that a transcript comes
-back in `turn_no` order, and that a delete takes the live Redis copy with it.
+back in `turn_no` order, that a delete takes the live Redis copy with it, and that an account
+sees its own meetings and nobody else's.
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
 
 import pytest
 from conftest import (
@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 
 from app import create_app
 from config import LlmSettings, Settings
-from store.control import NEEDS_MIGRATION, NULL_CONTROL, NullControlStore
+from store.control import NEEDS_MIGRATION, NULL_CONTROL, Account, NullControlStore
 
 TEST_SETTINGS = {
     "caption_engine": "off",
@@ -235,21 +235,84 @@ def test_deleting_an_unknown_session_is_a_404_and_purges_nothing():
 # ---------------------------------------------------------------- the guards
 
 
-@pytest.mark.parametrize(
-    ("method", "path"),
-    [
-        ("get", "/v1/sessions"),
-        ("get", f"/v1/sessions/{UNKNOWN}"),
-        ("get", f"/v1/sessions/{UNKNOWN}/transcript"),
-        ("delete", f"/v1/sessions/{UNKNOWN}"),
-    ],
-)
-def test_every_route_is_admin_only(method, path):
-    """A transcript is the most sensitive thing this server holds: both sides of somebody's
-    interview, verbatim. Reading it is not a thing a non-admin account may do."""
+def account(control: FakeControlStore, email: str):
+    return control.accounts[email].account
+
+
+def test_a_user_sees_only_their_own_sessions():
+    """The whole point of the ownership column: the desktop client lists *your* interviews."""
+    control = FakeControlStore()
+    viewer = account(control, "viewer@example.com")
+    control.meetings.update(
+        {
+            detail.meeting.id: detail
+            for detail in (
+                fake_meeting(minutes=0, owner=viewer),
+                fake_meeting(minutes=10, owner=account(control, "admin@example.com")),
+                # Unowned: recorded by a client that sent no token, so visible to an admin only.
+                fake_meeting(minutes=20),
+            )
+        }
+    )
+    with make_client(persistence=FakePersistence(control=control)) as client:
+        mine = client.get("/v1/sessions", headers=headers_for(client, viewer.email)).json()
+        everything = client.get("/v1/sessions", headers=headers_for(client)).json()
+    assert [row["client_session_id"] for row in mine["sessions"]] == ["session-0"]
+    assert len(everything["sessions"]) == 3
+
+
+def test_a_user_cannot_ask_for_another_accounts_sessions():
+    """Answered rather than silently rewritten to their own page: a client that asked the wrong
+    question must not be handed a confident answer to a different one."""
+    control = FakeControlStore()
     with make_client(FakeControlStore()) as client:
-        response = client.request(method, path, headers=headers_for(client, "viewer@example.com"))
+        response = client.get(
+            f"/v1/sessions?user_id={account(control, 'admin@example.com').id}",
+            headers=headers_for(client, "viewer@example.com"),
+        )
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("method", ["get", "delete"])
+def test_somebody_elses_session_does_not_exist(method):
+    """A 404, not a 403: the id is a uuid5 of a client-minted session id, and confirming that
+    one exists is already more than a stranger should learn."""
+    control = FakeControlStore()
+    theirs = fake_meeting(owner=account(control, "admin@example.com"))
+    control.meetings[theirs.meeting.id] = theirs
+    control.turns[theirs.meeting.id] = fake_turns(3)
+    persistence = FakePersistence(control=control)
+    with make_client(persistence=persistence) as client:
+        headers = headers_for(client, "viewer@example.com")
+        response = client.request(method, f"/v1/sessions/{theirs.meeting.id}", headers=headers)
+        transcript = client.get(f"/v1/sessions/{theirs.meeting.id}/transcript", headers=headers)
+    assert response.status_code == 404
+    # The transcript route answers an empty page rather than a 404 -- there is nothing to tell
+    # a meeting that is not yours from one whose turns were all evicted.
+    assert transcript.status_code == 200
+    assert transcript.json()["turns"] == []
+    # And the refused delete left the meeting, and its live copy, alone.
+    assert theirs.meeting.id in control.meetings
+    assert persistence.purged == []
+
+
+def test_a_user_can_read_and_delete_their_own_session():
+    control = FakeControlStore()
+    viewer = account(control, "viewer@example.com")
+    mine = fake_meeting(owner=viewer)
+    control.meetings[mine.meeting.id] = mine
+    control.turns[mine.meeting.id] = fake_turns(3)
+    persistence = FakePersistence(control=control)
+    with make_client(persistence=persistence) as client:
+        headers = headers_for(client, viewer.email)
+        detail = client.get(f"/v1/sessions/{mine.meeting.id}", headers=headers)
+        turns = client.get(f"/v1/sessions/{mine.meeting.id}/transcript", headers=headers)
+        deleted = client.delete(f"/v1/sessions/{mine.meeting.id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["session"]["user"]["email"] == viewer.email
+    assert [turn["turn_no"] for turn in turns.json()["turns"]] == [1, 2, 3]
+    assert deleted.status_code == 204
+    assert persistence.purged == [mine.meeting.id]
 
 
 @pytest.mark.parametrize("path", ["/v1/sessions", f"/v1/sessions/{UNKNOWN}"])
@@ -272,15 +335,11 @@ def test_an_unmigrated_database_says_which_command_to_run():
     assert "alembic" in response.json()["detail"]["message"]
 
 
-def test_a_filter_by_user_only_returns_their_meetings():
-    owner = uuid.uuid4()
+def test_an_admin_can_filter_by_user():
+    owner = Account(id=uuid.uuid4(), email="owner@example.com", name="Owner", role="user")
     unowned = fake_meeting(minutes=5)
-    theirs = fake_meeting(minutes=0)
-    theirs = replace(
-        theirs,
-        meeting=replace(theirs.meeting, user_id=owner, user_email="owner@example.com"),
-    )
+    theirs = fake_meeting(minutes=0, owner=owner)
     control, persistence = with_meetings(theirs, unowned)
     with make_client(persistence=persistence) as client:
-        body = client.get(f"/v1/sessions?user_id={owner}", headers=headers_for(client)).json()
+        body = client.get(f"/v1/sessions?user_id={owner.id}", headers=headers_for(client)).json()
     assert [row["user"]["email"] for row in body["sessions"]] == ["owner@example.com"]

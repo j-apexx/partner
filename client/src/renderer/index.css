@@ -1,0 +1,25 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    /* Slate, dark: the overlay sits on top of a meeting window all day, and a white panel
+       beside a video call is a lamp pointed at the user. */
+    @apply bg-slate-900 text-slate-100 antialiased;
+    font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  /* Nothing in a desktop window should be text-selectable by accident; the answer text opts
+     back in, because reading it aloud sometimes means copying a line of it. */
+  body {
+    user-select: none;
+  }
+
+  textarea,
+  input,
+  .selectable {
+    user-select: text;
+  }
+}

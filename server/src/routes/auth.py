@@ -1,16 +1,41 @@
-"""Login and logout, for the admin API.
+"""Signing in, signing out, and signing up.
 
-Three routes and no session cookie: a bearer token is what a `curl`, a script and the dashboard
-that is coming can all use without a CSRF story. See ``auth.py`` for the token design, the
-throttle, and why an unknown email costs the same as a wrong password.
+No session cookie: a bearer token is what a `curl`, a script, the dashboard and the desktop
+client can all use without a CSRF story. See ``auth.py`` for the token design, the throttle, and
+why an unknown email costs the same as a wrong password.
+
+**Signup is here rather than in the users API** because it is the one account route that is not
+an admin operation: it is how somebody installing the desktop client gets an account at all. It
+creates `role="user"` and nothing else -- an admin comes from `adduser.py` or from another admin
+-- and it is off when `MS_SIGNUP_ENABLED` says so, which `/healthz` reports so the client can
+hide the tab instead of discovering it by being refused.
+
+It also returns a token, exactly as a login does. Signing up and then being asked to sign in is
+two round trips for one intention, and the second one would be the first thing a new account
+could get wrong.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict
+import logging
+from datetime import UTC, datetime, timedelta
 
-from auth import Account, AccountDep, ControlDep, bearer_token, hash_token, login
+from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel, ConfigDict, field_validator
+
+from auth import (
+    Account,
+    AccountDep,
+    ControlDep,
+    bearer_token,
+    error,
+    hash_token,
+    login,
+    new_token,
+)
+from routes.fields import Name, Password, hash_password_async, normalise_email
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 
@@ -20,6 +45,26 @@ class LoginBody(BaseModel):
 
     email: str
     password: str
+
+
+class SignupBody(BaseModel):
+    """Email, name, password -- and deliberately no role.
+
+    An ``extra="forbid"`` model, like every other body in this server, which here is load
+    bearing rather than tidy: it is what makes `{"role": "admin"}` a 422 instead of a field
+    quietly ignored by a reader who assumed it was honoured.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: str
+    name: Name
+    password: Password
+
+    @field_validator("email")
+    @classmethod
+    def _email(cls, value: str) -> str:
+        return normalise_email(value)
 
 
 def account_json(account: Account) -> dict:
@@ -52,6 +97,52 @@ async def post_login(body: LoginBody, request: Request, control: ControlDep) -> 
         "token_type": "bearer",
         "expires_at": issued.expires_at,
         "user": account_json(account),
+    }
+
+
+@router.post("/signup", status_code=201)
+async def post_signup(body: SignupBody, request: Request, control: ControlDep) -> dict:
+    """Create a `user` account and sign it in. The second unauthenticated route.
+
+    Unauthenticated *and* it burns a core, like the login above, so the argon2 hash runs behind
+    the same semaphore -- `LoginThrottle.gate`, two at a time, so a burst of signups cannot
+    claim the cores the transcriber needs. There is no per-account failure window to apply here
+    (there is no account yet to fail against), and the gate is what the denial-of-service
+    argument actually rests on.
+    """
+    settings = request.app.state.settings
+    if not settings.signup_enabled:
+        # 403 rather than 404: the route exists and the capability is turned off, which is the
+        # same distinction `control_store` draws with its 503. The message says who to ask.
+        raise error(
+            403,
+            "signup_disabled",
+            "this server does not accept sign-ups. An administrator creates accounts with "
+            "POST /v1/users or `adduser.py`.",
+        )
+
+    async with request.app.state.login_throttle.gate:
+        password_hash = await hash_password_async(body.password)
+
+    user = await control.create_user(
+        email=body.email, name=body.name, role="user", password_hash=password_hash
+    )
+    if user is None:
+        # The one place this server does tell you an address is taken. It has to: the
+        # alternative is an unresolvable error on the only screen a new user has, and an
+        # attacker learns the same thing from a login attempt anyway.
+        raise error(409, "duplicate_email", f"{body.email} already has an account")
+
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(seconds=settings.auth_token_ttl_s)
+    token = new_token()
+    await control.issue_token(user.id, token_hash=hash_token(token), expires_at=expires_at, now=now)
+    logger.info("signup: %s", user.email)
+    return {
+        "token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "user": {"id": str(user.id), "email": user.email, "name": user.name, "role": user.role},
     }
 
 

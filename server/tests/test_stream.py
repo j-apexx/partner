@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import (
     BoomRecorder,
     FakeAnswerEngine,
     FakeCaptionEngine,
+    FakeControlStore,
     FakePersistence,
     FakeTranscriber,
     HangingRecorder,
@@ -20,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from answers import AnswerError
 from app import create_app
+from auth import hash_token
 from config import LlmSettings, Settings
 from meeting_protocol import (
     SOURCE_MIC,
@@ -90,7 +93,7 @@ def make_client(
     return TestClient(app)
 
 
-def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER)) -> dict:
+def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER), token: str | None = None) -> dict:
     ws.send_json(
         {
             "type": "hello",
@@ -98,6 +101,9 @@ def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER)) -> dict:
             "sample_rate": 16000,
             "sources": list(sources),
             "language": "en",
+            # Omitted entirely when there is none: an unauthenticated stream is the CLI's
+            # normal case, and `None` is not the same message as absent.
+            **({"token": token} if token is not None else {}),
         }
     )
     message = ws.receive_json()
@@ -254,6 +260,66 @@ def test_wrong_sample_rate_is_refused():
     with make_client() as client, client.websocket_connect("/v1/stream") as ws:
         ws.send_json({"type": "hello", "sample_rate": 48000, "sources": [SOURCE_MIC]})
         assert ws.receive_json()["code"] == "bad_sample_rate"
+
+
+# ---------------------------------------------------------------- whose meeting this is
+#
+# The hello's token is optional and buys attribution, not access: it is what lets the desktop
+# client list the sessions that are its user's. See `routes/stream.py`.
+
+
+def signed_in(email="viewer@example.com") -> tuple[FakePersistence, str, object]:
+    """A persistence layer whose control plane knows one live token."""
+    control = FakeControlStore()
+    account = control.accounts[email].account
+    token = "a-live-token"
+    control.tokens[hash_token(token)] = (account.id, datetime.now(UTC) + timedelta(hours=1))
+    return FakePersistence(control=control), token, account
+
+
+def test_a_token_in_the_hello_attributes_the_meeting():
+    persistence, token, account = signed_in()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws, token=token)["type"] == "ready"
+    assert persistence.opened["user_id"] == account.id
+
+
+def test_a_stream_without_a_token_belongs_to_nobody():
+    """What `client_cli` does, and must keep doing: transcribed and recorded, owned by no one."""
+    persistence, _, _ = signed_in()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["type"] == "ready"
+    assert persistence.opened["user_id"] is None
+
+
+@pytest.mark.parametrize("token", ["not-a-token", "", "   "])
+def test_a_token_the_store_rejects_closes_the_socket(token):
+    """A *rejected* token, unlike one that could not be checked (below): a client that believed
+    it was signed in would show an empty session list and no way to find out why."""
+    persistence, _, _ = signed_in()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            ws.send_json(
+                {"type": "hello", "session_id": "test", "sample_rate": 16000, "token": token}
+            )
+            assert ws.receive_json()["code"] == "bad_token"
+    # And no meeting was opened for it.
+    assert persistence.opened is None
+
+
+def test_a_token_on_a_server_with_no_accounts_is_transcribed_anyway():
+    """Degrades to anonymous rather than refusing.
+
+    Transcription is entirely local, so a session must not be lost over a control plane that
+    cannot answer -- and there is nothing to attribute on such a server anyway.
+    """
+    persistence = FakePersistence()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws, token="x")["type"] == "ready"
+    assert persistence.opened["user_id"] is None
 
 
 def test_source_restart_resets_the_timeline():
