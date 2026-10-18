@@ -93,13 +93,24 @@ export function Captions() {
     }
   }, [fontSize])
 
-  // Released anywhere, including outside the text, ends a selection drag.
+  // Released anywhere, including outside the text, ends a selection drag. A release can go
+  // missing (the window losing focus mid-drag), so a move with no button held ends it too:
+  // otherwise following would stay paused until the next click.
   useEffect(() => {
     const done = () => {
       selecting.current = false
     }
+    const moved = (event: MouseEvent) => {
+      if (event.buttons === 0) done()
+    }
     window.addEventListener('mouseup', done)
-    return () => window.removeEventListener('mouseup', done)
+    window.addEventListener('mousemove', moved)
+    window.addEventListener('blur', done)
+    return () => {
+      window.removeEventListener('mouseup', done)
+      window.removeEventListener('mousemove', moved)
+      window.removeEventListener('blur', done)
+    }
   }, [])
 
   useLayoutEffect(() => {
@@ -143,10 +154,16 @@ export function Captions() {
       <div
         ref={scroller}
         onScroll={onScroll}
-        onMouseDown={() => {
-          selecting.current = true
+        onMouseDown={(event) => {
+          // A press on the scrollbar is not a selection, and Chromium sends no mouseup after
+          // one: counting it stopped following for good once the user dragged back down.
+          const element = event.currentTarget
+          const x = event.clientX - element.getBoundingClientRect().left
+          if (event.button === 0 && x < element.clientWidth) selecting.current = true
         }}
-        className="selectable min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 leading-snug"
+        // No scroll anchoring: following is done here, and the browser's own adjustments would
+        // fight it as the live caption is rewritten.
+        className="selectable min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 leading-snug [overflow-anchor:none]"
         style={{ fontSize }}
       >
         {shown.length === 0 ? (
