@@ -17,8 +17,10 @@
   html.overlay body {
     background: transparent;
   }
+  /* One rule for both overlay windows (session and live captions), so they are always the
+     same shade. Square corners, like the window itself. */
   html.overlay #root {
-    @apply bg-black/60;
+    @apply bg-black/75;
   }
 
   /* Nothing in a desktop window should be text-selectable by accident; the answer text opts

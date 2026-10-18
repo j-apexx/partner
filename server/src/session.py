@@ -62,7 +62,7 @@ from answers import (
 )
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
-from echo import EchoSuppressor
+from echo import EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
 from runtime import LlmRuntime, LlmRuntimeHolder
@@ -222,6 +222,14 @@ class SourceState:
     #: suppression waits on it so it can compare a mic line against the speaker line that
     #: actually overlaps it.
     completed_through: float = 0.0
+    #: Loudness per 20 ms, for the acoustic echo test. None when that test is off.
+    energy: EnergyTrack | None = None
+    #: The current caption segment was found to be echo and cleared from the screen.
+    caption_echo: bool = False
+    #: A live caption from this source is on screen (sent, not yet cleared or cut).
+    caption_shown: bool = False
+    #: Sample position of the last acoustic echo check on the caption, to pace them.
+    caption_checked_at: int = 0
 
     @property
     def idle(self) -> bool:
@@ -318,6 +326,11 @@ class Session:
             pending=deque(maxlen=s.pending_per_source),
             captions=self._new_caption_stream(),
             caption_frames=asyncio.Queue(maxsize=CAPTION_QUEUE_FRAMES),
+            energy=(
+                EnergyTrack()
+                if s.echo_suppression and s.echo_acoustic and source in (SOURCE_MIC, SOURCE_SPEAKER)
+                else None
+            ),
         )
 
     def _new_caption_stream(self) -> CaptionStream | None:
@@ -413,6 +426,8 @@ class Session:
                 )
             )
         state.last_frame_at = time.monotonic()
+        if state.energy is not None:
+            state.energy.feed(pcm, sample_index)
         speaking_before = state.segmenter.in_speech
         utterances = state.segmenter.feed(pcm, sample_index)
         self._queue_caption_frame(state, pcm, sample_index, speaking_before)
@@ -444,6 +459,8 @@ class Session:
             self._enqueue(state, utterance)
         state.segmenter.reset(hard=True)
         state.prompt_tail = ""
+        if state.energy is not None:
+            state.energy.reset()
         # A fresh decoder rather than reset(): reset() is a soft one that keeps the encoder
         # cache and a couple of decoder tokens from audio that is no longer related.
         if state.captions is not None:
@@ -656,8 +673,11 @@ class Session:
             return
 
         if state.source == SOURCE_MIC and self._echo is not None:
-            if await self._maybe_suppress_echo(state, utterance, text):
-                self._record_discard("echo", state, utterance, text=text)
+            echo = await self._maybe_suppress_echo(state, utterance, text)
+            if echo is not None:
+                self._record_discard("echo", state, utterance, text=text, detail=echo)
+                # A final would have replaced the caption on screen; there is none coming.
+                self._clear_caption(state)
                 return
         if state.source == SOURCE_SPEAKER and self._echo is not None:
             self._echo.note_speaker_final(utterance.start, utterance.end, text)
@@ -722,26 +742,57 @@ class Session:
         norm, prompt = normalize_text(text), normalize_text(state.prompt_tail)
         return bool(norm) and bool(prompt) and norm in prompt
 
+    def _acoustic_echo(self, start_sample: int, end_sample: int) -> EnvelopeMatch | None:
+        """The acoustic echo test over a stretch of mic audio: a match, or ``None``."""
+        mic = self._sources.get(SOURCE_MIC)
+        speaker = self._sources.get(SOURCE_SPEAKER)
+        if mic is None or speaker is None or mic.energy is None or speaker.energy is None:
+            return None
+        s = self.settings
+        match = envelope_correlation(
+            mic.energy,
+            speaker.energy,
+            start_sample,
+            end_sample,
+            max_lag_ms=s.echo_acoustic_max_lag_ms,
+            min_frames=max(1, s.echo_acoustic_min_ms // 20),
+        )
+        if match is None or match.correlation < s.echo_acoustic_correlation:
+            return None
+        return match
+
     async def _maybe_suppress_echo(
         self, state: SourceState, utterance: Utterance, text: str
-    ) -> bool:
+    ) -> dict | None:
+        """Why this mic final is an echo of the meeting audio, or ``None`` if it is not."""
         assert self._echo is not None
         speaker = self._sources.get(SOURCE_SPEAKER)
         if speaker is None:
-            return False
+            return None
         if not self._echo.overlaps_speaker_speech(
             utterance.start, utterance.end, speaker.segmenter.speech_intervals
         ):
-            return False
+            return None
+        # The sound first: it needs no speaker transcript, so it neither waits for one nor
+        # misses when the transcriber writes the echo as different words.
+        acoustic = self._acoustic_echo(utterance.start_sample, utterance.end_sample)
+        if acoustic is not None:
+            detail = {
+                "method": "acoustic",
+                "correlation": round(acoustic.correlation, 3),
+                "lag_ms": acoustic.lag_ms,
+            }
+        else:
+            detail = {"method": "text"}
         # There is overlapping speaker speech, but the speaker utterance that covers it is
         # very likely still inside the model -- transcription takes seconds, far longer than
         # any fixed hold worth imposing. So wait for that specific utterance to come back
         # rather than for a timeout. The wait happens on the mic worker, which also keeps
         # this source's output in order.
-        if not self._echo.is_echo(utterance.start, utterance.end, text):
+        if acoustic is None and not self._echo.is_echo(utterance.start, utterance.end, text):
             await self._await_speaker_catchup(speaker, utterance.end)
             if not self._echo.is_echo(utterance.start, utterance.end, text):
-                return False
+                return None
         if not self._echo_warned:
             self._echo_warned = True
             self.warn(
@@ -750,7 +801,7 @@ class Session:
                 "transcript",
                 SOURCE_MIC,
             )
-        return True
+        return detail
 
     # ------------------------------------------------------------------ captions
 
@@ -792,9 +843,48 @@ class Session:
                 # the utterance's last voiced sample: the cut is only decided one VAD
                 # hangover later, and the decoder has already consumed that silence.
                 state.caption_start = fed_through
+                state.caption_echo = False
+                state.caption_shown = False
                 continue
+            if fed_through == 0:
+                # The first frame: the timeline need not start at 0 (the desktop client stamps
+                # frames from its audio clock), and the first segment starts where it does.
+                state.caption_start = job.at_sample - len(job.audio)
             fed_through = job.at_sample
             await self._caption_feed(state, job.audio, job.speaking, job.at_sample)
+
+    def _caption_is_echo(self, state: SourceState, end_sample: int) -> bool:
+        """Is the mic's live caption the meeting audio coming back? Then take it off screen.
+
+        Tested over the last few seconds of the segment rather than all of it, so a caption
+        that starts as the user's own words and turns into echo is still caught.
+        """
+        if self._echo is None or state.energy is None:
+            return False
+        if state.caption_echo:
+            return True
+        # At most every 200 ms: the test is a few dozen small array operations, and the caption
+        # path runs every 20 ms per source.
+        if end_sample - state.caption_checked_at < SAMPLE_RATE // 5:
+            return False
+        state.caption_checked_at = end_sample
+        start = max(state.caption_start, end_sample - 3 * SAMPLE_RATE)
+        if self._acoustic_echo(start, end_sample) is None:
+            return False
+        state.caption_echo = True
+        # Clear what is already showing; the final will be checked the same way.
+        self._clear_caption(state)
+        return True
+
+    def _clear_caption(self, state: SourceState) -> None:
+        """Take this source's live caption off the screen (an empty partial), if one is up."""
+        if not state.caption_shown:
+            return
+        state.caption_shown = False
+        at = round(state.caption_start / SAMPLE_RATE, 3)
+        self._send({"type": "partial", "source": state.source, "text": "", "start": at, "end": at})
+        with contextlib.suppress(Exception):
+            self._recorder.note_partial(state.source, "")
 
     async def _caption_feed(
         self, state: SourceState, audio: np.ndarray, speaking: bool, start_sample: int
@@ -819,8 +909,15 @@ class Session:
                 state.source,
             )
             return
+        # Checked even when the caption did not change: a short echoed phrase can stop
+        # updating before there is enough audio to judge it, and would otherwise stay up.
+        has_text = update is not None and bool(update.text)
+        if state.source == SOURCE_MIC and (has_text or state.caption_shown):
+            if self._caption_is_echo(state, start_sample):
+                return
         if update is None or not update.text:
             return
+        state.caption_shown = True
 
         segment_start = state.caption_start / SAMPLE_RATE
         # `end` is when the last word was *spoken*, from the model's own token timestamps,

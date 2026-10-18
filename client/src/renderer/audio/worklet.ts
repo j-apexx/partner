@@ -14,6 +14,13 @@
  * streaming caption model decodes every 160 ms, so smaller frames cost nothing but latency
  * saved, and a 128-sample render quantum does not divide evenly into anything larger that is
  * also round.
+ *
+ * Each frame is posted with its **position on the audio context's clock** (`currentFrame`, in
+ * samples since the context started), not a per-source count. The microphone and the meeting
+ * audio are opened one after the other, so per-source counts start at different moments and
+ * the server could not line the two up. Stamped from the one clock they share, the same instant
+ * has the same sample index on both -- which is what lets the server tell an echo of the
+ * meeting audio from the user's own voice by comparing the sound of the two.
  */
 
 const FRAME_SAMPLES = 320
@@ -25,18 +32,22 @@ class PcmFramer extends AudioWorkletProcessor {
     this.frameSamples = options?.processorOptions?.frameSamples ?? ${FRAME_SAMPLES}
     this.buffer = new Int16Array(this.frameSamples)
     this.filled = 0
+    this.start = 0
   }
 
   process(inputs) {
     const input = inputs[0]
     if (!input || input.length === 0) {
       // No connected source yet, or a track that has ended. Keep the node alive: the capture
-      // layer may reattach a replacement device to it.
+      // layer may reattach a replacement device to it. A part-filled frame is dropped, so the
+      // next one is not stitched across the gap and stamped with the wrong time.
+      this.filled = 0
       return true
     }
     const channels = input.length
     const samples = input[0].length
     for (let i = 0; i < samples; i += 1) {
+      if (this.filled === 0) this.start = currentFrame + i
       let sum = 0
       for (let c = 0; c < channels; c += 1) sum += input[c][i]
       // Average, not sum: a stereo source summed would clip on anything loud.
@@ -51,7 +62,7 @@ class PcmFramer extends AudioWorkletProcessor {
         this.filled = 0
         // Transferred, not copied: this runs on the audio thread and must not allocate more
         // than it has to.
-        this.port.postMessage(frame, [frame.buffer])
+        this.port.postMessage({ pcm: frame, index: this.start }, [frame.buffer])
       }
     }
     return true

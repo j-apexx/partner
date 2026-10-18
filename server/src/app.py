@@ -30,6 +30,8 @@ from runtime import LlmRuntime, LlmRuntimeHolder
 from store.control import NULL_CONTROL
 from store.persistence import NullPersistence
 from transcriber import FasterWhisperTranscriber
+from whisper_config import SwappableTranscriber, WhisperRuntime, WhisperSettings, from_env
+from whisper_config import stored_overrides as whisper_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +63,6 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Load up front rather than on the first connection: a cold install downloads
-        # several hundred MB, and we would otherwise hang the first client.
-        preload = asyncio.create_task(_preload(app), name="preload-model")
         # Opens pools and probes the stores. Logs and degrades rather than raising: a database
         # that is down must not stop a server whose transcription is entirely local.
         await app.state.persistence.start()
@@ -71,6 +70,12 @@ def create_app(
         # read. Before this line the server is configured exactly as the environment says it
         # is, which is also where it stays if any of this fails.
         app.state.control = app.state.persistence.control
+        # Before the model loads, so a Whisper model chosen in the dashboard is the one loaded
+        # rather than loaded after the environment's.
+        await _load_whisper_config(app)
+        # Load up front rather than on the first connection: a cold install downloads
+        # several hundred MB, and we would otherwise hang the first client.
+        preload = asyncio.create_task(_preload(app), name="preload-model")
         await _load_llm_config(app)
         # And from here on, keep an eye on the row: see `_reload_loop`. Started after the first
         # read so the two cannot overlap, and before `yield` so it is running by the time any
@@ -93,7 +98,8 @@ def create_app(
             reload_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await reload_task
-            app.state.transcriber.shutdown()
+            with contextlib.suppress(Exception):
+                await app.state.whisper.shutdown()
             if app.state.caption_engine is not None:
                 app.state.caption_engine.shutdown()
             # Async, unlike the other two: these close httpx connection pools. The holder owns
@@ -111,7 +117,14 @@ def create_app(
     app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.ready = asyncio.Event()
-    app.state.transcriber = transcriber or _build_transcriber(settings)
+    # Every session holds this handle; a Whisper change from the dashboard swaps the model
+    # inside it (see `whisper_config.py`).
+    app.state.transcriber = SwappableTranscriber(transcriber or _build_transcriber(settings))
+    app.state.whisper = WhisperRuntime(
+        base=from_env(settings),
+        transcriber=app.state.transcriber,
+        build=None if transcriber is not None else _whisper_builder(settings),
+    )
     app.state.caption_engine = caption_engine or _build_caption_engine(settings)
     # The answer configuration, which comes from the database rather than the environment and
     # can change while the server is up. Everything downstream reads it through the holder;
@@ -190,6 +203,32 @@ def _build_transcriber(settings: Settings) -> FasterWhisperTranscriber:
         temperatures=settings.temperatures,
         without_timestamps=settings.without_timestamps,
     )
+
+
+def _whisper_builder(settings: Settings):
+    """Builds an unloaded transcriber from the Whisper settings an admin chose."""
+
+    def build(whisper: WhisperSettings) -> FasterWhisperTranscriber:
+        return _build_transcriber(settings.model_copy(update=whisper.model_dump()))
+
+    return build
+
+
+async def _load_whisper_config(app: FastAPI) -> None:
+    """Apply the stored Whisper overrides at startup. Never raises; on failure the env applies."""
+    control = app.state.control
+    if not control.available:
+        return
+    try:
+        async with asyncio.timeout(app.state.settings.db_connect_timeout_s):
+            stored = await control.load_llm_config()
+    except Exception:
+        logger.exception("could not read the stored Whisper settings; the environment's apply")
+        return
+    overrides = whisper_overrides(stored.overrides) if stored else {}
+    if overrides:
+        app.state.whisper.prepare(overrides)
+        logger.info("Whisper settings from the database: %s", overrides)
 
 
 def _build_caption_engine(settings: Settings):
@@ -441,7 +480,19 @@ async def _reload_loop(app: FastAPI) -> None:
 
 
 async def _preload(app: FastAPI) -> None:
-    await app.state.transcriber.load_async()
+    try:
+        await app.state.transcriber.load_async()
+    except Exception as exc:
+        whisper: WhisperRuntime = app.state.whisper
+        if whisper.active == whisper.base:
+            raise
+        # The model chosen in the dashboard will not load. Fall back to the environment's, so
+        # a bad setting cannot keep the server from transcribing; the dashboard shows why.
+        logger.exception("the stored Whisper settings would not load; using the environment's")
+        app.state.transcriber.inner = _build_transcriber(app.state.settings)
+        whisper.active = whisper.base
+        whisper.error = f"{type(exc).__name__}: {exc}"
+        await app.state.transcriber.load_async()
     # Ready as soon as the transcription model is up. Captions are an enhancement: waiting
     # for them would delay every client, and failing on them would take down a server that
     # is perfectly capable of producing transcripts.

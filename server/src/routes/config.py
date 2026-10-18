@@ -41,6 +41,8 @@ from llm_config import (
 )
 from runtime import LlmRuntime
 from store.control import ControlStore, StoredLlmConfig
+from whisper_config import WHISPER_FIELDS, WHISPER_MODELS, WhisperPatch, WhisperRuntime
+from whisper_config import stored_overrides as whisper_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +93,11 @@ async def clear_llm_config(
     control: ControlDep,
     admin: AdminDep,
 ) -> dict:
-    """Drop every override, including the keys: back to exactly what the environment says."""
-    stored = await control.clear_llm_overrides(by=admin.id)
+    """Drop every answer override, including the keys: back to the defaults.
+
+    Names the answer fields rather than clearing the row, which also holds the Whisper settings.
+    """
+    stored = await control.clear_llm_overrides(list(LLM_OVERRIDABLE), by=admin.id)
     await apply(request, stored, reason=f"DELETE by {admin.email}")
     return await snapshot(request, control, stored)
 
@@ -201,6 +206,81 @@ async def clear_key_cooldown(
     return await snapshot(request, control)
 
 
+# ------------------------------------------------------------------ whisper
+
+
+@router.get("/whisper")
+async def get_whisper_config(request: Request, control: ControlDep, account: AccountDep) -> dict:
+    """The Whisper settings in force, which of them are overridden, and any model loading."""
+    return await whisper_snapshot(request, control)
+
+
+@router.patch("/whisper")
+async def patch_whisper_config(
+    patch: WhisperPatch, request: Request, control: ControlDep, admin: AdminDep
+) -> dict:
+    """Change one or more Whisper settings. The new model loads in the background; the current
+    one keeps transcribing until it is ready."""
+    values = patch.model_dump(exclude_none=True)
+    if not values:
+        raise error(422, "empty_patch", "send at least one setting to change")
+    stored = await control.patch_llm_config(values, by=admin.id)
+    _apply_whisper(request, stored, reason=f"PATCH by {admin.email}")
+    return await whisper_snapshot(request, control, stored)
+
+
+@router.delete("/whisper")
+async def clear_whisper_config(request: Request, control: ControlDep, admin: AdminDep) -> dict:
+    """Drop every Whisper override: back to what the environment says."""
+    stored = await control.clear_llm_overrides(list(WHISPER_FIELDS), by=admin.id)
+    _apply_whisper(request, stored, reason=f"DELETE by {admin.email}")
+    return await whisper_snapshot(request, control, stored)
+
+
+@router.delete("/whisper/{field}")
+async def clear_whisper_override(
+    field: str, request: Request, control: ControlDep, admin: AdminDep
+) -> dict:
+    """Drop one Whisper override."""
+    if field not in WHISPER_FIELDS:
+        raise error(404, "unknown_field", f"{field} is not a Whisper setting")
+    stored = await control.clear_llm_overrides([field], by=admin.id)
+    _apply_whisper(request, stored, reason=f"DELETE {field} by {admin.email}")
+    return await whisper_snapshot(request, control, stored)
+
+
+def _apply_whisper(request: Request, stored: StoredLlmConfig, *, reason: str) -> None:
+    overrides = whisper_overrides(stored.overrides)
+    logger.info("Whisper config (%s): %s", reason, overrides or "environment defaults")
+    request.app.state.whisper.apply(overrides)
+
+
+async def whisper_snapshot(
+    request: Request, control: ControlStore, stored: StoredLlmConfig | None = None
+) -> dict:
+    whisper: WhisperRuntime = request.app.state.whisper
+    if stored is None and control.available:
+        stored = await control.load_llm_config()
+    overrides = dict(whisper.overrides)
+    return {
+        "effective": whisper.settings.model_dump(),
+        "overrides": overrides,
+        "defaults": whisper.base.model_dump(),
+        "sources": {name: ("db" if name in overrides else "env") for name in WHISPER_FIELDS},
+        "models": list(WHISPER_MODELS),
+        "active": whisper.transcriber.description,
+        "loading": (
+            f"{whisper.pending.whisper_model} "
+            f"({whisper.pending.whisper_device}/{whisper.pending.whisper_compute_type})"
+            if whisper.pending is not None
+            else None
+        ),
+        "error": whisper.error,
+        "updated_at": stored.updated_at if stored else None,
+        "updated_by": stored.updated_by if stored else None,
+    }
+
+
 # ------------------------------------------------------------------ bad requests
 
 
@@ -230,6 +310,8 @@ def _explain(errors: list[dict]) -> str:
                 f"{field} is write-only: add a key with POST /v1/config/llm/keys/{provider} "
                 f"and remove one by its fingerprint, so a redacted list can never be sent back"
             )
+        elif item.get("type") == "extra_forbidden" and field in WHISPER_FIELDS:
+            parts.append(f"{field} is a Whisper setting: change it with PATCH /v1/config/whisper")
         elif item.get("type") == "extra_forbidden" and field in Settings.model_fields:
             parts.append(
                 f"{field} is configured by the environment (MS_{field.upper()}) and cannot be "

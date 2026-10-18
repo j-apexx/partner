@@ -29,8 +29,12 @@ export interface CaptureOptions {
   speaker: boolean
   /** Dev replay: a decoded WAV per source, instead of a device. */
   wav?: { mic?: ArrayBuffer; speaker?: ArrayBuffer; micDelayS?: number }
-  onFrame(source: Source, pcm: Int16Array): void
-  /** A device that went away and came back: the sample index restarts at 0 for that source. */
+  /** `index` is the frame's first sample on the shared audio clock; see `worklet.ts`. */
+  onFrame(source: Source, pcm: Int16Array, index: number): void
+  /**
+   * A device that went away and came back. Its frames stay on the shared clock, but the server
+   * is told, so it starts a fresh utterance rather than joining audio from two devices.
+   */
   onRestart(source: Source): void
   notice(level: 'info' | 'warning' | 'error', text: string): void
 }
@@ -82,7 +86,10 @@ export async function startCapture(options: CaptureOptions): Promise<Capture> {
       numberOfOutputs: 1,
       processorOptions: { frameSamples: FRAME_SAMPLES },
     })
-    framer.port.onmessage = (event) => options.onFrame(source, event.data as Int16Array)
+    framer.port.onmessage = (event) => {
+      const { pcm, index } = event.data as { pcm: Int16Array; index: number }
+      options.onFrame(source, pcm, index)
+    }
     node.connect(framer)
     framer.connect(sink)
     return framer

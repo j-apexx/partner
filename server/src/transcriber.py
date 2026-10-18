@@ -186,3 +186,11 @@ class FasterWhisperTranscriber:
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
         self._model = None
+
+    def retire(self) -> None:
+        """Release the model once the transcriptions already running on it have finished.
+
+        For a model being replaced while the server keeps running. Blocking: call from a thread.
+        """
+        self._pool.shutdown(wait=True)
+        self._model = None

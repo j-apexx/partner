@@ -57,6 +57,14 @@ def test_the_quick_contract_keeps_the_rules_that_are_about_the_medium(banned):
     assert banned in QUICK_OUTPUT_CONTRACT
 
 
+def test_the_quick_contract_never_asks_the_interviewer_anything():
+    """The pre-answer fills the gap before the full answer and is spoken as its first words, so
+    it is always a statement -- even for a question that was cut off."""
+    assert "Never ask anything" in QUICK_OUTPUT_CONTRACT
+    assert "make sure I have the question right" not in QUICK_OUTPUT_CONTRACT
+    assert "most likely reading" in QUICK_OUTPUT_CONTRACT
+
+
 def test_the_quick_contract_asks_for_an_opening_rather_than_an_answer():
     """The guard against the two contracts drifting into each other.
 
@@ -113,7 +121,7 @@ def test_the_quick_contract_asks_for_both_cadences():
 
 def test_a_cut_off_question_asks_for_more_rather_than_claiming_completeness():
     """You cannot have finished answering a question you could not read."""
-    index = QUICK_OUTPUT_CONTRACT.index("cannot tell what is being asked")
+    index = QUICK_OUTPUT_CONTRACT.index("cannot tell exactly what is being asked")
     assert VERDICT_MORE in QUICK_OUTPUT_CONTRACT[index : index + 120]
 
 

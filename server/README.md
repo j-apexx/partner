@@ -61,9 +61,15 @@ keys and no answers. Transcription is unaffected and still entirely local.
 
 The environment settings worth touching:
 
+The five `MS_WHISPER_*` settings below are only the starting values: an admin can change them
+on the dashboard's Settings page (`PATCH /v1/config/whisper`). A saved value is stored in the
+database, overrides the environment, and survives a restart. The new model loads in the
+background and replaces the running one once it is ready; a model that fails to load leaves the
+current one running and the dashboard shows why.
+
 | variable                   | default | notes                                                      |
 | -------------------------- | ------- | ---------------------------------------------------------- |
-| `MS_WHISPER_MODEL`         | `small` | `tiny`/`base`/`small`/`medium`/`large-v3`                   |
+| `MS_WHISPER_MODEL`         | `base`  | `tiny`/`base`/`small`/`medium`/`large-v3`                   |
 | `MS_WHISPER_DEVICE`        | `cpu`   | `cuda` if you have a GPU                                    |
 | `MS_WHISPER_COMPUTE_TYPE`  | `int8`  | measure with `src/bench.py`; `int8_float32`, `float32`, `float16` |
 | `MS_WHISPER_CPU_THREADS`   | `0`     | 0 lets CTranslate2 decide (maps to `intra_threads`)         |

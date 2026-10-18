@@ -17,6 +17,20 @@ near-identical words match each other puts it at 0.70.
 
 Requiring both matters: dropping something the user actually said is far worse than printing a
 duplicate, and the speaker channel is active during plenty of genuine cross-talk.
+
+**The text check alone misses most real echo.** Whisper hears the echoed copy through speakers,
+a room and the browser's own noise suppression, and writes different words for it: "I'm Robert
+killing. I'm a senior network engineer" came back off the mic as "I'm Robert Kelly and I'm the
+senior director", a Jaccard of 0.12. And when the server is behind, the speaker line it would
+compare against may never be transcribed at all.
+
+So there is a second, acoustic test that needs no text: :func:`envelope_correlation`. An echo's
+loudness rises and falls with the meeting audio it is a copy of, syllable for syllable, a few
+tens of milliseconds later; the user's own voice, even talking over the interviewer, does not.
+A mic utterance over speaker speech whose 20 ms loudness envelope correlates with the speaker's
+is an echo, whatever the transcriber made of it. This works only when the two sources share a
+timeline -- the desktop client stamps both from one audio clock -- and a client that does not
+simply never passes it, leaving the text test as before.
 """
 
 from __future__ import annotations
@@ -25,7 +39,10 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 
+import numpy as np
+
 from filters import normalize_text, token_containment, token_jaccard
+from meeting_protocol import SAMPLE_RATE
 from segmenter import SpeechInterval
 
 logger = logging.getLogger(__name__)
@@ -94,3 +111,129 @@ class EchoSuppressor:
                 logger.debug("suppressing echoed mic final: %s", text)
                 return True
         return False
+
+
+# ------------------------------------------------------------------ the acoustic test
+
+#: The loudness envelope's resolution: 20 ms, the client's frame size, and fine enough to follow
+#: syllables (~4-6 per second) with several points each.
+ENVELOPE_FRAME = SAMPLE_RATE // 50
+#: The envelope is compared over this dynamic range below its peak. Deeper than that is the
+#: noise floor -- or the browser's noise suppression gating to digital zero -- and letting it in
+#: would make every two silences look alike.
+_ENVELOPE_RANGE_DB = 40.0
+#: Below this much variation, a stretch of speaker audio is not speech worth comparing against.
+_MIN_SPEAKER_SWING_DB = 15.0
+
+
+class EnergyTrack:
+    """Loudness per 20 ms frame of one source, on that source's sample timeline.
+
+    A ring buffer, so it costs a few kilobytes however long the meeting runs. ``seconds`` must
+    cover the longest utterance the segmenter emits plus the time it spends queued for
+    transcription, or the speaker frames are overwritten before the mic line is checked.
+    """
+
+    def __init__(self, seconds: float = 120.0) -> None:
+        self._size = int(seconds * SAMPLE_RATE / ENVELOPE_FRAME)
+        self._frame = np.full(self._size, -1, dtype=np.int64)
+        self._sumsq = np.zeros(self._size)
+        self._count = np.zeros(self._size, dtype=np.int64)
+
+    def reset(self) -> None:
+        """Forget everything: the timeline restarted, so old frames describe other audio."""
+        self._frame.fill(-1)
+
+    def feed(self, pcm: bytes | bytearray | memoryview, sample_index: int) -> None:
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        if not len(samples):
+            return
+        first = sample_index // ENVELOPE_FRAME
+        last = (sample_index + len(samples) - 1) // ENVELOPE_FRAME
+        for frame in range(first, last + 1):
+            lo = max(frame * ENVELOPE_FRAME, sample_index) - sample_index
+            hi = min((frame + 1) * ENVELOPE_FRAME, sample_index + len(samples)) - sample_index
+            slot = frame % self._size
+            if self._frame[slot] != frame:
+                self._frame[slot] = frame
+                self._sumsq[slot] = 0.0
+                self._count[slot] = 0
+            part = samples[lo:hi]
+            self._sumsq[slot] += float(part @ part)
+            self._count[slot] += hi - lo
+
+    def levels(self, first_frame: int, count: int) -> np.ndarray:
+        """dB per frame for ``count`` frames from ``first_frame``; NaN where nothing arrived."""
+        frames = np.arange(first_frame, first_frame + count)
+        slots = frames % self._size
+        known = (self._frame[slots] == frames) & (self._count[slots] > 0)
+        out = np.full(count, np.nan)
+        out[known] = 10 * np.log10(self._sumsq[slots[known]] / self._count[slots[known]] + 1.0)
+        return out
+
+
+def _shape(levels: np.ndarray) -> np.ndarray:
+    """Clip to the top of the range and smooth a little, keeping NaN where there was no audio."""
+    known = np.isfinite(levels)
+    if not known.any():
+        return levels
+    floor = np.nanmax(levels) - _ENVELOPE_RANGE_DB
+    clipped = np.where(known, np.maximum(levels, floor), floor)
+    # Three frames (60 ms): an acoustic delay is not a whole number of frames, and the smoothing
+    # stops a half-frame offset from costing the correlation.
+    smoothed = np.convolve(clipped, np.ones(3) / 3, mode="same")
+    return np.where(known, smoothed, np.nan)
+
+
+@dataclass(frozen=True, slots=True)
+class EnvelopeMatch:
+    #: Pearson correlation of the two loudness envelopes at the best lag.
+    correlation: float
+    #: How much later the mic heard it than the speaker channel carried it, in milliseconds.
+    lag_ms: int
+
+
+def envelope_correlation(
+    mic: EnergyTrack,
+    speaker: EnergyTrack,
+    start_sample: int,
+    end_sample: int,
+    *,
+    max_lag_ms: int = 400,
+    min_frames: int = 25,
+) -> EnvelopeMatch | None:
+    """How closely the mic's loudness over ``[start, end)`` follows the speaker's.
+
+    Searched over ``±max_lag_ms`` -- the room, the output buffer and the two capture paths all
+    add delay -- and the best lag wins. ``None`` when there is too little audio on either side,
+    or when the speaker channel was not carrying speech then.
+    """
+    first = start_sample // ENVELOPE_FRAME
+    count = max(0, (end_sample - start_sample) // ENVELOPE_FRAME)
+    if count < min_frames:
+        return None
+    lag = max(0, max_lag_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
+    m = _shape(mic.levels(first, count))
+    raw = speaker.levels(first - lag, count + 2 * lag)
+    if np.isfinite(raw).sum() < min_frames:
+        return None
+    if np.nanmax(raw) - np.nanmin(raw) < _MIN_SPEAKER_SWING_DB:
+        return None
+    s_all = _shape(raw)
+
+    best: EnvelopeMatch | None = None
+    for shift in range(-lag, lag + 1):
+        # A positive shift compares the mic against *earlier* speaker audio: echo arrives late.
+        s = s_all[lag - shift : lag - shift + count]
+        known = np.isfinite(m) & np.isfinite(s)
+        if known.sum() < min_frames:
+            continue
+        a = m[known] - m[known].mean()
+        b = s[known] - s[known].mean()
+        denom = float(np.sqrt((a @ a) * (b @ b)))
+        if denom <= 1e-9:
+            continue
+        r = float(a @ b) / denom
+        if best is None or r > best.correlation:
+            best = EnvelopeMatch(correlation=r, lag_ms=shift * ENVELOPE_FRAME * 1000 // SAMPLE_RATE)
+    return best

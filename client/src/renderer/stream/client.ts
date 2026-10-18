@@ -164,9 +164,14 @@ export class StreamSession {
 
   // ---------------------------------------------------------------- audio
 
-  /** Queue one frame of 16 kHz mono int16. Called from the capture pipeline, per 20 ms. */
-  pushAudio(source: Source, pcm: Int16Array): void {
-    const index = this.sampleIndex.get(source) ?? 0
+  /**
+   * Queue one frame of 16 kHz mono int16. Called from the capture pipeline, per 20 ms.
+   *
+   * `at` is the frame's position on the audio clock both sources share (see `worklet.ts`), and
+   * is sent as its sample index. Without one, each source counts its own samples from 0.
+   */
+  pushAudio(source: Source, pcm: Int16Array, at?: number): void {
+    const index = at !== undefined ? at % SAMPLE_INDEX_MODULUS : (this.sampleIndex.get(source) ?? 0)
     this.sampleIndex.set(source, (index + pcm.length) % SAMPLE_INDEX_MODULUS)
     if (this.queue.length >= MAX_QUEUED_FRAMES) {
       this.queue.shift()
@@ -177,8 +182,9 @@ export class StreamSession {
   }
 
   /**
-   * A capture device was reopened, so this source's sample index restarts at 0. Told to the
-   * server so it does not read the jump as a gap in the audio.
+   * A capture device was reopened. Told to the server so it starts a fresh utterance rather
+   * than joining audio from two devices. Frames stamped from the audio clock carry on from
+   * where the clock is; only the fallback per-source count restarts at 0.
    */
   noteSourceRestart(source: Source, reason = 'device reopened'): void {
     this.sampleIndex.set(source, 0)
@@ -270,7 +276,8 @@ export class StreamSession {
     switch (message.type) {
       case 'ready': {
         this.serverOwnsTranscript = message.transcript_owner === 'server'
-        this.events.status('connected')
+        // Cleared rather than set: the session window's header already says "Live".
+        this.events.status('')
         // The server's setup is for debugging, not for the session window.
         console.info(
           `connected: ${message.model} on ${message.device} (${message.compute_type})` +
@@ -321,6 +328,9 @@ export class StreamSession {
         }
         break
       case 'warning':
+        // `overload` (the transcriber fell behind and dropped an utterance) is for whoever runs
+        // the server -- it is logged and recorded there. Nothing in this window can act on it.
+        if (message.code === 'overload') break
         this.events.notice('warning', message.message)
         break
       case 'error':

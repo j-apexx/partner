@@ -131,14 +131,25 @@ def test_an_environment_only_setting_is_refused_not_ignored():
     control = FakeControlStore()
     with make_client(control) as client:
         response = client.patch(
-            "/v1/config/llm", json={"whisper_model": "large-v3"}, headers=headers_for(client)
+            "/v1/config/llm", json={"partial_model": "large-v3"}, headers=headers_for(client)
         )
     assert response.status_code == 422
     # And it says *why*, naming the variable that does configure it: "Extra inputs are not
     # permitted" would leave the operator guessing.
     message = response.json()["detail"]["message"]
-    assert "whisper_model is configured by the environment" in message
-    assert "MS_WHISPER_MODEL" in message
+    assert "partial_model is configured by the environment" in message
+    assert "MS_PARTIAL_MODEL" in message
+    assert control.overrides == {}
+
+
+def test_a_whisper_setting_sent_to_the_llm_route_points_at_its_own_route():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        response = client.patch(
+            "/v1/config/llm", json={"whisper_model": "large-v3"}, headers=headers_for(client)
+        )
+    assert response.status_code == 422
+    assert "PATCH /v1/config/whisper" in response.json()["detail"]["message"]
     assert control.overrides == {}
 
 

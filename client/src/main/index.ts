@@ -32,6 +32,10 @@ import {
   broadcast,
   captionsWindow,
   fitSessionHeight,
+  setSessionCollapsed,
+  sessionDragEnd,
+  sessionDragMove,
+  sessionDragStart,
   openMain,
   sessionWindow,
   toggleCaptions,
@@ -138,6 +142,16 @@ function register(): void {
   // The overlay asks for the height its content needs (and only the overlay is resized).
   ipcMain.on('ms:window:fitHeight', (event, height: unknown) => {
     if (sender(event) === sessionWindow() && typeof height === 'number') fitSessionHeight(height)
+  })
+  ipcMain.on('ms:window:dragStart', (event) => {
+    if (sender(event) === sessionWindow()) sessionDragStart()
+  })
+  ipcMain.on('ms:window:dragMove', (event) => {
+    if (sender(event) === sessionWindow()) sessionDragMove()
+  })
+  ipcMain.on('ms:window:dragEnd', () => sessionDragEnd())
+  ipcMain.on('ms:window:setCollapsed', (event, collapsed: unknown) => {
+    if (sender(event) === sessionWindow()) setSessionCollapsed(Boolean(collapsed))
   })
 
   handle('ms:sessions:list', (cursor?: string | null) => {

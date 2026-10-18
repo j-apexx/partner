@@ -49,7 +49,12 @@ function apply(state: CaptionSnapshot, line: CaptionEvent): CaptionSnapshot {
 
 interface Paragraph {
   source: number
-  text: string
+  /**
+   * The finals, kept as separate lines rather than joined into one string: each is rendered as
+   * its own text node, so a new line appends a node instead of rewriting the paragraph -- which
+   * would wipe out whatever the user had selected in it.
+   */
+  lines: string[]
   live?: string
 }
 
@@ -58,14 +63,14 @@ function paragraphs(state: CaptionSnapshot): Paragraph[] {
   const out: Paragraph[] = []
   for (const final of state.finals) {
     const last = out[out.length - 1]
-    if (last && last.source === final.source) last.text += ` ${final.text}`
-    else out.push({ source: final.source, text: final.text })
+    if (last && last.source === final.source) last.lines.push(final.text)
+    else out.push({ source: final.source, lines: [final.text] })
   }
   for (const [key, text] of Object.entries(state.partials)) {
     const source = Number(key)
     const last = out[out.length - 1]
     if (last && last.source === source && !last.live) last.live = text
-    else out.push({ source, text: '', live: text })
+    else out.push({ source, lines: [], live: text })
   }
   return out
 }
@@ -76,6 +81,8 @@ export function Captions() {
   const scroller = useRef<HTMLDivElement | null>(null)
   // Follow new lines only while the view is at the bottom; scrolling up to reread stops it.
   const following = useRef(true)
+  // Paused while the user is selecting text: scrolling would move it out from under them.
+  const selecting = useRef(false)
 
   useEffect(() => {
     // Subscribe first: the snapshot already includes anything that arrives before it does.
@@ -92,9 +99,20 @@ export function Captions() {
     }
   }, [fontSize])
 
+  // Released anywhere, including outside the text, ends a selection drag.
+  useEffect(() => {
+    const done = () => {
+      selecting.current = false
+    }
+    window.addEventListener('mouseup', done)
+    return () => window.removeEventListener('mouseup', done)
+  }, [])
+
   useLayoutEffect(() => {
     const element = scroller.current
-    if (element && following.current) element.scrollTop = element.scrollHeight
+    if (element && following.current && !selecting.current && !hasSelectionIn(element)) {
+      element.scrollTop = element.scrollHeight
+    }
   }, [state, fontSize])
 
   const onScroll = () => {
@@ -131,6 +149,9 @@ export function Captions() {
       <div
         ref={scroller}
         onScroll={onScroll}
+        onMouseDown={() => {
+          selecting.current = true
+        }}
         className="selectable min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 leading-snug"
         style={{ fontSize }}
       >
@@ -140,16 +161,21 @@ export function Captions() {
           </p>
         ) : (
           shown.map((paragraph, index) => (
-            <p key={index} className="text-zinc-100">
+            <p key={index} className="select-text text-zinc-100">
               <span
                 className={`mr-2 font-semibold ${paragraph.source === 0 ? 'text-accent-400' : 'text-amber-300'}`}
               >
                 {label(paragraph.source)}:
               </span>
-              {paragraph.text}
+              {paragraph.lines.map((line, lineIndex) => (
+                <span key={lineIndex}>
+                  {lineIndex > 0 ? ' ' : ''}
+                  {line}
+                </span>
+              ))}
               {paragraph.live ? (
                 <span className="text-zinc-400">
-                  {paragraph.text ? ' ' : ''}
+                  {paragraph.lines.length ? ' ' : ''}
                   {paragraph.live}
                 </span>
               ) : null}
@@ -158,6 +184,14 @@ export function Captions() {
         )}
       </div>
     </div>
+  )
+}
+
+/** Whether the user has text selected inside `element`. */
+function hasSelectionIn(element: HTMLElement): boolean {
+  const selection = window.getSelection()
+  return Boolean(
+    selection && !selection.isCollapsed && selection.anchorNode && element.contains(selection.anchorNode),
   )
 }
 

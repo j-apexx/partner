@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 
 import { useDeleteSession, useSessions } from '../api/hooks'
 import type { Session } from '../api/types'
-import { Badge, Confirm, Empty, ErrorNote, PageHeader, Spinner, Time, duration } from '../components/ui'
+import { Confirm, Empty, ErrorNote, PageHeader, Spinner, Time, duration } from '../components/ui'
 
 /**
  * Recorded meetings, newest first.
@@ -50,11 +50,6 @@ export default function SessionsPage() {
                     <Link to={`/sessions/${session.id}`} className="btn-link no-underline">
                       <Time at={session.started_at} />
                     </Link>
-                    {session.live ? (
-                      <Badge tone="warn" title="no connection has closed yet">
-                        live
-                      </Badge>
-                    ) : null}
                   </div>
                 </td>
                 <td className="td font-mono text-xs text-zinc-400">{session.client_session_id}</td>

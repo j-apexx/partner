@@ -144,9 +144,9 @@ async def stream(ws: WebSocket) -> None:
         {
             "type": "ready",
             "session_id": session_id,
-            "model": settings.whisper_model,
-            "device": settings.whisper_device,
-            "compute_type": settings.whisper_compute_type,
+            "model": state.whisper.active.whisper_model,
+            "device": state.whisper.active.whisper_device,
+            "compute_type": state.whisper.active.whisper_compute_type,
             "language": session.language,
             "partials": state.caption_engine is not None,
             "captions": (

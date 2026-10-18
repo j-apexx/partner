@@ -185,12 +185,14 @@ def test_a_stored_row_from_a_newer_build_degrades_field_by_field():
         {
             "answer_model": "x/y",
             "answer_provider": "a-provider-this-build-has-never-heard-of",
+            "a_setting_from_a_newer_build": 1,
+            # Shares the row, but belongs to `whisper_config`: skipped, not dropped.
             "whisper_model": "tiny",
             "answer_quick_can_finish": True,
         }
     )
     assert clean == {"answer_model": "x/y", "answer_quick_can_finish": True}
-    assert sorted(dropped) == ["answer_provider", "whisper_model"]
+    assert sorted(dropped) == ["a_setting_from_a_newer_build", "answer_provider"]
 
 
 def test_the_read_path_forgives_a_key_list_written_as_a_string():

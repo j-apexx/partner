@@ -16,7 +16,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
 
-import { Banner, Button, Card, Dot, Spinner, TitleBar, messageOf } from '../ui'
+import { Banner, Button, Card, Spinner, TitleBar, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
 import { SessionView, formatDate } from './SessionView'
 
@@ -287,12 +287,6 @@ function SessionList({
                   <div className="min-w-0">
                     <p className="flex items-center gap-2 truncate text-sm font-medium text-zinc-200">
                       {formatDate(row.started_at)}
-                      {row.live ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
-                          <Dot tone="ok" />
-                          Live
-                        </span>
-                      ) : null}
                     </p>
                     <p className="mt-0.5 truncate text-xs text-zinc-500">
                       {row.profile ? (

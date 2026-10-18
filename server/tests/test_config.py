@@ -180,7 +180,7 @@ def test_the_environment_does_not_configure_the_answer_path(name, monkeypatch):
     assert s.groq_api_keys == []
     assert s.answer_model == ""
     # And the environment half of the configuration is untouched by any of this.
-    assert Settings(_env_file=None).whisper_model == "small"
+    assert Settings(_env_file=None).whisper_model == "base"
 
 
 def test_the_key_rotation_defaults_suit_the_two_stages():

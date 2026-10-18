@@ -27,6 +27,7 @@ import type {
   UpdateUser,
   User,
   UserList,
+  WhisperSnapshot,
 } from './types'
 
 export const keys = {
@@ -35,6 +36,7 @@ export const keys = {
   session: (id: string) => ['sessions', id] as const,
   transcript: (id: string) => ['sessions', id, 'transcript'] as const,
   config: ['config'] as const,
+  whisper: ['config', 'whisper'] as const,
   health: ['health'] as const,
 }
 
@@ -161,6 +163,37 @@ export function useClearCooldown() {
     api<ConfigSnapshot>(`/v1/config/llm/keys/${provider}/${fingerprint}/cooldown`, {
       method: 'DELETE',
     }),
+  )
+}
+
+// ------------------------------------------------------------------ whisper
+
+export function useWhisperConfig() {
+  return useQuery({
+    queryKey: keys.whisper,
+    queryFn: () => api<WhisperSnapshot>('/v1/config/whisper'),
+    // While a new model loads, poll until it is in.
+    refetchInterval: (query) => (query.state.data?.loading ? 2000 : false),
+  })
+}
+
+function useWhisperMutation<T>(request: (input: T) => Promise<WhisperSnapshot>) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: request,
+    onSuccess: (snapshot) => client.setQueryData(keys.whisper, snapshot),
+  })
+}
+
+export function usePatchWhisper() {
+  return useWhisperMutation((body: Record<string, unknown>) =>
+    api<WhisperSnapshot>('/v1/config/whisper', { method: 'PATCH', body }),
+  )
+}
+
+export function useResetWhisper() {
+  return useWhisperMutation((field: string) =>
+    api<WhisperSnapshot>(`/v1/config/whisper/${field}`, { method: 'DELETE' }),
   )
 }
 

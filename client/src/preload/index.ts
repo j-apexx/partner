@@ -69,6 +69,12 @@ const bridge = {
     close: () => ipcRenderer.send('ms:window:close'),
     /** The overlay only: resize to this content height, in CSS pixels. */
     fitHeight: (height: number) => ipcRenderer.send('ms:window:fitHeight', height),
+    /** The overlay only: shrink to the header, or open back up. */
+    setCollapsed: (collapsed: boolean) => ipcRenderer.send('ms:window:setCollapsed', collapsed),
+    /** The overlay only: move the window with the cursor, from a press anywhere on the page. */
+    dragStart: () => ipcRenderer.send('ms:window:dragStart'),
+    dragMove: () => ipcRenderer.send('ms:window:dragMove'),
+    dragEnd: () => ipcRenderer.send('ms:window:dragEnd'),
     onMaximized: (listener: (maximized: boolean) => void) =>
       on('ms:event:maximized', (payload) => listener(Boolean(payload))),
   },

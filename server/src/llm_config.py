@@ -31,6 +31,7 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError, create_model, fie
 
 from config import ANSWER_PROVIDERS, LlmSettings, blank_means_unset, split_keys
 from keypool import fingerprint
+from whisper_config import WHISPER_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,9 @@ def validate_stored(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
     clean: dict[str, Any] = {}
     dropped: list[str] = []
     for name, value in raw.items():
+        if name in WHISPER_FIELDS:
+            # Stored in the same row, but owned by `whisper_config`.
+            continue
         adapter = _ADAPTERS.get(name)
         if adapter is None:
             dropped.append(name)

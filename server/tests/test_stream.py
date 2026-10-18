@@ -435,9 +435,15 @@ def test_echo_from_the_microphone_is_suppressed():
 
 
 def test_genuine_cross_talk_is_not_suppressed():
-    """Overlapping in time but different words: both lines must survive."""
+    """Overlapping in time but different words: both lines must survive the *text* test.
+
+    The acoustic test is off here: this sends the same audio on both sources, which is what an
+    echo sounds like, and it would rightly catch it. It has its own tests below.
+    """
     transcriber = FakeTranscriber(texts=["can we push that to thursday", "totally different"])
-    with make_client(transcriber, echo_suppression=True, echo_hold_ms=50) as client:
+    with make_client(
+        transcriber, echo_suppression=True, echo_hold_ms=50, echo_acoustic=False
+    ) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
             audio = silence(100) + speech(800) + silence(500)
@@ -445,6 +451,89 @@ def test_genuine_cross_talk_is_not_suppressed():
             send_audio(ws, SOURCE_MIC, audio)
             sources = {next_of(ws, "final")["source"] for _ in range(2)}
     assert sources == {SOURCE_MIC, SOURCE_SPEAKER}
+
+
+def own_voice() -> bytes:
+    """Speech with its own rhythm: syllables and pauses that do not line up with `speech()`."""
+    parts = [silence(400)]
+    for i, (on, off) in enumerate(
+        [(220, 90), (160, 140), (300, 70), (180, 200), (260, 110), (140, 90)]
+    ):
+        parts += [speech(on, f0=210, seed=i), silence(off)]
+    return b"".join(parts) + silence(500)
+
+
+def test_an_echo_with_different_words_is_caught_by_its_sound():
+    """What laptop speakers actually produce: the mic's copy transcribed as other words.
+
+    Text alone cannot catch this -- "Robert killing" came back as "Robert Kelly" -- but the
+    mic's loudness follows the speaker's syllable for syllable.
+    """
+    transcriber = FakeTranscriber(
+        texts=["i'm a senior network engineer", "i'm the senior director"]
+    )
+    with make_client(transcriber, echo_suppression=True, echo_hold_ms=50) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            audio = silence(100) + speech(1600) + silence(500)
+            send_audio(ws, SOURCE_SPEAKER, audio)
+            send_audio(ws, SOURCE_MIC, audio)
+            assert next_of(ws, "final")["source"] == SOURCE_SPEAKER
+            ws.send_json({"type": "flush"})
+            ws.send_json({"type": "bye"})
+            messages = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    messages.append(ws.receive_json())
+    assert not [m for m in messages if m.get("type") == "final"]
+
+
+def test_your_own_voice_over_theirs_survives_the_sound_test():
+    """Talking over the interviewer is not echo: different rhythm, so both lines stay."""
+    transcriber = FakeTranscriber(texts=["can we push that to thursday", "totally different"])
+    with make_client(transcriber, echo_suppression=True, echo_hold_ms=50) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            send_audio(ws, SOURCE_SPEAKER, silence(100) + speech(1600) + silence(500))
+            send_audio(ws, SOURCE_MIC, own_voice())
+            sources = {next_of(ws, "final")["source"] for _ in range(2)}
+    assert sources == {SOURCE_MIC, SOURCE_SPEAKER}
+
+
+def test_an_echoed_live_caption_is_taken_off_the_screen():
+    """The mic's caption of the meeting audio shows briefly, then is cleared, not left up."""
+    engine = FakeCaptionEngine(["our network", "our network is primarily"])
+    with make_client(
+        FakeTranscriber(texts=["our network is primarily"]),
+        caption_engine=engine,
+        echo_suppression=True,
+        echo_hold_ms=50,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            audio = silence(100) + speech(1800) + silence(800)
+            # Interleaved, as a real client sends them, so each mic frame has its speaker
+            # counterpart on the server already.
+            for offset in range(0, len(audio), 1280):
+                send_audio(ws, SOURCE_SPEAKER, audio[offset : offset + 1280], start=offset // 2)
+                send_audio(ws, SOURCE_MIC, audio[offset : offset + 1280], start=offset // 2)
+            ws.send_json({"type": "bye"})
+            messages = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    messages.append(ws.receive_json())
+    # The echoed segment only. The fake caption engine replays its script after every cut,
+    # silence included, which a real model does not; that later segment proves nothing here.
+    mic = [
+        m["text"]
+        for m in messages
+        if m.get("type") == "partial" and m["source"] == SOURCE_MIC and m["start"] < 1.9
+    ]
+    assert mic and mic[0], "expected the mic caption to show before it was recognised as echo"
+    # Cleared once, and nothing from that echo put back up afterwards.
+    assert mic.count("") == 1
+    assert mic[-1] == ""
+    assert not [m for m in messages if m.get("type") == "final" and m["source"] == SOURCE_MIC]
 
 
 # ---------------------------------------------------------------- live captions

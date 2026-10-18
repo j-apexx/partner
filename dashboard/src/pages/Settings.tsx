@@ -21,6 +21,7 @@ import {
   Warnings,
   type Tone,
 } from '../components/ui'
+import { WhisperSettings } from './WhisperSettings'
 
 /**
  * The answer settings, and the provider keys they run on.
@@ -56,9 +57,13 @@ export default function SettingsPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Answer settings"
-        description="What the server does when somebody presses the ask key. Stored in the database, re-read every minute, and applied to the next ask — no restart, and no reconnect for a meeting already running."
+        title="Settings"
+        description="How the server transcribes, and what it does when somebody presses the ask key. Stored in the database and applied without a restart."
       />
+
+      <WhisperSettings />
+
+      <h2 className="pt-2 text-sm font-semibold uppercase tracking-wide text-zinc-400">Answers</h2>
 
       <Warnings warnings={config.data.warnings} />
       <Engines snapshot={config.data} />

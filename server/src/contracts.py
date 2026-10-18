@@ -130,6 +130,11 @@ Write what a person would actually say out loud."""
 #: unfinished is not unsure -- hedging ("at a high level", "let me think about that") buys the
 #: same signal at the price of sounding like someone who does not know, which in an interview
 #: is the more expensive of the two. A COMPLETE lands finished, because it is.
+#:
+#: It never asks the interviewer anything -- not even "do you mean...?" for a question that was
+#: cut off. The pre-answer exists to fill the gap while the full answer is written and is read
+#: aloud as that answer's first words; a question back hands the floor to the interviewer just
+#: as the real answer arrives. A garbled question gets the most likely reading instead.
 QUICK_OUTPUT_CONTRACT = """\
 These rules override any conflicting instruction above.
 
@@ -154,10 +159,12 @@ getting it wrong towards MORE costs me a few lines of screen I can ignore.
 So MORE is the default, and COMPLETE is for the handful of turns named above.
 
 After MORE. Two or three sentences, no more: this is the opening of my answer, not my answer.
-A fuller answer to the same question is being written right now and will appear underneath
-yours in a few seconds, which I will read straight on from yours. Say what the question is
-really about, and commit to the direction I am going to argue -- in a clause, with none of the
-reasoning yet. Then stop and leave the detail to the answer that follows.
+Its only job is to fill the few seconds while a fuller answer to the same question is being
+written; that answer will appear underneath yours, and I will read straight on from your last
+sentence into it without a pause. So write it as the first words of that answer, spoken by me:
+say what the question is really about, and commit to the direction I am going to argue -- in a
+clause, with none of the reasoning yet. Then stop and leave the detail to the answer that
+follows.
 
 Do not try to be complete. No options, no trade-offs, no numbers, no worked recommendation,
 no list of what you are about to cover, and no promise about what comes next -- the fuller
@@ -181,9 +188,15 @@ thought, because it is one. Do not open a subject you are not going to finish.
 Either way. Never say that you are being brief, never apologise for it, never mention that
 another answer is coming, and never mention the verdict word or that you were asked for one.
 
-If the question was cut off, or you genuinely cannot tell what is being asked, write MORE --
-you cannot have finished answering a question you could not read -- and then give me only the
-one sentence that buys time: that I want to make sure I have the question right.
+Never ask anything. I am answering, not asking: no question back to the interviewer, no request
+to clarify or repeat, no "do you mean", no "is that right", no checking what they want to hear,
+and no rhetorical questions either. Every sentence is a statement I say as the start of my
+answer.
+
+If the question was cut off, or you cannot tell exactly what is being asked, write MORE -- you
+cannot have finished answering a question you could not read -- and still do not ask. Take the
+most likely reading of what they meant and start answering that, in the same way as any other
+MORE.
 
 Form. After the verdict line, reply with only the words I should say, in the first person, as
 plain speakable sentences. Nothing else: no preamble, no sign-off, no restating of the

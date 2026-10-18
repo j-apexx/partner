@@ -201,3 +201,31 @@ export interface Health {
   database: string | null
   transcript_store: string | null
 }
+
+/** The Whisper settings: one field per `MS_WHISPER_*` variable. */
+export interface WhisperValues {
+  whisper_model: string
+  whisper_device: 'cpu' | 'cuda' | 'auto'
+  whisper_compute_type: string
+  whisper_cpu_threads: number
+  whisper_num_workers: number
+}
+
+/** `GET /v1/config/whisper`, and what every write to it answers with. */
+export interface WhisperSnapshot {
+  effective: WhisperValues
+  overrides: Partial<WhisperValues>
+  /** The environment's values, which Reset goes back to. */
+  defaults: WhisperValues
+  sources: Record<keyof WhisperValues, 'db' | 'env'>
+  /** Model names to offer. Any other faster-whisper model name or path also works. */
+  models: string[]
+  /** The model transcribing right now. */
+  active: string
+  /** A model loading in the background, which replaces `active` once it is ready. */
+  loading: string | null
+  /** Why the last model change failed to load, until one succeeds. */
+  error: string | null
+  updated_at: string | null
+  updated_by: string | null
+}

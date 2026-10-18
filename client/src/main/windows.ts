@@ -60,6 +60,13 @@ let main: BrowserWindow | null = null
 let session: BrowserWindow | null = null
 let captions: BrowserWindow | null = null
 
+/**
+ * The overlay's sizing state. Its height follows its content until you resize it yourself;
+ * from then on your height is kept, and longer answers scroll. Collapsing shrinks it to the
+ * header and remembers the height to come back to.
+ */
+const overlay = { userSized: false, collapsed: false, expandedHeight: 0 }
+
 function load(window: BrowserWindow, route: string): void {
   // electron-vite sets this in dev; a packaged build has files on disk and no server.
   const devServer = process.env.ELECTRON_RENDERER_URL
@@ -147,6 +154,13 @@ export function openSession(): BrowserWindow {
   // `floating` rather than plain `true`: it has to stay above a maximised meeting window, and
   // the higher levels ("screen-saver") also sit above OS dialogs, which is not ours to do.
   session.setAlwaysOnTop(true, 'floating')
+  overlay.userSized = false
+  overlay.collapsed = false
+  // `will-resize` fires only for a resize the user makes (by dragging an edge), never for our
+  // own `setBounds`. A width-only drag keeps the auto-fit: the text just reflows.
+  session.on('will-resize', (_event, next) => {
+    if (session && next.height !== session.getBounds().height) overlay.userSized = true
+  })
   session.once('ready-to-show', () => session?.show())
   session.on('closed', () => {
     session = null
@@ -164,12 +178,69 @@ export function openSession(): BrowserWindow {
  */
 export function fitSessionHeight(height: number): void {
   const window = sessionWindow()
-  if (!window || !Number.isFinite(height)) return
+  if (!window || !Number.isFinite(height) || overlay.collapsed || overlay.userSized) return
+  setSessionHeight(window, height)
+}
+
+/**
+ * Moving the overlay by dragging anywhere on it, rather than by a title bar.
+ *
+ * Done here, from the OS cursor position, instead of with `-webkit-app-region: drag`: a drag
+ * region swallows every mouse event, so the answers under it could no longer be scrolled with
+ * the wheel or by their scrollbar. And the cursor is read here rather than sent from the page,
+ * because this side measures it in the same units as the window's position, whatever the
+ * display scaling.
+ */
+let dragFrom: { cursor: Electron.Point; window: Electron.Rectangle } | null = null
+
+export function sessionDragStart(): void {
+  const window = sessionWindow()
+  if (!window) return
+  dragFrom = { cursor: screen.getCursorScreenPoint(), window: window.getBounds() }
+}
+
+export function sessionDragMove(): void {
+  const window = sessionWindow()
+  if (!window || !dragFrom) return
+  const cursor = screen.getCursorScreenPoint()
+  // The full bounds, with the size from the start of the drag: moving by position alone on a
+  // scaled display can grow the window a pixel per move as the size is re-rounded.
+  window.setBounds({
+    ...dragFrom.window,
+    x: dragFrom.window.x + cursor.x - dragFrom.cursor.x,
+    y: dragFrom.window.y + cursor.y - dragFrom.cursor.y,
+  })
+}
+
+export function sessionDragEnd(): void {
+  dragFrom = null
+}
+
+/** Collapse the overlay to its header, or open it back up to the height it had. */
+export function setSessionCollapsed(collapsed: boolean): void {
+  const window = sessionWindow()
+  if (!window || collapsed === overlay.collapsed) return
+  overlay.collapsed = collapsed
+  if (collapsed) {
+    overlay.expandedHeight = window.getBounds().height
+    // A header-only window has nothing to drag taller; it opens with the + button.
+    window.setResizable(false)
+    setSessionHeight(window, OVERLAY_HEADER_HEIGHT)
+  } else {
+    window.setResizable(true)
+    // Back to the height it had before it was collapsed.
+    setSessionHeight(window, overlay.expandedHeight)
+  }
+}
+
+function setSessionHeight(window: BrowserWindow, height: number): void {
   const bounds = window.getBounds()
   const area = screen.getDisplayMatching(bounds).workArea
   const max = Math.max(OVERLAY_HEADER_HEIGHT, area.y + area.height - bounds.y - OVERLAY_MARGIN)
   const next = Math.min(max, Math.max(OVERLAY_HEADER_HEIGHT, Math.ceil(height)))
   if (next !== bounds.height) window.setBounds({ ...bounds, height: next })
+  // An answer can grow the window mid-drag; the drag must not put the old height back.
+  if (dragFrom) dragFrom.window.height = next
 }
 
 /** Open the caption window, or close it if it is already open. */

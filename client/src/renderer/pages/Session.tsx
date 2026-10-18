@@ -8,9 +8,9 @@
  * ask against a server with no transcript store has to carry one.
  * When it is wanted, the Transcript button opens it in a window of its own (`Captions.tsx`).
  *
- * What is on screen, top to bottom: a draggable header with the Ask and End buttons, the status
- * line, and the answers -- newest first, because the one you are reading is the one that just
- * arrived.
+ * What is on screen, top to bottom: a header (Live, then Ask, Transcript, collapse and
+ * the X that ends the session), a status line while connecting, and the answers -- newest
+ * first, because the one you are reading is the one that just arrived.
  *
  * Each answer is laid out as the CLI lays it out: the pre-answer labelled and dimmer, the answer
  * proper labelled below it, and a closing note when there is something to say -- a truncation,
@@ -20,7 +20,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
-import { SOURCE_MIC, type Source } from '@shared/protocol'
 import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
@@ -38,7 +37,6 @@ export function Session() {
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [answers, setAnswers] = useState<Answer[]>([])
   const [notices, setNotices] = useState<Notice[]>([])
-  const [capturing, setCapturing] = useState<Source[] | null>(null)
   const [fatal, setFatal] = useState<string | null>(null)
   const [shortcut, setShortcut] = useState<string>('')
   const [shortcutFailed, setShortcutFailed] = useState(false)
@@ -52,22 +50,26 @@ export function Session() {
   const header = useRef<HTMLElement | null>(null)
   const content = useRef<HTMLDivElement | null>(null)
 
-  // The window is as tall as what it shows: the header, plus the content's natural height
-  // unless collapsed. Re-measured whenever the content changes size -- an answer streaming in,
-  // a notice arriving or leaving -- and the main process caps it at the screen's bottom edge,
-  // past which the content scrolls.
+  // Only while the session is first opening -- through the first answer -- the window is as tall
+  // as what it shows: the header plus the content's natural height. After that it keeps its
+  // height, so later answers scroll inside it instead of resizing the window under the user.
+  const [fitting, setFitting] = useState(true)
+
   useLayoutEffect(() => {
+    window.ms.window.setCollapsed(collapsed)
+  }, [collapsed])
+
+  useLayoutEffect(() => {
+    if (!fitting || collapsed || !content.current) return
     const fit = () => {
       const top = header.current?.offsetHeight ?? 0
-      const rest = collapsed ? 0 : (content.current?.offsetHeight ?? 0)
-      window.ms.window.fitHeight(top + rest)
+      window.ms.window.fitHeight(top + (content.current?.offsetHeight ?? 0))
     }
     fit()
-    if (collapsed || !content.current) return
     const observer = new ResizeObserver(fit)
     observer.observe(content.current)
     return () => observer.disconnect()
-  }, [collapsed])
+  }, [collapsed, fitting])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
     noticeId.current += 1
@@ -103,12 +105,16 @@ export function Session() {
           setAnswers((previous) =>
             previous.map((answer) => (answer.askId === askId ? appendDelta(answer, stage, text) : answer)),
           ),
-        end: (askId, reason, quickOnly) =>
+        end: (askId, reason, quickOnly) => {
           setAnswers((previous) =>
             previous.map((answer) =>
               answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer,
             ),
-          ),
+          )
+          // The first answer is in: one last fit to its final size (next frame, once it has
+          // rendered), then the window holds its height.
+          requestAnimationFrame(() => requestAnimationFrame(() => setFitting(false)))
+        },
         transcript: (kind, source, text) => window.ms.captions.push({ kind, source, text }),
       })
       stream.current = session
@@ -120,14 +126,13 @@ export function Session() {
           mic: config.captureMic,
           speaker: config.captureSpeaker,
           wav,
-          onFrame: (source, pcm) => session.pushAudio(source, pcm),
+          onFrame: (source, pcm, index) => session.pushAudio(source, pcm, index),
           onRestart: (source) => session.noteSourceRestart(source),
           notice,
         })
-        if (!cancelled) setCapturing(capture.current.active)
       } catch (cause) {
         // Nothing to transcribe means nothing to answer from, so this one is fatal -- said
-        // plainly, with the End button still there to get back to the dashboard.
+        // plainly, with the X still there to end it and get back to the dashboard.
         setFatal(messageOf(cause))
       }
     }
@@ -141,12 +146,11 @@ export function Session() {
   }, [notice])
 
   const ask = useCallback(() => {
+    // Opened on every ask, even one that is refused: the answer, or the notice saying why
+    // there is none, is in the part a collapsed overlay hides.
+    setCollapsed(false)
     const askId = stream.current?.ask()
-    if (askId) {
-      setAnswers((previous) => [openAnswer(askId), ...previous])
-      // An answer is on its way; a collapsed overlay would hide it.
-      setCollapsed(false)
-    }
+    if (askId) setAnswers((previous) => [openAnswer(askId), ...previous])
   }, [])
 
   // Whether the caption window is open, so the Transcript button can show it.
@@ -179,27 +183,25 @@ export function Session() {
     await window.ms.session.end()
   }
 
+  const dragHandlers = useWindowDrag()
+
   const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col" {...dragHandlers}>
       <header
         ref={header}
         className={`flex h-11 shrink-0 items-center justify-between gap-2 pl-3 pr-1.5 ${
           collapsed ? '' : 'border-b border-white/[0.06]'
         }`}
-        style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
       >
         <div className="flex min-w-0 items-center gap-2">
           <Dot tone={tone} />
           <p className="truncate text-[13px] font-medium text-zinc-200">
             {connection === 'open' ? 'Live' : connection === 'connecting' ? 'Connecting' : 'Offline'}
-            {capturing ? (
-              <span className="font-normal text-zinc-500"> · {capturing.map(sourceName).join(' + ')}</span>
-            ) : null}
           </p>
         </div>
-        <div className="flex items-center gap-1" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+        <div className="flex items-center gap-1">
           <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
             Ask
           </Button>
@@ -211,9 +213,6 @@ export function Session() {
             onClick={() => window.ms.captions.toggle()}
           >
             Transcript
-          </Button>
-          <Button variant="danger" size="sm" onClick={() => void end()}>
-            End
           </Button>
           <button
             type="button"
@@ -227,6 +226,17 @@ export function Session() {
               {collapsed ? <path d="M3 8h10M8 3v10" /> : <path d="M3 8h10" />}
             </svg>
           </button>
+          <button
+            type="button"
+            title="End session"
+            aria-label="End session"
+            onClick={() => void end()}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-red-500 hover:text-white"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
         </div>
       </header>
 
@@ -235,9 +245,13 @@ export function Session() {
       <div className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
         <div ref={content}>
           <div className="space-y-2 px-3 pt-2.5">
-            <p className="selectable truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
-              {status}
-            </p>
+            {/* Only while there is something to say -- connecting, reconnecting, the model
+                loading. Once connected the header's "Live" says it. */}
+            {status ? (
+              <p className="truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
+                {status}
+              </p>
+            ) : null}
             {shortcutFailed ? (
               <Banner kind="warning">
                 {shortcut} is already taken by another app, so the global shortcut is off. The Ask
@@ -265,8 +279,8 @@ export function Session() {
             ) : (
               <ul className="space-y-3">
                 {answers.map((answer, index) => (
-                  <li key={answer.askId} className={index > 0 ? 'opacity-60 transition-opacity hover:opacity-100' : ''}>
-                    <AnswerView answer={answer} />
+                  <li key={answer.askId} className="group">
+                    <AnswerView answer={answer} dimmed={index > 0} />
                   </li>
                 ))}
               </ul>
@@ -278,30 +292,106 @@ export function Session() {
   )
 }
 
-function AnswerView({ answer }: { answer: Answer }) {
+/**
+ * Move the window by pressing anywhere on it and dragging -- not just the header.
+ *
+ * Presses on a button, a link or a field are left alone, and so is one on a scrollbar, so
+ * those still work. The page is not text-selectable, since a press-and-drag on an answer now
+ * moves the window.
+ */
+function useWindowDrag() {
+  const dragging = useRef(false)
+  const frame = useRef(0)
+
+  const onPointerDown = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return
+    const target = event.target as HTMLElement
+    if (target.closest('button, a, input, textarea, select, kbd')) return
+    if (onScrollbar(target, event.clientX, event.clientY)) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    dragging.current = true
+    window.ms.window.dragStart()
+  }
+
+  const onPointerMove = () => {
+    if (!dragging.current || frame.current) return
+    // One move per frame: pointer events can arrive far faster than the window can be moved.
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0
+      if (dragging.current) window.ms.window.dragMove()
+    })
+  }
+
+  const stop = (event: React.PointerEvent<HTMLElement>) => {
+    if (!dragging.current) return
+    dragging.current = false
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    window.ms.window.dragEnd()
+  }
+
+  return { onPointerDown, onPointerMove, onPointerUp: stop, onPointerCancel: stop }
+}
+
+/** Whether a press at (x, y) landed on the scrollbar of `target` or one of its ancestors. */
+function onScrollbar(target: HTMLElement, x: number, y: number): boolean {
+  for (let element: HTMLElement | null = target; element; element = element.parentElement) {
+    if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
+      const rect = element.getBoundingClientRect()
+      if (x >= rect.left + element.clientLeft + element.clientWidth) return true
+      if (y >= rect.top + element.clientTop + element.clientHeight) return true
+    }
+  }
+  return false
+}
+
+/**
+ * One answer. `dimmed` for the older ones: their text is greyed until hovered. Done with text
+ * colour rather than `opacity`, which on this see-through window would let the desktop show
+ * through the card and its text.
+ */
+function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boolean }) {
   const note = closingNote(answer)
+  // The primary answer is still being written: shown after the pre-answer until its first words
+  // arrive, and beside its label while it streams.
+  const hasPrimary = answer.blocks.some((block) => block.stage === 'primary')
+  const waitingForPrimary = answer.status === 'streaming' && !hasPrimary
+  const quickText = dimmed ? 'text-zinc-500 group-hover:text-zinc-400' : 'text-zinc-400'
+  const mainText = dimmed ? 'text-zinc-400 group-hover:text-zinc-100' : 'text-zinc-100'
   return (
-    <article className="selectable rounded-xl border border-white/[0.06] bg-zinc-900/70 p-3.5">
+    <article className="rounded-xl border border-white/[0.06] bg-zinc-900 p-3.5">
       <p className="mb-2 text-[11px] font-medium text-zinc-500">
         {new Date(answer.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
       </p>
       {answer.status === 'thinking' ? <Spinner label="Thinking…" /> : null}
       {answer.blocks.map((block, index) => (
         <div key={`${block.stage}-${index}`} className="mb-3 last:mb-0">
-          <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-accent-400">{block.label}</p>
+          <p className="mb-1 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-accent-400">
+            {block.label}
+            {block.stage === 'primary' && answer.status === 'streaming' ? (
+              <span className="h-3 w-3 animate-spin rounded-full border-2 border-zinc-700 border-t-accent-400" aria-label="Writing" />
+            ) : null}
+          </p>
           {/* The pre-answer dimmer than the answer proper: it is scaffolding, true enough to
               say while waiting and abandoned once the real answer lands below it. Dim marks it
               as the thing to read *first* rather than the thing to read. `whitespace-pre-wrap`
               because the server's contract is one speakable sentence per line. */}
           <p
             className={`whitespace-pre-wrap leading-relaxed ${
-              block.stage === 'quick' ? 'text-sm text-zinc-400' : 'text-[15px] text-zinc-100'
-            }`}
+              block.stage === 'quick' ? `text-sm ${quickText}` : `text-[15px] ${mainText}`
+            } transition-colors`}
           >
             {block.text}
           </p>
         </div>
       ))}
+      {waitingForPrimary ? (
+        <div className="mt-1">
+          <Spinner label="Thinking…" />
+        </div>
+      ) : null}
       {note ? (
         <p
           className="mt-2 text-[11px] text-amber-400/90"
@@ -314,9 +404,6 @@ function AnswerView({ answer }: { answer: Answer }) {
   )
 }
 
-function sourceName(source: Source): string {
-  return source === SOURCE_MIC ? 'you' : 'them'
-}
 
 /** Dev replay: the files are read by the main process, which is the only side with a disk. */
 async function loadWavs(config: SessionConfig) {

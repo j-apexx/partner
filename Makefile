@@ -31,7 +31,7 @@ require_node = @node -e 'const [a,b]=process.versions.node.split(".").map(Number
 
 .DEFAULT_GOAL := help
 .PHONY: check-node check-node-client help install install-server setup run-server run-backend run-frontend run-client serve \
-        build package-client createdb migrate adduser first-admin test test-integration test-wire lint format clean
+        build package-client createdb migrate adduser first-admin fetch-models test test-integration test-wire lint format clean
 
 help: ## Show this help
 	@echo "meeting-support"
@@ -53,7 +53,8 @@ install-server: ## Install the server's Python dependencies
 	@# --inexact keeps packages that `make install` added for the rest of the workspace.
 	$(UV) sync --package server --inexact
 
-setup: install-server dashboard/node_modules ## Install deps, create and migrate the database, make the first admin
+setup: install-server dashboard/node_modules ## Install deps, fetch the caption model, migrate the database, make the first admin
+	@$(MAKE) --no-print-directory fetch-models
 	@$(MAKE) --no-print-directory migrate
 	@$(MAKE) --no-print-directory first-admin
 
@@ -105,6 +106,10 @@ serve: build ## Run the API serving the built dashboard from / (one process, one
 	@echo "  http://127.0.0.1:$(PORT)  -- dashboard and API on the same origin"
 	MS_DASHBOARD_DIR=dashboard/dist \
 	  $(UV) run $(ENV_ARG) python server/src/main.py $(SERVER_ARGS)
+
+fetch-models: ## Download the live-caption model into models/ (skipped when already there)
+	@# Without it the server turns live captions off and shows only finished sentences.
+	$(UV) run $(ENV_ARG) python server/src/fetch_models.py
 
 # ------------------------------------------------------------------ database
 

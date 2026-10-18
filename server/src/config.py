@@ -407,7 +407,7 @@ class Settings(BaseSettings):
     # Defaults are tuned for a CPU-only box. `int8` is not automatically the fastest choice:
     # without AVX-512/VNNI the int8 GEMM falls back to an AVX2 path, so on some hosts
     # `int8_float32` or even `float32` wins. Run `scripts/bench.py` and set these per host.
-    whisper_model: str = "small"
+    whisper_model: str = "base"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     #: 0 lets CTranslate2 pick (it maps to intra_threads).
@@ -541,6 +541,19 @@ class Settings(BaseSettings):
     #: exceed one transcription (several seconds on CPU) or echoes slip through unchecked.
     echo_hold_ms: int = 6000
     echo_window_s: float = 3.0
+    #: The acoustic test (see `echo.py`): a mic utterance over speaker speech is an echo when
+    #: its loudness envelope follows the speaker's this closely (Pearson r), whatever its text
+    #: says. Needs a client that stamps both sources from one clock, as the desktop client
+    #: does; with any other, the envelopes never line up and only the text test applies.
+    #: 0.75 over at least a second caught ~all echo in synthetic tests, including quiet echo,
+    #: while dropping none of the user's own speech over the interviewer's.
+    echo_acoustic: bool = True
+    echo_acoustic_correlation: float = 0.75
+    #: Shorter stretches are left to the text test: two unrelated voices can line up by chance
+    #: over a few syllables.
+    echo_acoustic_min_ms: int = 1000
+    #: How far apart the echo and its source may be: room, output buffer and capture latency.
+    echo_acoustic_max_lag_ms: int = 400
 
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).
