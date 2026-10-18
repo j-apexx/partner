@@ -42,7 +42,6 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
 
   useEffect(() => {
     void window.ms.settings.get().then(setSettings)
-    void window.ms.profiles.starter().then(setStarter, () => undefined)
   }, [])
 
   const loadSessions = useCallback(async (after: string | null = null) => {
@@ -73,6 +72,13 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     void loadSessions()
     void loadProfiles()
   }, [loadSessions, loadProfiles])
+
+  // Asked for when the editor opens rather than once at mount: the first profile may start from
+  // the prompt an older build saved, and every one after it from the default.
+  const newProfile = useCallback(async () => {
+    setStarter(await window.ms.profiles.starter().catch(() => ''))
+    setEditing({ profile: null })
+  }, [])
 
   // Keep a valid selection: the profile used last time if it still exists, else the first.
   useEffect(() => {
@@ -191,7 +197,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
             error={profileError}
             selectedId={selectedId}
             onSelect={setSelectedId}
-            onNew={() => setEditing({ profile: null })}
+            onNew={() => void newProfile()}
             onEdit={(profile) => setEditing({ profile })}
             onDelete={removeProfile}
           />
@@ -231,7 +237,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
       {editing ? (
         <ProfileEditor
           profile={editing.profile}
-          starter={profiles && profiles.length > 0 ? '' : starter}
+          starter={starter}
           onSaved={saved}
           onDeleted={deleted}
           onClose={() => setEditing(null)}

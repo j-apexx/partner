@@ -176,11 +176,17 @@ function register(): void {
 
   // ---------------------------------------------------------------- profiles
 
-  handle('ms:profiles:list', async () => (await api<{ profiles: Profile[] }>('/v1/profiles')).profiles)
+  handle('ms:profiles:list', async () => {
+    const { profiles } = await api<{ profiles: Profile[] }>('/v1/profiles')
+    if (profiles.length > 0) store.forgetLegacyPrompt()
+    return profiles
+  })
 
-  handle('ms:profiles:create', (input: ProfileInput) =>
-    api<Profile>('/v1/profiles', { method: 'POST', body: input }),
-  )
+  handle('ms:profiles:create', async (input: ProfileInput) => {
+    const profile = await api<Profile>('/v1/profiles', { method: 'POST', body: input })
+    store.forgetLegacyPrompt()
+    return profile
+  })
 
   handle('ms:profiles:update', (id: string, input: Partial<ProfileInput>) =>
     api<Profile>(`/v1/profiles/${encodeURIComponent(id)}`, { method: 'PATCH', body: input }),

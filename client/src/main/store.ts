@@ -60,9 +60,20 @@ let warnedAboutPlaintext = false
 /** The prompt an older build stored, if there was one. See `load`. */
 let legacy: string | null = null
 
-/** The text a first profile starts from: the old single prompt, or the default. */
+/** The text a new profile starts from: an older build's saved prompt until a profile exists, else the default. */
 export function starterPrompt(): string {
   return legacy ?? DEFAULT_SYSTEM_PROMPT
+}
+
+/**
+ * Stop offering the old single prompt. Called once the account has a profile: the old text has
+ * either become that profile or been passed over, and offering it again would seed every new
+ * profile with a copy of a prompt the server has since taken over.
+ */
+export function forgetLegacyPrompt(): void {
+  if (legacy === null) return
+  legacy = null
+  save()
 }
 
 export function load(): void {
