@@ -158,6 +158,9 @@ class MeetingRow:
     profile_id: uuid.UUID | None = None
     profile_title: str | None = None
     profile_content: str | None = None
+    #: When the owner deleted it from the desktop client, or ``None``. A hidden meeting is gone
+    #: for its owner and still there for an admin.
+    hidden_at: datetime | None = None
 
     @property
     def live(self) -> bool:
@@ -450,12 +453,15 @@ class ControlStore(Protocol):
         limit: int,
         before: tuple[datetime, uuid.UUID] | None = None,
         user_id: uuid.UUID | None = None,
+        include_hidden: bool = True,
     ) -> list[MeetingRow]:
         """Meetings newest first, one page at a time.
 
         ``before`` is the ``(started_at, id)`` of the last row of the previous page -- keyset
         rather than OFFSET, so a meeting that starts while somebody is paging cannot shift the
         page under them and hide a row.
+
+        ``include_hidden=False`` leaves out meetings their owner has deleted (``hidden_at``).
         """
 
     async def get_meeting(self, meeting_id: uuid.UUID) -> MeetingDetail | None:
@@ -474,10 +480,10 @@ class ControlStore(Protocol):
         Only finals are stored, so a transcript read back here is missing whatever was still
         being spoken. The caption that mattered at ask time is in ``Ask.transcript`` instead.
 
-        ``owner_id`` restricts the read to a meeting that account owns, and an empty page is
-        the answer when it does not. A filter rather than a check the route makes after a
-        second read: one predicate cannot be forgotten at a call site, and there is no window
-        between "whose is it" and "give me it".
+        ``owner_id`` restricts the read to a meeting that account owns and has not hidden, and
+        an empty page is the answer when it does not. A filter rather than a check the route
+        makes after a second read: one predicate cannot be forgotten at a call site, and there
+        is no window between "whose is it" and "give me it".
         """
 
     async def delete_meeting(
@@ -490,6 +496,16 @@ class ControlStore(Protocol):
 
         ``owner_id`` scopes it like ``list_turns``: somebody else's meeting is ``False``, which
         the route turns into the same 404 a missing one gets.
+        """
+
+    async def hide_meeting(
+        self, meeting_id: uuid.UUID, *, owner_id: uuid.UUID, now: datetime | None = None
+    ) -> bool:
+        """Hide a meeting from its owner without deleting it. ``False`` when the account owns
+        no such meeting, or has already hidden it.
+
+        What a user's delete does: the meeting leaves their list, but the transcript stays for
+        an admin to read.
         """
 
 
@@ -557,7 +573,7 @@ class NullControlStore:
     async def delete_user(self, user_id):
         self._fail()
 
-    async def list_meetings(self, *, limit, before=None, user_id=None):
+    async def list_meetings(self, *, limit, before=None, user_id=None, include_hidden=True):
         self._fail()
 
     async def get_meeting(self, meeting_id):
@@ -567,6 +583,9 @@ class NullControlStore:
         self._fail()
 
     async def delete_meeting(self, meeting_id, *, owner_id=None):
+        self._fail()
+
+    async def hide_meeting(self, meeting_id, *, owner_id, now=None):
         self._fail()
 
     async def list_profiles(self, owner_id):

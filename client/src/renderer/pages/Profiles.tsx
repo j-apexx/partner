@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import type { Profile, ProfileInput } from '@shared/types'
 
-import { Banner, Button, Card, Field, Spinner, inputStyles, messageOf } from '../ui'
+import { Banner, Button, Card, Field, RowDelete, Spinner, inputStyles, messageOf } from '../ui'
 
 /** The same limits the server enforces (`PROFILE_TITLE_MAX`, `PROFILE_CONTENT_MAX`). */
 const TITLE_MAX = 120
@@ -27,6 +27,7 @@ export function ProfileList({
   onSelect,
   onNew,
   onEdit,
+  onDelete,
 }: {
   /** `null` while loading. */
   profiles: Profile[] | null
@@ -35,6 +36,7 @@ export function ProfileList({
   onSelect: (id: string) => void
   onNew: () => void
   onEdit: (profile: Profile) => void
+  onDelete: (id: string) => Promise<void>
 }) {
   return (
     <Card className="flex min-h-0 flex-1 flex-col">
@@ -76,14 +78,14 @@ export function ProfileList({
             {profiles.map((profile) => {
               const selected = profile.id === selectedId
               return (
-                <li key={profile.id} className="group relative">
+                <li key={profile.id} className="relative">
                   <button
                     type="button"
                     role="radio"
                     aria-checked={selected}
                     onClick={() => onSelect(profile.id)}
                     onDoubleClick={() => onEdit(profile)}
-                    className={`flex w-full items-start gap-3 rounded-lg px-3 py-2.5 pr-10 text-left transition-colors ${
+                    className={`flex w-full items-start gap-3 rounded-lg px-3 py-2.5 pr-[4.75rem] text-left transition-colors ${
                       selected
                         ? 'bg-accent-500/10 ring-1 ring-inset ring-accent-500/40'
                         : 'hover:bg-white/[0.04]'
@@ -108,12 +110,16 @@ export function ProfileList({
                     title="Edit profile"
                     aria-label={`Edit ${profile.title}`}
                     onClick={() => onEdit(profile)}
-                    className={`absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition hover:bg-white/[0.08] hover:text-zinc-100 focus-visible:opacity-100 ${
-                      selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                    }`}
+                    className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-md text-zinc-600 transition hover:bg-white/[0.08] hover:text-zinc-100"
                   >
                     <PencilIcon />
                   </button>
+                  <RowDelete
+                    label={`Delete ${profile.title}`}
+                    prompt="Delete this profile?"
+                    onConfirm={() => onDelete(profile.id)}
+                    className="right-10 top-2"
+                  />
                 </li>
               )
             })}

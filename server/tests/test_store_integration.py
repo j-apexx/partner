@@ -1279,6 +1279,44 @@ async def test_a_transcript_and_a_delete_are_scoped_to_the_owner_in_sql():
         await engine.dispose()
 
 
+async def test_hiding_a_meeting_keeps_it_for_an_admin_and_removes_it_for_the_owner():
+    config = settings()
+    engine, control = await _control(config)
+    persistence = StorePersistence(config)
+    await persistence.start()
+    try:
+        owner = await _a_user(control)
+        stranger = await _a_user(control)
+        sid = session_id()
+        recorder = await persistence.open_session(
+            session_id=sid, sources=[0, 1], client="desktop", language="en", user_id=owner.id
+        )
+        await recorder.append_final(
+            source=1, text="how would you lay out VPCs?", start=0.0, end=1.0, seq=0, reason="s"
+        )
+        await recorder.close("bye")
+        meeting_id = meeting_id_for(sid)
+
+        assert await control.hide_meeting(meeting_id, owner_id=stranger.id) is False
+        assert await control.hide_meeting(meeting_id, owner_id=owner.id) is True
+        # Once only: a second hide finds nothing of theirs to hide.
+        assert await control.hide_meeting(meeting_id, owner_id=owner.id) is False
+
+        # Gone for the owner...
+        assert await control.list_turns(meeting_id, limit=10, owner_id=owner.id) == []
+        mine = await control.list_meetings(limit=50, user_id=owner.id, include_hidden=False)
+        assert meeting_id not in [row.id for row in mine]
+        # ...and all there for an admin.
+        detail = await control.get_meeting(meeting_id)
+        assert detail is not None and detail.meeting.hidden_at is not None
+        assert await control.list_turns(meeting_id, limit=10)
+        everything = await control.list_meetings(limit=50, user_id=owner.id)
+        assert meeting_id in [row.id for row in everything]
+    finally:
+        await persistence.shutdown()
+        await engine.dispose()
+
+
 async def test_the_keyset_cursor_walks_the_whole_list_once():
     config = settings()
     engine, control = await _control(config)

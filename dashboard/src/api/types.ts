@@ -66,6 +66,11 @@ export interface Session {
    * route. Null for a session started without one (an older client, or `client_cli`).
    */
   profile: { id: string | null; title: string; content?: string } | null
+  /**
+   * When the owner deleted it from the desktop client, or null. A user's delete only hides the
+   * session from them; it stays here until an admin deletes it.
+   */
+  hidden_at: string | null
 }
 
 export interface SessionPage {

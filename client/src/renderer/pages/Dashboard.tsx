@@ -16,7 +16,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
 
-import { Banner, Button, Card, Spinner, TitleBar, messageOf } from '../ui'
+import { Banner, Button, Card, RowDelete, Spinner, TitleBar, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
 import { SessionView, formatDate } from './SessionView'
 
@@ -99,13 +99,26 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     }
   }
 
+  // Deleting a session only hides it from this account: the server keeps it for an admin.
   const removeSession = async (id: string) => {
     try {
       await window.ms.sessions.remove(id)
       setSessions((previous) => previous?.filter((row) => row.id !== id) ?? null)
       if (openSession === id) setOpenSession(null)
+      setListError(null)
     } catch (cause) {
       setListError(messageOf(cause))
+    }
+  }
+
+  const removeProfile = async (id: string) => {
+    try {
+      await window.ms.profiles.remove(id)
+      setProfiles((previous) => previous?.filter((row) => row.id !== id) ?? null)
+      if (editing?.profile?.id === id) setEditing(null)
+      setProfileError(null)
+    } catch (cause) {
+      setProfileError(messageOf(cause))
     }
   }
 
@@ -165,6 +178,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
               cursor={cursor}
               error={listError}
               onOpen={setOpenSession}
+              onDelete={removeSession}
               onRefresh={() => void loadSessions()}
               onMore={() => void loadSessions(cursor)}
             />
@@ -179,6 +193,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
             onSelect={setSelectedId}
             onNew={() => setEditing({ profile: null })}
             onEdit={(profile) => setEditing({ profile })}
+            onDelete={removeProfile}
           />
 
           {DEV ? <DevPanel settings={settings} onChange={setSettings} /> : null}
@@ -231,6 +246,7 @@ function SessionList({
   cursor,
   error,
   onOpen,
+  onDelete,
   onRefresh,
   onMore,
 }: {
@@ -238,6 +254,7 @@ function SessionList({
   cursor: string | null
   error: string | null
   onOpen: (id: string) => void
+  onDelete: (id: string) => Promise<void>
   onRefresh: () => void
   onMore: () => void
 }) {
@@ -278,13 +295,13 @@ function SessionList({
         ) : (
           <ul className="divide-y divide-white/[0.04] p-1.5">
             {sessions.map((row) => (
-              <li key={row.id}>
+              <li key={row.id} className="relative">
                 <button
                   type="button"
                   onClick={() => onOpen(row.id)}
                   className="group flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-white/[0.03]"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 pr-8">
                     <p className="flex items-center gap-2 truncate text-sm font-medium text-zinc-200">
                       {formatDate(row.started_at)}
                     </p>
@@ -309,6 +326,12 @@ function SessionList({
                     <path d="M6 3l5 5-5 5" />
                   </svg>
                 </button>
+                <RowDelete
+                  label="Delete session"
+                  prompt="Delete this session?"
+                  onConfirm={() => onDelete(row.id)}
+                  className="right-8 top-1/2 -translate-y-1/2"
+                />
               </li>
             ))}
           </ul>

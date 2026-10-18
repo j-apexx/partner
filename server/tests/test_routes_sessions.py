@@ -296,22 +296,64 @@ def test_somebody_elses_session_does_not_exist(method):
     assert persistence.purged == []
 
 
-def test_a_user_can_read_and_delete_their_own_session():
+def test_a_user_can_read_their_own_session():
+    control = FakeControlStore()
+    viewer = account(control, "viewer@example.com")
+    mine = fake_meeting(owner=viewer)
+    control.meetings[mine.meeting.id] = mine
+    control.turns[mine.meeting.id] = fake_turns(3)
+    with make_client(persistence=FakePersistence(control=control)) as client:
+        headers = headers_for(client, viewer.email)
+        detail = client.get(f"/v1/sessions/{mine.meeting.id}", headers=headers)
+        turns = client.get(f"/v1/sessions/{mine.meeting.id}/transcript", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["session"]["user"]["email"] == viewer.email
+    assert detail.json()["session"]["hidden_at"] is None
+    assert [turn["turn_no"] for turn in turns.json()["turns"]] == [1, 2, 3]
+
+
+def test_a_users_delete_hides_the_session_from_them_but_not_from_an_admin():
+    """The owner's delete is a hide: gone from every read they can make, still there for an
+    admin, with the transcript and the live copy untouched."""
     control = FakeControlStore()
     viewer = account(control, "viewer@example.com")
     mine = fake_meeting(owner=viewer)
     control.meetings[mine.meeting.id] = mine
     control.turns[mine.meeting.id] = fake_turns(3)
     persistence = FakePersistence(control=control)
+    url = f"/v1/sessions/{mine.meeting.id}"
     with make_client(persistence=persistence) as client:
         headers = headers_for(client, viewer.email)
-        detail = client.get(f"/v1/sessions/{mine.meeting.id}", headers=headers)
-        turns = client.get(f"/v1/sessions/{mine.meeting.id}/transcript", headers=headers)
-        deleted = client.delete(f"/v1/sessions/{mine.meeting.id}", headers=headers)
-    assert detail.status_code == 200
-    assert detail.json()["session"]["user"]["email"] == viewer.email
-    assert [turn["turn_no"] for turn in turns.json()["turns"]] == [1, 2, 3]
-    assert deleted.status_code == 204
+        assert client.delete(url, headers=headers).status_code == 204
+        # Gone for the owner, everywhere.
+        assert client.get("/v1/sessions", headers=headers).json()["sessions"] == []
+        assert client.get(url, headers=headers).status_code == 404
+        assert client.get(f"{url}/transcript", headers=headers).json()["turns"] == []
+        # A second delete finds nothing, as for any session that is not theirs to see.
+        assert client.delete(url, headers=headers).status_code == 404
+        # Still there for an admin, marked hidden.
+        admin = headers_for(client)
+        listed = client.get("/v1/sessions", headers=admin).json()["sessions"]
+        detail = client.get(url, headers=admin).json()["session"]
+        turns = client.get(f"{url}/transcript", headers=admin).json()["turns"]
+    assert [row["id"] for row in listed] == [str(mine.meeting.id)]
+    assert listed[0]["hidden_at"] is not None
+    assert detail["hidden_at"] is not None
+    assert len(turns) == 3
+    assert persistence.purged == []
+
+
+def test_an_admin_can_delete_a_hidden_session_for_good():
+    control = FakeControlStore()
+    viewer = account(control, "viewer@example.com")
+    mine = fake_meeting(owner=viewer)
+    control.meetings[mine.meeting.id] = mine
+    persistence = FakePersistence(control=control)
+    url = f"/v1/sessions/{mine.meeting.id}"
+    with make_client(persistence=persistence) as client:
+        assert client.delete(url, headers=headers_for(client, viewer.email)).status_code == 204
+        assert client.delete(url, headers=headers_for(client)).status_code == 204
+    assert mine.meeting.id not in control.meetings
     assert persistence.purged == [mine.meeting.id]
 
 

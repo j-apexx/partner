@@ -102,6 +102,18 @@ export function Badge({
   )
 }
 
+/** A session its owner deleted from the desktop client: gone for them, kept for an admin. */
+export function HiddenBadge({ at }: { at: string }) {
+  return (
+    <Badge
+      tone="bad"
+      title={`The owner deleted this session from the desktop client on ${new Date(at).toLocaleString()}. It is hidden from them and kept here until an admin deletes it.`}
+    >
+      deleted by user
+    </Badge>
+  )
+}
+
 /** An absolute timestamp, with the relative one as the hover. The absolute is the useful one
  * when you are comparing a dashboard against a log line. */
 export function Time({ at, relative = false }: { at: string | null; relative?: boolean }) {

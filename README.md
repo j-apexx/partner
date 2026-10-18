@@ -122,7 +122,8 @@ A session needs an account, and that is new: `POST /v1/auth/signup` creates a `u
 on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which the client reads
 off `/healthz` and hides the tab for. A signed-in client puts its token in the stream hello, so
 **the meeting is recorded against that account** and the client can list and delete its own
-sessions. A stream with no token is recorded exactly as before, owned by nobody — which is what
+sessions. A delete from the client hides the session from its owner; the dashboard still shows
+it, marked "deleted by user", until an admin deletes it. A stream with no token is recorded exactly as before, owned by nobody — which is what
 `client_cli` does and will keep doing.
 
 To hand it to somebody, `make package-client` builds **one portable `.exe`** (~95 MB,

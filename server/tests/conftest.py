@@ -681,11 +681,13 @@ class FakeControlStore:
 
     # ------------------------------------------------------------------ the meeting record
 
-    async def list_meetings(self, *, limit, before=None, user_id=None):
+    async def list_meetings(self, *, limit, before=None, user_id=None, include_hidden=True):
         rows = [detail.meeting for detail in self.meetings.values()]
         rows.sort(key=lambda row: (row.started_at, row.id), reverse=True)
         if user_id is not None:
             rows = [row for row in rows if row.user_id == user_id]
+        if not include_hidden:
+            rows = [row for row in rows if row.hidden_at is None]
         if before is not None:
             rows = [row for row in rows if (row.started_at, row.id) < before]
         return rows[:limit]
@@ -707,9 +709,23 @@ class FakeControlStore:
         self.turns.pop(meeting_id, None)
         return self.meetings.pop(meeting_id, None) is not None
 
+    async def hide_meeting(self, meeting_id, *, owner_id, now=None):
+        if not self._owns(meeting_id, owner_id):
+            return False
+        detail = self.meetings[meeting_id]
+        self.meetings[meeting_id] = replace(
+            detail, meeting=replace(detail.meeting, hidden_at=now or datetime.now(UTC))
+        )
+        return True
+
     def _owns(self, meeting_id, owner_id) -> bool:
+        """Owned by this account and not hidden by it -- what every owner-scoped call means."""
         detail = self.meetings.get(meeting_id)
-        return detail is not None and detail.meeting.user_id == owner_id
+        return (
+            detail is not None
+            and detail.meeting.user_id == owner_id
+            and detail.meeting.hidden_at is None
+        )
 
     # ------------------------------------------------------------------ profiles
 

@@ -8,6 +8,7 @@ import {
   Confirm,
   Empty,
   ErrorNote,
+  HiddenBadge,
   PageHeader,
   Spinner,
   Time,
@@ -58,7 +59,10 @@ export default function SessionDetailPage() {
         <Stat label="Duration">{duration(session.started_at, session.ended_at)}</Stat>
         <Stat label="Turns">{session.turn_count}</Stat>
         <Stat label="State">
-          {session.live ? <Badge tone="warn">live</Badge> : <Badge tone="neutral">ended</Badge>}
+          <span className="flex flex-wrap items-center gap-1.5">
+            {session.live ? <Badge tone="warn">live</Badge> : <Badge tone="neutral">ended</Badge>}
+            {session.hidden_at ? <HiddenBadge at={session.hidden_at} /> : null}
+          </span>
         </Stat>
         <Stat label="Owner">{session.user?.email ?? '—'}</Stat>
         <Stat label="Asks">{session.asks}</Stat>

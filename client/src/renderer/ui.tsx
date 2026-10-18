@@ -56,6 +56,69 @@ export const inputStyles =
   'placeholder:text-zinc-600 transition-colors focus:border-accent-500/70 focus:bg-white/[0.05] ' +
   'focus:outline-none focus:ring-4 focus:ring-accent-500/10'
 
+/**
+ * The delete control on a list row: a trash button that, once pressed, covers the row with a
+ * one-line confirmation until it is confirmed or cancelled.
+ *
+ * Render it inside a `relative` row; `className` positions the trash button.
+ */
+export function RowDelete({
+  label,
+  prompt,
+  onConfirm,
+  className = '',
+}: {
+  /** For the trash button's tooltip and screen readers, e.g. "Delete session". */
+  label: string
+  prompt: string
+  onConfirm: () => Promise<void>
+  className?: string
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const confirm = async () => {
+    setBusy(true)
+    try {
+      await onConfirm()
+    } finally {
+      // On success the row is usually gone by now; on failure the caller shows the error.
+      setBusy(false)
+      setConfirming(false)
+    }
+  }
+
+  if (confirming) {
+    return (
+      <div className="absolute inset-0 z-10 flex items-center justify-between gap-2 rounded-lg bg-zinc-900 px-3 ring-1 ring-inset ring-red-500/30">
+        <span className="truncate text-xs text-zinc-300">{prompt}</span>
+        <span className="flex shrink-0 items-center gap-1">
+          <Button variant="danger" size="sm" className="text-red-400" disabled={busy} onClick={() => void confirm()}>
+            {busy ? 'Deleting…' : 'Delete'}
+          </Button>
+          <Button variant="subtle" size="sm" disabled={busy} onClick={() => setConfirming(false)}>
+            Keep
+          </Button>
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={() => setConfirming(true)}
+      className={`absolute flex h-7 w-7 items-center justify-center rounded-md text-zinc-600 transition hover:bg-red-500/10 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/50 ${className}`}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v3.5M9 7v3.5" />
+      </svg>
+    </button>
+  )
+}
+
 /** A surface: the one container style every screen uses. */
 export function Card({ className = '', children }: { className?: string; children: ReactNode }) {
   return (

@@ -91,7 +91,7 @@ export function SessionView({
         </div>
         {confirmDelete ? (
           <span className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
-            Delete this session and its transcript?
+            Delete this session?
             <Button variant="danger" size="sm" onClick={() => onDelete(id)}>
               Delete
             </Button>

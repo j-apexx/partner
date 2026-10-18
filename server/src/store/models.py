@@ -308,6 +308,10 @@ class Meeting(Base):
     #: When the most recent connection closed. Moves forward on each reconnect, so a meeting
     #: that resumes is not "ended" -- an honest column with a slightly surprising name.
     ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    #: When the owner deleted this meeting from the desktop client. A user's delete hides the
+    #: meeting from them rather than destroying it, so an admin can still read it; only an
+    #: admin's delete removes the row.
+    hidden_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
 
     connections: Mapped[list[Connection]] = relationship(
         back_populates="meeting", cascade="all, delete-orphan", passive_deletes=True

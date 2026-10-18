@@ -23,8 +23,10 @@ without one -- every ``client_cli`` session -- belongs to nobody and is visible 
 
 Three reads and one delete. Nothing writes a meeting here: meetings are written by the audio
 path, and an API that could edit a transcript would make the record worth less than no record at
-all. A delete is offered to the owner as well as to an admin, because "remove the recording of my
-interview" is exactly the request this data should be able to satisfy.
+all. A delete is offered to the owner as well as to an admin, but they do different things: an
+owner's delete *hides* the meeting (``hidden_at``) -- it leaves their list and every read they can
+make, while an admin still sees it in the dashboard, marked as hidden. Only an admin's delete
+removes the row.
 
 **Ordering is ``turn_no``.** Not a timestamp -- see ``store/models.py``: the two sources have
 independent sample timelines, both restart at 0 when a device is reopened, and ``source_restart``
@@ -32,7 +34,7 @@ resets them again, so sorting a transcript by ``start_s`` silently interleaves o
 conversation into another. The list of *meetings* is ordered by ``started_at``, which is a real
 wall clock and a different thing entirely.
 
-**A delete is final and takes the transcript with it.** Postgres CASCADE removes the
+**An admin's delete is final and takes the transcript with it.** Postgres CASCADE removes the
 connections, turns, discards, asks and answer stages; the live Redis copy is purged after,
 best-effort, because the durable record is already gone by then and a dead Redis must not turn a
 completed delete into a 500. Deleting a meeting whose client is still connected is allowed and
@@ -101,6 +103,8 @@ async def list_sessions(
         limit=limit,
         before=_parse_cursor(cursor) if cursor else None,
         user_id=scope or user_id,
+        # An owner's own deletes are hidden from them; an admin sees everything.
+        include_hidden=scope is None,
     )
     return {
         "sessions": [session_json(row) for row in rows],
@@ -123,7 +127,10 @@ async def get_session(meeting_id: uuid.UUID, control: ControlDep, account: Accou
     """
     detail = await control.get_meeting(meeting_id)
     scope = _scope(account)
-    if detail is None or (scope is not None and detail.meeting.user_id != scope):
+    if detail is None or (
+        scope is not None
+        and (detail.meeting.user_id != scope or detail.meeting.hidden_at is not None)
+    ):
         raise error(404, "unknown_session", "no session with that id")
     session = session_json(detail.meeting)
     if session["profile"] is not None:
@@ -168,13 +175,22 @@ async def get_transcript(
 async def delete_session(
     meeting_id: uuid.UUID, request: Request, control: ControlDep, account: AccountDep
 ) -> Response:
-    """Delete a meeting, its transcript, and every ask that was answered from it.
+    """Delete a meeting -- for a user, by hiding it; for an admin, for good.
 
-    Yours, or anybody's if you are an admin. Somebody else's is the 404 a missing one gets --
-    the delete itself is the ownership check, in one statement, so there is no moment between
-    deciding and deleting.
+    A user's delete hides their own meeting: it is gone from everything they can read, and the
+    transcript stays for an admin. Somebody else's, or one already hidden, is the 404 a missing
+    one gets -- the update itself is the ownership check, in one statement.
+
+    An admin's delete removes the meeting, its transcript, and every ask answered from it,
+    whoever owns it and whether or not its owner hid it.
     """
-    if not await control.delete_meeting(meeting_id, owner_id=_scope(account)):
+    scope = _scope(account)
+    if scope is not None:
+        if not await control.hide_meeting(meeting_id, owner_id=scope):
+            raise error(404, "unknown_session", "no session with that id")
+        logger.info("hid session %s for %s", meeting_id, account.email)
+        return Response(status_code=204)
+    if not await control.delete_meeting(meeting_id):
         raise error(404, "unknown_session", "no session with that id")
     # After the durable delete, and never before: a purged Redis stream with a failed Postgres
     # delete behind it would leave a meeting whose transcript resumes from nothing.
@@ -228,6 +244,8 @@ def session_json(row: MeetingRow) -> dict:
             if row.profile_title is not None
             else None
         ),
+        # When the owner deleted it from the desktop client. Only an admin ever sees a value.
+        "hidden_at": row.hidden_at,
     }
 
 

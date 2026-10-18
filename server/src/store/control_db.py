@@ -384,10 +384,13 @@ class PostgresControlStore:
         limit: int,
         before: tuple[datetime, uuid.UUID] | None = None,
         user_id: uuid.UUID | None = None,
+        include_hidden: bool = True,
     ) -> list[MeetingRow]:
         statement = _meetings_select().limit(limit)
         if user_id is not None:
             statement = statement.where(Meeting.user_id == user_id)
+        if not include_hidden:
+            statement = statement.where(Meeting.hidden_at.is_(None))
         if before is not None:
             # Row comparison, which is one index condition rather than the three-way OR a
             # hand-written keyset predicate turns into.
@@ -450,7 +453,11 @@ class PostgresControlStore:
             # read costs nothing per row.
             statement = statement.where(
                 select(Meeting.id)
-                .where(Meeting.id == meeting_id, Meeting.user_id == owner_id)
+                .where(
+                    Meeting.id == meeting_id,
+                    Meeting.user_id == owner_id,
+                    Meeting.hidden_at.is_(None),
+                )
                 .exists()
             )
         async with self._session() as session:
@@ -474,6 +481,22 @@ class PostgresControlStore:
         statement = delete(Meeting).where(Meeting.id == meeting_id)
         if owner_id is not None:
             statement = statement.where(Meeting.user_id == owner_id)
+        async with self._session() as session, session.begin():
+            result = await session.execute(statement)
+            return bool(result.rowcount)
+
+    async def hide_meeting(
+        self, meeting_id: uuid.UUID, *, owner_id: uuid.UUID, now: datetime | None = None
+    ) -> bool:
+        statement = (
+            update(Meeting)
+            .where(
+                Meeting.id == meeting_id,
+                Meeting.user_id == owner_id,
+                Meeting.hidden_at.is_(None),
+            )
+            .values(hidden_at=now or func.now())
+        )
         async with self._session() as session, session.begin():
             result = await session.execute(statement)
             return bool(result.rowcount)
@@ -585,6 +608,7 @@ def _meeting_row(
         profile_id=meeting.profile_id,
         profile_title=meeting.profile_title,
         profile_content=meeting.profile_content,
+        hidden_at=meeting.hidden_at,
     )
 
 
