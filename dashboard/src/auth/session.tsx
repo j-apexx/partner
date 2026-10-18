@@ -63,10 +63,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(load)
 
   // The token the API client presents, kept in step with the state rather than passed into
-  // every call. Set during render-commit so the first request of a fresh load carries it.
-  useEffect(() => {
-    setBearer(session?.token ?? null)
-  }, [session])
+  // every call. Set during render, not in an effect: child effects run before this
+  // component's, so the pages' first queries on a refresh would go out without a token, come
+  // back 401, and the 401 handler would then throw away a perfectly good stored session.
+  setBearer(session?.token ?? null)
 
   // Any 401 ends the session: the server revokes tokens on logout, on a password change, on a
   // demotion and when an account is deleted, so the first request to find out is the one that
