@@ -241,6 +241,9 @@ class SourceState:
     caption_shown: bool = False
     #: Sample position of the last acoustic echo check on the caption, to pace them.
     caption_checked_at: int = 0
+    #: Strict mode's verdict on the live caption, and where it was last taken.
+    caption_strict: bool = False
+    caption_strict_at: int = 0
 
     @property
     def idle(self) -> bool:
@@ -529,8 +532,10 @@ class Session:
             # id we invented here would be discarded anyway.
             self.warn("bad_ask", "ask needs a non-empty string ask_id")
             return
-        if not isinstance(prompt, str) or not prompt.strip():
-            self._reject(ask_id, "bad_ask", "ask needs a non-empty system_prompt")
+        # A blank prompt is fine: it is only the client's notes for this interview, and the
+        # server's own brief says what an answer is for. A missing one is a malformed ask.
+        if not isinstance(prompt, str):
+            self._reject(ask_id, "bad_ask", "ask needs a string system_prompt")
             return
         # `transcript` is now an optional *fallback*: the server has its own, and a client told
         # so in `ready` stops sending one. So there is no transcript check here any more --
@@ -713,12 +718,14 @@ class Session:
                     text=result.text,
                     detail=_filter_detail(result),
                 )
+            self._settle_partials(state, utterance)
             return
 
         if state.source == SOURCE_MIC and self._echo is not None:
             echo = await self._maybe_suppress_echo(state, utterance, text)
             if echo is not None:
                 self._record_discard("echo", state, utterance, text=text, detail=echo)
+                self._settle_partials(state, utterance)
                 # A final would have replaced the caption on screen; there is none coming.
                 self._clear_caption(state)
                 return
@@ -763,6 +770,13 @@ class Session:
             raise
         except Exception:
             logger.exception("session %s: could not record a transcript turn", self.session_id)
+
+    def _settle_partials(self, state: SourceState, utterance: Utterance) -> None:
+        """No final is coming for this utterance, so its captions must not linger in asks."""
+        try:
+            self._recorder.settle_partials(state.source, utterance.end)
+        except Exception:
+            logger.exception("session %s: could not settle live captions", self.session_id)
 
     async def _await_speaker_catchup(self, speaker: SourceState, until: float) -> None:
         """Block until the speaker channel has been transcribed up to ``until`` seconds.
@@ -826,8 +840,8 @@ class Session:
         self._echo_warned = True
         self.warn(
             "echo",
-            "your microphone is picking up the meeting audio; use headphones for a clean "
-            "transcript",
+            "your microphone is picking up the meeting audio, so what you say while they "
+            "are talking is not transcribed; use headphones for a clean transcript",
             SOURCE_MIC,
         )
 
@@ -843,11 +857,10 @@ class Session:
         self._echo_watched_at = end_sample
         self._acoustic_echo(end_sample - _ECHO_WATCH_WINDOW, end_sample)
 
-    def _mic_frame_is_echo(self, frame_start: int, level_db: float) -> bool:
-        """The mic segmenter's veto: is this frame only the meeting audio coming back?"""
+    def _gate(self) -> EchoGate | None:
         speaker = self._sources.get(SOURCE_SPEAKER)
         if speaker is None or speaker.energy is None:
-            return False
+            return None
         if self._echo_gate is None:
             s = self.settings
             self._echo_gate = EchoGate(
@@ -856,13 +869,46 @@ class Session:
                 max_lag_ms=s.echo_acoustic_max_lag_ms,
                 lead_ms=s.echo_acoustic_lead_ms,
             )
+        return self._echo_gate
+
+    def _echo_armed(self, at_sample: int) -> bool:
+        """Has this meeting's mic been heard picking up the meeting audio, recently enough?"""
         heard = self._echo_heard_at
-        armed = (
-            heard is not None and frame_start - heard < self.settings.echo_gate_hold_s * SAMPLE_RATE
+        hold = self.settings.echo_gate_hold_s * SAMPLE_RATE
+        return heard is not None and at_sample - heard < hold
+
+    def _mic_frame_is_echo(self, frame_start: int, level_db: float) -> bool:
+        """The mic segmenter's veto: is this frame only the meeting audio coming back?"""
+        gate = self._gate()
+        if gate is None:
+            return False
+        speaker = self._sources[SOURCE_SPEAKER]
+        return gate.is_echo(
+            frame_start,
+            level_db,
+            speaker.segmenter.noise_floor_db,
+            armed=self._echo_armed(frame_start),
         )
-        return self._echo_gate.is_echo(
-            frame_start, level_db, speaker.segmenter.noise_floor_db, armed=armed
-        )
+
+    def _over_the_meeting(self, start_sample: int, end_sample: int) -> float | None:
+        """Strict mode: once echo has been heard, how much of this stretch of mic audio was
+        said while the meeting audio was playing -- or ``None`` when that does not apply.
+
+        On laptop speakers the two tests above judge each clip on its own, and a clip of echo
+        they are unsure about is printed as yours. Once the mic has demonstrably been hearing
+        the meeting, being unsure is not good enough: a mic line spoken mostly over the meeting
+        audio is dropped. What it costs is your words said over the interviewer's, and only
+        until headphones go in -- answers, said while they listen, are kept.
+        """
+        if not (self._gate_on() and self.settings.echo_strict) or not self._echo_armed(
+            start_sample
+        ):
+            return None
+        gate = self._gate()
+        if gate is None:
+            return None
+        floor = self._sources[SOURCE_SPEAKER].segmenter.noise_floor_db
+        return gate.playing_fraction(start_sample, end_sample, floor)
 
     async def _maybe_suppress_echo(
         self, state: SourceState, utterance: Utterance, text: str
@@ -894,6 +940,9 @@ class Session:
                     match.lag_ms,
                     text[:80],
                 )
+            playing = self._over_the_meeting(utterance.start_sample, utterance.end_sample)
+            if playing is not None and playing >= self.settings.echo_strict_overlap:
+                return {"method": "strict", "playing": round(playing, 3)}
             if not self._echo.overlaps_speaker_speech(
                 utterance.start, utterance.end, speaker.segmenter.speech_intervals
             ):
@@ -991,6 +1040,19 @@ class Session:
         self._clear_caption(state)
         return True
 
+    def _caption_over_the_meeting(self, state: SourceState, end_sample: int) -> bool:
+        """Strict mode for the live caption: is the last second and a half of it mostly said
+        over the meeting audio? Rechecked every 200 ms, and not sticky, so a caption that
+        starts over the interviewer's last words shows as soon as they stop."""
+        if end_sample - state.caption_strict_at >= SAMPLE_RATE // 5:
+            state.caption_strict_at = end_sample
+            start = max(state.caption_start, end_sample - 3 * SAMPLE_RATE // 2)
+            playing = self._over_the_meeting(start, end_sample)
+            state.caption_strict = (
+                playing is not None and playing >= self.settings.echo_strict_overlap
+            )
+        return state.caption_strict
+
     def _clear_caption(self, state: SourceState) -> None:
         """Take this source's live caption off the screen (an empty partial), if one is up."""
         if not state.caption_shown:
@@ -999,7 +1061,7 @@ class Session:
         at = round(state.caption_start / SAMPLE_RATE, 3)
         self._send({"type": "partial", "source": state.source, "text": "", "start": at, "end": at})
         with contextlib.suppress(Exception):
-            self._recorder.note_partial(state.source, "")
+            self._recorder.note_partial(state.source, "", at)
 
     async def _caption_feed(
         self,
@@ -1035,6 +1097,10 @@ class Session:
         if state.source == SOURCE_MIC and (has_text or state.caption_shown):
             if self._caption_is_echo(state, start_sample):
                 return
+        if state.source == SOURCE_MIC and self._caption_over_the_meeting(state, start_sample):
+            # Strict mode: said while the meeting audio plays. The final decides for good.
+            self._clear_caption(state)
+            return
         if update is None or not update.text:
             return
         if state.source == SOURCE_MIC and not voice:
@@ -1073,7 +1139,7 @@ class Session:
         # unexpected error, and losing live captions to a bookkeeping failure would be a poor
         # trade.
         try:
-            self._recorder.note_partial(state.source, update.text)
+            self._recorder.note_partial(state.source, update.text, round(segment_start, 3))
         except Exception:
             logger.exception("session %s: could not note a live caption", self.session_id)
 
@@ -1330,7 +1396,9 @@ class Session:
                 StageRecord(
                     stage="quick",
                     system_prompt=compose_system_prompt(
-                        system_prompt, run.settings.answer_quick_output_contract
+                        system_prompt,
+                        run.settings.answer_quick_output_contract,
+                        brief=run.settings.answer_brief,
                     ),
                     started_at=quick.started_at or asked_at,
                     shown=True,
@@ -1353,7 +1421,9 @@ class Session:
                 StageRecord(
                     stage="primary",
                     system_prompt=compose_system_prompt(
-                        system_prompt, run.settings.answer_output_contract
+                        system_prompt,
+                        run.settings.answer_output_contract,
+                        brief=run.settings.answer_brief,
                     ),
                     started_at=primary.started_at or asked_at,
                     shown=primary.shown,
@@ -1550,7 +1620,9 @@ class Session:
         # engine, so an edited contract applies to the next keypress with nothing rebuilt. The
         # pre-answer composes its own, from the same role prompt and its own setting; see
         # _run_quick.
-        prompt = compose_system_prompt(system_prompt, run.settings.answer_output_contract)
+        prompt = compose_system_prompt(
+            system_prompt, run.settings.answer_output_contract, brief=run.settings.answer_brief
+        )
         recording = self._recorder.enabled
         primary.started_at = datetime.now(UTC)
         primary.model = getattr(engine, "model", None) or engine.description
@@ -1713,7 +1785,11 @@ class Session:
             prefix += piece
             decide()
 
-        prompt = compose_system_prompt(system_prompt, run.settings.answer_quick_output_contract)
+        prompt = compose_system_prompt(
+            system_prompt,
+            run.settings.answer_quick_output_contract,
+            brief=run.settings.answer_brief,
+        )
         # The bridge answers the last turn, so it is sent the tail rather than the interview:
         # every character here is paid for in time to first token. See recent_transcript.
         recent = recent_transcript(transcript, max_chars=run.settings.answer_quick_context_chars)

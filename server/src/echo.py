@@ -321,6 +321,29 @@ class EchoGate:
         self._since_update = 0
         self._threshold = None
 
+    def _playing_db(self, speaker_floor_db: float | None) -> float:
+        """The speaker level above which the meeting audio counts as playing."""
+        floor = speaker_floor_db if speaker_floor_db is not None else 0.0
+        return max(floor + self._speaker_snr_db, self._speaker_min_db)
+
+    def playing_fraction(
+        self, start_sample: int, end_sample: int, speaker_floor_db: float | None
+    ) -> float | None:
+        """Share of ``[start, end)`` of mic audio during which the meeting audio was playing,
+        at any delay an echo could have; ``None`` when there is no meeting audio to judge by."""
+        first = start_sample // ENVELOPE_FRAME
+        count = (end_sample - start_sample) // ENVELOPE_FRAME
+        if count <= 0:
+            return None
+        width = self._late + self._early + 1
+        raw = self._speaker.levels(first - self._late, count + width - 1)
+        if not np.isfinite(raw).any():
+            return None
+        raw = np.where(np.isfinite(raw), raw, -np.inf)
+        # Window i covers the same speaker frames `is_echo` looks at for mic frame first + i.
+        loudest = np.lib.stride_tricks.sliding_window_view(raw, width).max(axis=1)
+        return float((loudest >= self._playing_db(speaker_floor_db)).mean())
+
     def is_echo(
         self,
         frame_start: int,
@@ -334,8 +357,7 @@ class EchoGate:
         if not np.isfinite(around).any():
             return False
         loudest = float(np.nanmax(around))
-        floor = speaker_floor_db if speaker_floor_db is not None else 0.0
-        if loudest < max(floor + self._speaker_snr_db, self._speaker_min_db):
+        if loudest < self._playing_db(speaker_floor_db):
             return False  # nothing playing: whatever the mic hears is not the meeting
         distance = level_db - loudest
         self._seen.append(distance)

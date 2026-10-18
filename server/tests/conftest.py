@@ -314,11 +314,14 @@ class FakeRecorder:
         self._turns.append(Turn(source=source, text=text, turn_no=len(self._turns) + 1))
         self.appended.append((source, text))
 
-    def note_partial(self, source: int, text: str) -> None:
+    def note_partial(self, source: int, text: str, start: float | None = None) -> None:
         if text.strip():
             self._partials[source] = text.strip()
         else:
             self._partials.pop(source, None)
+
+    def settle_partials(self, source: int, end: float) -> None:
+        self._partials.pop(source, None)
 
     def discard(self, record) -> None:
         self.discarded.append(record)
@@ -807,7 +810,10 @@ class BoomRecorder(FakeRecorder):
     async def append_final(self, **kwargs) -> None:
         raise RuntimeError("boom")
 
-    def note_partial(self, source: int, text: str) -> None:
+    def note_partial(self, source: int, text: str, start: float | None = None) -> None:
+        raise RuntimeError("boom")
+
+    def settle_partials(self, source: int, end: float) -> None:
         raise RuntimeError("boom")
 
     def discard(self, record) -> None:

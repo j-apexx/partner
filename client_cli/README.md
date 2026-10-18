@@ -100,8 +100,9 @@ answers lives there, not here. See `server/.env.example`.
 ## Asking what to say
 
 Press `?` and the server answers the question you were just asked, streaming the text back.
-`SYSTEM_PROMPT` in `src/config.py` says who you are — edit it for the role you are
-interviewing for. It is a plain constant, not a setting: a prompt is a paragraph of prose that
+`SYSTEM_PROMPT` in `src/config.py` says what is particular to this interview — edit it for the
+role, and add the company, the job description or your background if you have them. How to
+answer is the server's job (its brief and output contracts), so leave that out. It is a plain constant, not a setting: a prompt is a paragraph of prose that
 wants editing and re-reading, and a typo in it fails silently, as a worse answer, rather than
 as an error.
 

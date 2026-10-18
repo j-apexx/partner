@@ -637,6 +637,86 @@ def test_with_headphones_talking_over_them_is_kept():
     assert sum(u.duration for u in cut) == pytest.approx(2.5, abs=0.3)
 
 
+STRICT_TEXTS = [
+    "bridges carry heavy freight",
+    "violins sound sweetest indoors",
+    "quarterly budgets frighten managers",
+    "penguins waddle across glaciers",
+    "copper wiring conducts electricity",
+    "orchards bloom during springtime",
+    "telescopes reveal distant galaxies",
+    "bakers knead dough before sunrise",
+    "submarines dive beneath icebergs",
+    "lanterns flicker along harbors",
+    "volcanoes erupt without warning",
+    "chess grandmasters ponder endgames",
+    "falcons hunt above canyons",
+    "tailors stitch tweed jackets",
+    "rivers erode limestone cliffs",
+    "astronauts orbit planet earth",
+]
+
+
+def strict_meeting(**overrides) -> list[dict]:
+    """Echo heard first, then you over the interviewer, then you while they listen."""
+    theirs = interviewer(8)
+    yours = speech(1500, f0=210, amplitude=9000, seed=4)
+    mic = (
+        through_the_speakers(theirs)  # 0-8 s: the echo that arms it
+        + silence(500)
+        + yours  # 8.5-10 s: said over them
+        + silence(1500)
+        + yours  # 11.5-13 s: said into a quiet call
+        + silence(1000)
+    )
+    speaker = theirs + interviewer(3.5) + silence(len(mic) // 32 - 11_500)
+    # Lines with no words in common, so the text test never mistakes one for another.
+    transcriber = FakeTranscriber(texts=STRICT_TEXTS)
+    with make_client(transcriber, echo_suppression=True, echo_hold_ms=50, **overrides) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            for offset in range(0, len(mic), 1280):
+                send_audio(ws, SOURCE_SPEAKER, speaker[offset : offset + 1280], start=offset // 2)
+                send_audio(ws, SOURCE_MIC, mic[offset : offset + 1280], start=offset // 2)
+            ws.send_json({"type": "bye"})
+            messages = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    messages.append(ws.receive_json())
+    return messages
+
+
+def test_once_echo_is_heard_what_is_said_over_the_meeting_is_dropped():
+    """The echo the two tests are unsure of comes back as "You:" lines every few minutes, so
+    once the mic is known to hear the meeting, a line said over it is not trusted."""
+    messages = strict_meeting()
+    mic = [m for m in messages if m.get("type") == "final" and m["source"] == SOURCE_MIC]
+    assert not [m for m in mic if 8.0 <= m["start"] < 10.5], mic
+    assert [m for m in mic if m["start"] >= 11.0], mic
+    warning = next(m for m in messages if m.get("code") == "echo")
+    assert "while they are talking" in warning["message"]
+
+
+def test_once_echo_is_heard_captions_said_over_the_meeting_stay_hidden():
+    messages = strict_meeting(caption_engine=EagerCaptionEngine())
+    shown = [
+        m
+        for m in messages
+        if m.get("type") == "partial" and m["source"] == SOURCE_MIC and m["text"]
+    ]
+    assert not [m for m in shown if 8.0 <= m["start"] < 10.5], shown
+    assert [m for m in shown if m["start"] >= 11.0], shown
+
+
+def test_strict_mode_can_be_turned_off():
+    mic = [
+        m
+        for m in strict_meeting(echo_strict=False)
+        if m.get("type") == "final" and m["source"] == SOURCE_MIC
+    ]
+    assert [m for m in mic if 8.0 <= m["start"] < 10.5], mic
+
+
 class EagerCaptionStream:
     """A decoder that writes words for anything at all, the way a real one does for noise."""
 
@@ -871,8 +951,9 @@ def test_the_transcript_reaches_the_provider_verbatim():
 def test_the_output_contract_is_appended_to_the_client_prompt():
     """The guardrail is applied in the session, so every engine gets it -- assert that it is.
 
-    The client's role prompt survives intact; the server's formatting contract follows it,
-    which is what stops an answer coming back as a table full of emoji.
+    The server's brief comes first and the client's notes survive intact under their heading;
+    the server's formatting contract follows them, which is what stops an answer coming back
+    as a table full of emoji.
     """
     from contracts import OUTPUT_CONTRACT
 
@@ -883,8 +964,11 @@ def test_the_output_contract_is_appended_to_the_client_prompt():
             ask(ws, prompt="you are a candidate", transcript="They: why us?")
             drain_answer(ws)
 
+    from contracts import ANSWER_BRIEF, NOTES_HEADING
+
     sent = engine.calls[0][0]
-    assert sent.startswith("you are a candidate")
+    assert sent.startswith(ANSWER_BRIEF)
+    assert f"{NOTES_HEADING}\n\nyou are a candidate" in sent
     assert sent.endswith(OUTPUT_CONTRACT)
 
 
@@ -1358,10 +1442,12 @@ def test_each_stage_gets_its_own_contract():
             ask(ws, prompt="you are a candidate", transcript="They: why us?")
             drain_staged_answer(ws)
 
-    assert quick.calls[0][0].startswith("you are a candidate")
-    assert quick.calls[0][0].endswith(QUICK_OUTPUT_CONTRACT)
-    assert primary.calls[0][0].startswith("you are a candidate")
-    assert primary.calls[0][0].endswith(OUTPUT_CONTRACT)
+    from contracts import ANSWER_BRIEF
+
+    for engine, contract in ((quick, QUICK_OUTPUT_CONTRACT), (primary, OUTPUT_CONTRACT)):
+        assert engine.calls[0][0].startswith(ANSWER_BRIEF)
+        assert "you are a candidate" in engine.calls[0][0]
+        assert engine.calls[0][0].endswith(contract)
     # One transcript, two requests: the stages differ in contract, not in what they were told.
     assert quick.calls[0][1] == primary.calls[0][1] == "They: why us?"
 

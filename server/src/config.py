@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+from contracts import ANSWER_BRIEF, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
 
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
 #: dialect, so one engine drives them and the choice is a config string.
@@ -120,6 +120,10 @@ class LlmSettings(BaseModel):
     #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
     #: during testing, which is otherwise impossible to point this at.
     answer_base_url: str = ""
+    #: What every answer is for, sent first to both stages, before the client's notes for
+    #: this interview. The default is ANSWER_BRIEF in contracts.py. Blank means no brief, and
+    #: then the client's notes (and the contract) are the whole system prompt.
+    answer_brief: str = Field(default=ANSWER_BRIEF, json_schema_extra={"multiline": True})
     #: *How* to answer: appended after the client's role prompt, which says what to answer
     #: (see compose_system_prompt in answers.py). The default is OUTPUT_CONTRACT in
     #: contracts.py, where the reasoning behind every line of it lives -- read that before
@@ -261,16 +265,21 @@ class LlmSettings(BaseModel):
     answer_quick_retries: int = 0
     #: How much of the transcript this stage is sent, from the end. 0 sends all of it.
     #:
-    #: The bridge is answering the *last* turn, so it needs the question and the shape of the
-    #: exchange around it and nothing more, while the answer proper reasons over the interview
-    #: and keeps the lot (the client sends one transcript; see recent_transcript in answers.py).
-    #: ~500 tokens, which is several turns. A latency setting first -- every character here is
-    #: paid for in time to first token, out of a two-second budget -- and a safety one second,
-    #: since it also makes the stage usable against a small-context model.
+    #: The bridge is answering the *last* question, so it needs that question and the shape of
+    #: the exchange around it and nothing more, while the answer proper reasons over the
+    #: interview and keeps the lot (see recent_transcript in answers.py). ~1000 tokens. A
+    #: latency setting first -- every character here is paid for in time to first token, out
+    #: of a two-second budget -- and a safety one second, since it also makes the stage usable
+    #: against a small-context model.
     #:
-    #: Raise it when the interviewer asks questions that refer a long way back ("you mentioned
-    #: BGP earlier..."), which is the one thing a short window gets wrong.
-    answer_quick_context_chars: int = 2000
+    #: It was 2000, and on a real session that was too short: the interviewer's question sat a
+    #: few sentences before their latest remarks, consecutive sentences by one speaker are one
+    #: paragraph here, and 2000 characters from the end of a 5000-character paragraph held no
+    #: question at all -- the bridge asked "Could you clarify what you're asking about?" while
+    #: the answer proper, with everything, answered it. Prompt tokens are read far faster than
+    #: answer tokens are written, so doubling this costs little time to first token; check
+    #: `answer_stages.first_token_at` after changing it.
+    answer_quick_context_chars: int = 4000
     #: Whether a `COMPLETE` verdict from the pre-answer may *cancel* the answer proper.
     #:
     #: Some turns need no fuller answer -- "hi, how are you", "where are you based", "what is
@@ -596,6 +605,13 @@ class Settings(BaseSettings):
     #: The gate stays armed this long after echo was last heard, so a long answer of yours
     #: does not disarm it before the interviewer speaks again.
     echo_gate_hold_s: float = 180.0
+    #: Strict mode, for while the gate is armed: a mic line said mostly over the meeting audio
+    #: (`echo_strict_overlap` of it) is dropped, and its live caption hidden, even when the
+    #: tests above cannot tell it is echo. Some echo slips past them every few minutes on
+    #: laptop speakers; this stops it, at the price of anything you say over the interviewer
+    #: until you switch to headphones -- which disarms it, since no echo is heard any more.
+    echo_strict: bool = True
+    echo_strict_overlap: float = 0.5
 
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).

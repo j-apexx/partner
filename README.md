@@ -330,8 +330,11 @@ reading this out loud with somebody waiting. That is enforced server-side; see b
 
 What it sends, each time you press the key — two requests, in parallel:
 
-- `SYSTEM_PROMPT` from `client_cli/src/config.py` — who you are and what role you are going
-  for. **Edit this before your interview.** Both requests get it, unchanged.
+- The server's **brief** (`answer_brief`), first: what every answer is for and how to read the
+  transcript, the same for every interview.
+- `SYSTEM_PROMPT` from `client_cli/src/config.py` — what is particular to this interview: the
+  role, and the job description or your background if you add them. **Edit this before your
+  interview.** Both requests get it, unchanged.
 - One of the server's two **output contracts**, appended after it: `answer_output_contract` for
   the full answer, `answer_quick_output_contract` for the pre-answer. Same formatting rules,
   opposite instructions about length. Both are settings you can edit on the settings page; the

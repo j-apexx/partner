@@ -98,3 +98,13 @@ def test_nothing_is_echo_while_the_meeting_is_silent():
     gate = EchoGate(track, warmup=1)
     assert not any(gate.is_echo(f * ENVELOPE_FRAME, 50.0, 0.0) for f in range(60))
     assert gate.threshold_db is None
+
+
+def test_playing_fraction_is_how_much_of_a_stretch_the_meeting_audio_covers():
+    track = EnergyTrack()
+    track.feed(speech(2000) + silence(2000), 0)
+    gate = EchoGate(track)
+    assert gate.playing_fraction(0, 32_000, 0.0) == 1.0
+    # Echo can arrive up to 300 ms late, so the first 300 ms after it stops still count.
+    assert gate.playing_fraction(2 * 16_000, 4 * 16_000, 0.0) < 0.2
+    assert 0.4 < gate.playing_fraction(16_000, 3 * 16_000, 0.0) <= 0.7

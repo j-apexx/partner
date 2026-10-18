@@ -21,7 +21,7 @@ from answers import (
     take_quick_verdict,
 )
 from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, LlmSettings
-from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+from contracts import ANSWER_BRIEF, NOTES_HEADING, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
 from keypool import KeyPool, fingerprint
 
 
@@ -82,7 +82,9 @@ def test_parse_sse_delta(line, expected):
 
 def test_the_role_prompt_comes_first_and_the_contract_last():
     """Order is the mechanism: the closing instruction is the one a model weights most."""
-    composed = compose_system_prompt("I am a candidate for a networking role.", OUTPUT_CONTRACT)
+    composed = compose_system_prompt(
+        "I am a candidate for a networking role.", OUTPUT_CONTRACT, brief=""
+    )
     assert composed.startswith("I am a candidate for a networking role.")
     assert composed.endswith(OUTPUT_CONTRACT)
 
@@ -90,28 +92,47 @@ def test_the_role_prompt_comes_first_and_the_contract_last():
 def test_a_role_prompt_demanding_markup_still_gets_the_contract_after_it():
     """A client cannot opt out of being readable; the contract is a guardrail, not advice."""
     composed = compose_system_prompt(
-        "Reply as a markdown table with emoji in every cell.", OUTPUT_CONTRACT
+        "Reply as a markdown table with emoji in every cell.", OUTPUT_CONTRACT, brief=ANSWER_BRIEF
     )
     assert "markdown table with emoji" in composed
     assert composed.index("markdown table") < composed.index(OUTPUT_CONTRACT)
 
 
 def test_surrounding_whitespace_in_the_role_prompt_is_tidied():
-    composed = compose_system_prompt("\n  be helpful  \n\n", OUTPUT_CONTRACT)
+    composed = compose_system_prompt("\n  be helpful  \n\n", OUTPUT_CONTRACT, brief="")
     assert composed.startswith("be helpful\n\n")
 
 
 @pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
 def test_both_stages_compose_the_same_way(contract):
     """One function, two settings: the stages differ in contract and in nothing else here."""
-    assert compose_system_prompt("who I am", contract) == f"who I am\n\n{contract}"
+    assert compose_system_prompt("who I am", contract, brief="") == f"who I am\n\n{contract}"
 
 
 def test_a_configured_contract_is_sent_exactly_as_stored():
     """The contract is a setting now, so what an operator typed is what the model gets --
     no defaulting, no merging with the built-in text, nothing else appended."""
-    composed = compose_system_prompt("who I am", "  Answer in Latin.  ")
+    composed = compose_system_prompt("who I am", "  Answer in Latin.  ", brief="")
     assert composed == "who I am\n\nAnswer in Latin."
+
+
+def test_the_brief_comes_first_then_the_notes_under_their_heading():
+    """What every answer is for is the server's; the client's text is facts about one
+    interview, so it is introduced as notes rather than read as a second set of rules."""
+    composed = compose_system_prompt(
+        "  Senior Network Engineer at Acme.  ", OUTPUT_CONTRACT, brief=ANSWER_BRIEF
+    )
+    assert composed == (
+        f"{ANSWER_BRIEF}\n\n{NOTES_HEADING}\n\nSenior Network Engineer at Acme.\n\n"
+        f"{OUTPUT_CONTRACT}"
+    )
+
+
+def test_blank_notes_leave_the_brief_and_contract():
+    """The client's notes are optional now: the brief already says what an answer is for."""
+    composed = compose_system_prompt("  ", OUTPUT_CONTRACT, brief=ANSWER_BRIEF)
+    assert composed == f"{ANSWER_BRIEF}\n\n{OUTPUT_CONTRACT}"
+    assert NOTES_HEADING not in composed
 
 
 @pytest.mark.parametrize("contract", ["", "   \n\n  "])
@@ -122,7 +143,7 @@ def test_a_blank_contract_leaves_the_role_prompt_alone(contract):
     that silently restored the default would be the one edit with no visible effect. Note the
     trailing blank lines go too: the engine sends this as the system message verbatim.
     """
-    assert compose_system_prompt("who I am", contract) == "who I am"
+    assert compose_system_prompt("who I am", contract, brief="") == "who I am"
 
 
 # ---------------------------------------------------------------- the verdict line

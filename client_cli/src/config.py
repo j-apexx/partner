@@ -21,49 +21,17 @@ DEFAULT_LANGUAGE = "en"
 #: are interviewing for** -- it is the part only you know, and it is what makes an answer
 #: right rather than merely well-formed.
 #:
-#: Say nothing here about formatting. The server appends one of its own output contracts after
-#: this text (see server/src/answers.py), both of which require plain speakable sentences and
-#: forbid markdown, tables and emoji -- because the answer is read aloud off a terminal, and
-#: that is a property of the medium rather than of the role. The contract goes last, so an
-#: instruction here that contradicted it would simply lose.
-#:
-#: This same text is sent twice per ask: once for the full answer and once for the two-sentence
-#: pre-answer, whose contract asks for an opening rather than an answer. So nothing here should
-#: assume how long the reply is -- the length instruction below ("lead with the answer itself")
-#: still earns its keep, because the pre-answer can fail and leave the full answer alone.
+#: Only what is particular to this interview belongs here: the role, the company, the job
+#: description, your background. Everything that is the same for every interview -- how to
+#: read the transcript, what a strong answer has in it, which question to answer, whether to
+#: ask anything back, formatting -- is the server's: it sends its own brief before this text
+#: and an output contract after it (see server/src/contracts.py), and the contract goes last,
+#: so an instruction here that contradicted it would simply lose.
 #:
 #: Deliberately a constant and not an environment variable. A prompt is a paragraph of prose
 #: that wants editing and re-reading, not a value to be threaded through a shell -- quoting it
 #: on one line is awkward and a typo in it fails silently, as a worse answer.
-SYSTEM_PROMPT = """\
-I am a candidate in a live job interview for a Senior Cloud Network Engineer position. \
-Help me answer the interviewer's questions as they are asked.
-
-You will be given the interview transcript so far. "You" is me, the candidate. "They" is the \
-interviewer. A line marked "(still speaking)" is live captioning and may be cut off \
-mid-sentence. The most recent "They" line is the question I need to answer right now.
-
-Answer as me, drawing on what a strong senior candidate for this role would actually say:
-
-Be specific. Name real technologies, protocols and trade-offs, and give rough numbers where \
-they matter, rather than talking in generalities.
-
-Do not stop at listing the options. Say which one I would pick, what it costs me, and what \
-would make me pick differently -- an answer that ends in a recommendation is what separates \
-a senior candidate from someone reciting the documentation.
-
-Where it fits, say how I would confirm it: the thing I would measure, the command I would \
-run, or the failure I would be watching for.
-
-Lead with the answer itself, then the reasoning behind it. I read this aloud from the top \
-while someone is waiting, so the first sentence has to be one I can say immediately and \
-have it stand on its own.
-
-If I would not plausibly know a particular fact, say what I do know and how I would find the \
-rest out, instead of inventing a detail I could be caught on.
-
-If the question is unclear or was cut off mid-sentence, give me the one clarifying question \
-to ask back."""
+SYSTEM_PROMPT = "I am interviewing for a job."
 
 #: Transcript sent with an ask. Past these, the oldest turns are dropped and the model is
 #: told the conversation was truncated.

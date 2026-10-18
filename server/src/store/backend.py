@@ -47,6 +47,10 @@ from transcript import Turn, render_transcript
 
 logger = logging.getLogger(__name__)
 
+#: Caption and utterance times come from different clocks of the same stream; allow some slack.
+#: Mirrors SLACK_S in the client's `shared/captions.ts`.
+_PARTIAL_SLACK_S = 0.05
+
 
 def build_persistence(settings: Settings) -> StorePersistence:
     """Construct the backend. Opens no sockets -- that is ``start``'s job."""
@@ -387,10 +391,16 @@ class StoreRecorder:
         self._turns: list[TurnRecord] = []
         #: Older turns exist that the mirror does not hold, so the prompt says so.
         self._omitted = False
-        #: Newest live caption per source, with the monotonic time it arrived. In process
-        #: rather than in Redis: a partial is inherently connection-scoped, nothing older than
-        #: the TTL is worth having, and this keeps the caption feed free of I/O.
-        self._partials: dict[int, tuple[str, float]] = {}
+        #: Live captions, per source and caption segment (keyed by the segment's start on the
+        #: source's timeline), with the monotonic time each last changed. In process rather
+        #: than in Redis: a partial is inherently connection-scoped, nothing older than the TTL
+        #: is worth having, and this keeps the caption feed free of I/O.
+        #:
+        #: Per segment, not per source, and kept until a final covers it. When a speaker pauses
+        #: the segment is cut and the next one starts, but its final is still seconds away in
+        #: whisper; keeping only the newest caption per source dropped that sentence from every
+        #: ask in between -- and the ask key is pressed exactly then, as the question ends.
+        self._partials: dict[tuple[int, float | None], tuple[str, float]] = {}
         self._primed = asyncio.Event()
         self._since_flush = 0
         self._closed = False
@@ -485,20 +495,26 @@ class StoreRecorder:
         return ResolvedTranscript(text="", source="empty")
 
     def _live_partials(self) -> list[Turn]:
-        """In-flight captions that have not gone stale, oldest arrival first.
+        """In-flight captions that have not gone stale: one line per source, its segments in
+        the order they were spoken, sources by their latest arrival (oldest first).
 
         Ordered by arrival to match the client's renderer, which sorts its own by the same
         thing -- the two must agree, because the prompts were tuned against that text.
         """
         now = time.monotonic()
         ttl = self._settings.transcript_partial_ttl_s
-        fresh = [
-            (at, Turn(source=source, text=text))
-            for source, (text, at) in self._partials.items()
-            if now - at <= ttl
+        segments: dict[int, list[tuple[float, str]]] = {}
+        latest: dict[int, float] = {}
+        for (source, start), (text, at) in self._partials.items():
+            if now - at > ttl:
+                continue
+            segments.setdefault(source, []).append((start if start is not None else 0.0, text))
+            latest[source] = max(latest.get(source, at), at)
+        order = sorted(segments, key=lambda source: latest[source])
+        return [
+            Turn(source=source, text=" ".join(text for _, text in sorted(segments[source])))
+            for source in order
         ]
-        fresh.sort(key=lambda pair: pair[0])
-        return [turn for _, turn in fresh]
 
     # ------------------------------------------------------------------ recording
 
@@ -511,9 +527,9 @@ class StoreRecorder:
         the final has been handed to the outbound queue -- so a slow store delays the record,
         never the text reaching the screen.
         """
-        # A final supersedes the caption it was transcribed from, exactly as the renderer drops
-        # that source's live caption. Without this the same sentence appears twice in a prompt.
-        self._partials.pop(source, None)
+        # A final supersedes the captions it was transcribed from, exactly as the client drops
+        # them. Without this the same sentence appears twice in a prompt.
+        self.settle_partials(source, end)
         if self._store is None:
             return
         try:
@@ -553,12 +569,24 @@ class StoreRecorder:
             self._since_flush = 0
             self._persistence.submit(_Flush(self))
 
-    def note_partial(self, source: int, text: str) -> None:
+    def note_partial(self, source: int, text: str, start: float | None = None) -> None:
         text = text.strip()
         if not text:
-            self._partials.pop(source, None)
+            self._partials.pop((source, start), None)
             return
-        self._partials[source] = (text, time.monotonic())
+        self._partials[(source, start)] = (text, time.monotonic())
+
+    def settle_partials(self, source: int, end: float) -> None:
+        # Same rule and slack as the client's caption window (`applyCaption`): a final settles
+        # every caption of its speaker that began before it ended. The next segment starts at
+        # or after the cut, so it survives. A caption with no start predates segments and is
+        # settled by any final.
+        for key in [
+            k
+            for k in self._partials
+            if k[0] == source and (k[1] is None or k[1] < end - _PARTIAL_SLACK_S)
+        ]:
+            del self._partials[key]
 
     def discard(self, record: DiscardRecord) -> None:
         if self._persistence.db is None or not self._settings.persist_discarded:

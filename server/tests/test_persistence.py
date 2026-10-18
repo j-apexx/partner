@@ -220,3 +220,61 @@ async def test_null_persistence_reports_null_to_healthz():
         "transcript_store": None,
         "recording": None,
     }
+
+
+# ------------------------------------------------------------------ live captions at ask time
+
+
+class _QuietPersistence:
+    def note_failure(self, kind, exc) -> None: ...
+
+    def note_success(self, kind) -> None: ...
+
+    def submit(self, item) -> None: ...
+
+
+def _caption_recorder():
+    import uuid
+
+    from config import Settings
+    from store.backend import StoreRecorder
+
+    recorder = StoreRecorder(
+        persistence=_QuietPersistence(),
+        settings=Settings(_env_file=None),
+        store=None,
+        meeting_id=uuid.uuid4(),
+        connection_id=None,
+        turn_count=0,
+    )
+    recorder._primed.set()
+    return recorder
+
+
+async def test_a_finished_sentence_stays_in_the_ask_until_its_final_arrives():
+    """The interviewer pauses mid-question: that segment is cut and goes to whisper, and the
+    next one begins. The cut sentence must not vanish from an ask made in between -- that is
+    when the key is pressed, and it is usually the question."""
+    rec = _caption_recorder()
+    rec.note_partial(1, "Do you have any", 10.0)
+    rec.note_partial(1, "workings and dealings", 12.0)
+    resolved = await rec.resolve_transcript(None)
+    assert resolved.text == "They (still speaking): Do you have any workings and dealings"
+
+    # The first segment's final lands (it ended at 11.4, before the next segment began).
+    await rec.append_final(
+        source=1, text="Do you have any?", start=10.0, end=11.4, seq=0, reason="silence"
+    )
+    resolved = await rec.resolve_transcript(None)
+    assert resolved.text == "They (still speaking): workings and dealings"
+
+
+async def test_captions_whose_final_never_comes_are_settled():
+    rec = _caption_recorder()
+    rec.note_partial(0, "um", 3.0)
+    rec.note_partial(1, "a question", 4.0)
+    rec.settle_partials(0, 3.8)  # filtered out as a hallucination
+    resolved = await rec.resolve_transcript(None)
+    assert resolved.text == "They (still speaking): a question"
+    rec.note_partial(1, "", 4.0)  # cleared off the screen
+    assert (await rec.resolve_transcript("They: fallback")).source == "client"

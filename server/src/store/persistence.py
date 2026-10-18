@@ -67,8 +67,16 @@ class SessionRecorder(Protocol):
     ) -> None:
         """Record one final utterance and give it its ``turn_no``."""
 
-    def note_partial(self, source: int, text: str) -> None:
-        """Remember the in-flight caption for a source. Synchronous."""
+    def note_partial(self, source: int, text: str, start: float | None = None) -> None:
+        """Remember the in-flight caption for one segment of a source. Synchronous.
+
+        ``start`` is the segment's start on the source's timeline; an empty ``text`` forgets
+        that segment. Kept until a final covers it (see ``settle_partials``).
+        """
+
+    def settle_partials(self, source: int, end: float) -> None:
+        """Forget this source's captions that began before ``end``: the utterance they were
+        transcribed from is done, whether or not it produced a final. Synchronous."""
 
     def discard(self, record: DiscardRecord) -> None:
         """Record something the pipeline deleted on purpose. Synchronous."""
@@ -169,7 +177,10 @@ class NullRecorder:
     ) -> None:
         return None
 
-    def note_partial(self, source: int, text: str) -> None:
+    def note_partial(self, source: int, text: str, start: float | None = None) -> None:
+        return None
+
+    def settle_partials(self, source: int, end: float) -> None:
         return None
 
     def discard(self, record: DiscardRecord) -> None:

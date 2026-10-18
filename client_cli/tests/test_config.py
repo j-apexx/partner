@@ -32,7 +32,7 @@ def test_a_bare_run_uses_the_constants():
     assert config.server == DEFAULT_SERVER == "ws://127.0.0.1:8000/v1/stream"
     assert config.language == DEFAULT_LANGUAGE == "en"
     assert config.system_prompt is SYSTEM_PROMPT
-    assert "Senior Cloud Network Engineer" in config.system_prompt
+    assert config.system_prompt.strip()
 
 
 def test_the_defaults_appear_in_help():

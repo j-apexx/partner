@@ -34,6 +34,31 @@ def test_the_contract_names_what_it_forbids(banned):
     assert banned in OUTPUT_CONTRACT
 
 
+@pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
+def test_neither_stage_answers_with_a_question(contract):
+    """The client's default role prompt used to ask for a clarifying question back whenever a
+    question was cut off -- which at ask time it usually is. Both stages now say otherwise, and
+    say which question to answer instead."""
+    lowered = contract.lower()
+    assert "never answer with a question" in lowered or "never ask anything" in lowered
+    assert "most likely reading" in lowered
+    assert "which question" in lowered
+
+
+def test_only_the_full_answer_may_end_with_a_clarifying_question():
+    """After a full answer, one short question checks the reading was right. The pre-answer is
+    read aloud first, so a question there would hand the floor back before the answer lands."""
+    assert "very last line, after the full answer" in OUTPUT_CONTRACT
+    assert "never more than one" in OUTPUT_CONTRACT.lower()
+    assert "clarifying question i can ask" not in QUICK_OUTPUT_CONTRACT.lower()
+
+
+@pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
+def test_both_stages_speak_as_the_candidate(contract):
+    """A transcript full of the interviewer's "we" and "our" pulls a model into their voice."""
+    assert "never as the interviewer" in contract
+
+
 @pytest.mark.parametrize("wanted", ["paragraph", "dash", "blank line"])
 def test_the_contract_asks_for_layout(wanted):
     """Layout is read with the eye, not pronounced, so it is asked for rather than banned.

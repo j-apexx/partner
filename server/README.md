@@ -89,6 +89,7 @@ current one running and the dashboard shows why.
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
 | `MS_ECHO_GATE`             | `true`  | once echo is heard, mic audio no louder than echo is not speech while the meeting plays |
 | `MS_ECHO_GATE_MARGIN_DB`   | `6`     | lower keeps more of what you say over the interviewer; higher catches more echo |
+| `MS_ECHO_STRICT`           | `true`  | once echo is heard, mic lines and captions said mostly over the meeting audio are dropped |
 | `MS_PENDING_PER_SOURCE`    | `3`     | queued utterances before the oldest is dropped (with a warning) |
 | `MS_DATABASE_URL`          | unset   | `postgresql://…`; also where the answer configuration lives — see below |
 | `MS_REDIS_URL`             | unset   | the live transcript; unset means the client keeps owning it  |
@@ -164,9 +165,13 @@ is keyed by the `session_id` from the hello — which the client mints once per 
 re-sends on every reconnect — in a store that outlives the connection, so a reconnect now
 *gains* the interview instead of losing it.
 
-The prompt is two layers, and the split is the point. The client's text says *what* to answer —
-the role, the seniority, the domain. The server's **output contract** says *how*: plain speakable
-sentences, no markdown, tables or emoji. Shape belongs here rather than to the caller because it
+The prompt is three layers, and the split is the point. The server's **brief**
+(`answer_brief`, default `ANSWER_BRIEF` in `src/contracts.py`) comes first and holds everything
+that is the same for every interview: how to read the transcript, what a strong answer has in
+it. The client's text comes next, under "My notes for this interview:", and holds only what is
+particular to this one — the role, the company, the job description, the candidate's
+background. The server's **output contract** comes last and says *how*: which question to
+answer, never asking back, plain speakable sentences, no markdown, tables or emoji. Shape belongs here rather than to the caller because it
 is a property of the medium — text read off a terminal and spoken aloud seconds later — and
 because a guardrail a client can opt out of is not one.
 
@@ -248,7 +253,7 @@ talking within two. So each ask fires **two** requests in parallel: a small, fas
 (`answer_quick_*`, groq by default) and the answer proper. The pre-answer's two or three
 sentences are a bridge to start speaking from; the answer streams in underneath it.
 
-Each stage composes its own contract from the *same* client role prompt —
+Each stage composes its own contract after the *same* brief and client notes —
 `answer_quick_output_contract` for the bridge. That contract inverts two of the full answer's
 decisions on purpose: it names a length, and it asks for
 less than the model would volunteer. A token cap cannot do that job, because the provider cuts

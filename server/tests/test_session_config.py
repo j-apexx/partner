@@ -12,9 +12,9 @@ import asyncio
 
 from conftest import FakeAnswerEngine, FakeTranscriber
 
-from answers import VERDICT_MORE
+from answers import VERDICT_MORE, compose_system_prompt
 from config import LlmSettings, Settings
-from contracts import OUTPUT_CONTRACT
+from contracts import ANSWER_BRIEF, OUTPUT_CONTRACT
 from meeting_protocol import SOURCE_MIC
 from runtime import LlmRuntime, LlmRuntimeHolder
 from session import Session
@@ -201,7 +201,9 @@ async def test_an_edited_output_contract_applies_to_the_next_ask():
     assert text_of(await answer(session, "a2")) == "ok"
 
     assert engine.calls[0][0].endswith(OUTPUT_CONTRACT)
-    assert engine.calls[1][0] == f"{PROMPT}\n\nAnswer only in Latin."
+    assert engine.calls[1][0] == compose_system_prompt(
+        PROMPT, "Answer only in Latin.", brief=ANSWER_BRIEF
+    )
     await session.close()
 
 
@@ -222,8 +224,10 @@ async def test_each_stage_reads_its_own_contract_setting():
 
     await answer(session, "a1")
 
-    assert primary.calls[0][0] == f"{PROMPT}\n\nAnswer at length."
-    assert quick.calls[0][0] == f"{PROMPT}\n\nAnswer briefly."
+    assert primary.calls[0][0] == compose_system_prompt(
+        PROMPT, "Answer at length.", brief=ANSWER_BRIEF
+    )
+    assert quick.calls[0][0] == compose_system_prompt(PROMPT, "Answer briefly.", brief=ANSWER_BRIEF)
     await session.close()
 
 
@@ -264,7 +268,10 @@ class _Recorder:
     async def append_final(self, **kwargs) -> None:
         return None
 
-    def note_partial(self, source, text) -> None:
+    def note_partial(self, source, text, start=None) -> None:
+        return None
+
+    def settle_partials(self, source, end) -> None:
         return None
 
     def discard(self, record) -> None:

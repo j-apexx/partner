@@ -111,7 +111,7 @@ def test_the_bridge_reads_only_the_recent_transcript():
     first token out of a two-second budget.
     """
     s = LlmSettings()
-    assert s.answer_quick_context_chars == 2000
+    assert s.answer_quick_context_chars == 4000
     assert s.answer_quick_context_chars < s.ask_context_chars
 
 

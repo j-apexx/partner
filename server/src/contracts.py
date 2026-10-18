@@ -12,13 +12,14 @@ it. Inline in ``LlmSettings`` that would bury thirty actual settings; in ``answe
 it used to live, it would be a default owned by the module that consumes it rather than by the
 one that declares the setting. Nothing here imports anything, so both can have it.
 
-Why they are *server* settings at all, rather than part of the role prompt the client sends:
-the client's text says what to answer -- the role, the seniority, the domain, and it stays the
-client's business (see SYSTEM_PROMPT in client_cli) -- while these say how, which is a property
-of the medium rather than of the candidate. Text read off a terminal and spoken aloud seconds
-later cannot contain tables or emoji whatever the client asks for, so the contract is appended
-last and wins any disagreement (see ``compose_system_prompt`` in ``answers.py``). Making it a
-setting moves that line from "the client cannot change this" to
+Why they are *server* settings at all, rather than part of the role prompt the client sends: the
+client's text is only what is particular to one interview -- the role, the company, the job
+description, my background (see SYSTEM_PROMPT in client_cli) -- while these, and the brief that
+comes before it (``answer_brief``, ANSWER_BRIEF below), hold everything that is the same for
+every interview, which is a property of the medium rather than of the candidate. Text read off a
+terminal and spoken aloud seconds later cannot contain tables or emoji whatever the client asks
+for, so the contract is appended last and wins any disagreement (see ``compose_system_prompt``
+in ``answers.py``). Making it a setting moves that line from "the client cannot change this" to
 "the client cannot change this, the operator can" -- which is the right place for it: it is one
 paragraph of prose per stage, it wants rereading between interviews, and until now changing a
 word of it meant a deployment.
@@ -32,6 +33,49 @@ below.
 """
 
 from __future__ import annotations
+
+#: What every answer is for, sent first to both stages: who I am, how to read the transcript,
+#: and what a strong answer has in it. It used to be the client's default role prompt, copied
+#: into every profile -- so a fix to how answers are written reached nobody whose profile
+#: already existed, and a profile with an old copy argued with the contract. Now the client's
+#: text is only what is particular to one interview (the role, the company, the job
+#: description, my background), and it sits between this and the stage's contract, under the
+#: heading in NOTES_HEADING.
+#:
+#: Deliberately nothing here about which question to answer, asking back, or length: those
+#: differ by stage, so each contract says them for itself.
+ANSWER_BRIEF = """\
+I am a candidate in a live job interview. Help me answer the interviewer's questions as they
+are asked.
+
+You will be given the interview transcript so far. "You" is me, the candidate. "They" is the
+interviewer, and there may be more than one. A line marked "(still speaking)" is live
+captioning and may be cut off mid-sentence.
+
+Answer as me, drawing on what a strong candidate for this role would actually say:
+
+Be specific. Name real technologies, methods and trade-offs, and give rough numbers where
+they matter, rather than talking in generalities.
+
+Do not stop at listing the options. Say which one I would pick, what it costs me, and what
+would make me pick differently -- an answer that ends in a recommendation is what separates a
+strong candidate from someone reciting the documentation.
+
+Where it fits, say how I would confirm it: the thing I would measure, the command I would
+run, or the failure I would be watching for.
+
+Lead with the answer itself, then the reasoning behind it. I read this aloud from the top
+while someone is waiting, so the first sentence has to be one I can say immediately and have
+it stand on its own.
+
+If I would not plausibly know a particular fact, say what I do know and how I would find the
+rest out, instead of inventing a detail I could be caught on. My notes for this interview,
+below, are what I do know: draw on them for the role, the company and my own background."""
+
+#: Introduces the client's text inside the composed prompt, so the model reads it as facts
+#: about this interview rather than as a second set of instructions. Not a setting: it is the
+#: seam between two settings-like texts, and the brief above refers to it by name.
+NOTES_HEADING = "My notes for this interview:"
 
 #: The answer proper's contract. The answer is read aloud off a terminal, seconds after it
 #: appears and with somebody waiting, so decoration like bold, tables and emoji is unreadable
@@ -60,8 +104,40 @@ from __future__ import annotations
 #: "No explanation of your answer" used to sit in the formatting section, which read as "do
 #: not reason" rather than the intended "do not add notes about the answer". Reasoning is the
 #: substance now, so the two are kept apart and named.
+#:
+#: It never answers with a question either, and says which question to answer. Both were left to
+#: the client's role prompt, whose default asked for "the one clarifying question to ask back"
+#: when a question was unclear or cut off -- and at ask time it very often is: the key is pressed
+#: as the interviewer finishes, while the end of the question is still a caption. Measured on a
+#: real session, that turned an answerable question into a question back, phrased as the
+#: interviewer ("our migration strategy"). Hence the perspective line too. A clarifying
+#: question is still allowed, but only as the last line after a full answer: by then I have
+#: something to say whichever reading was meant, and the question just checks I picked right.
+#: The pre-answer gets no such exception; it is read aloud first, and must not hand the floor
+#: back.
 OUTPUT_CONTRACT = """\
 These rules override any conflicting instruction above.
+
+Which question. Answer the interviewer's most recent question or request that I have not
+finished answering. It is often not the last line: the end of it may be a caption still being
+written, cut off mid-word, or the last lines may be the interviewer describing their team or me
+already partway into my answer. Then answer that open question, or carry on my answer to it.
+
+Never answer with a question. No clarifying question back, no request to repeat, no "do you
+mean", no asking what they would like to hear -- even when the question is cut off, unclear or
+not in the transcript yet. Take the most likely reading of what they are asking, from the
+question so far and what they were just talking about, and answer that. A good answer to the
+likely question is always more use to me than a question back.
+
+The one exception comes after the answer. When the question was cut off or unclear, so that
+you had to pick a reading, end with one short, simple clarifying question I can ask to check
+the reading -- such as "Were you asking about the cutover itself, or the rollback plan?" -- on
+its own line, as the very last line, after the full answer. It asks only what they meant,
+never about their environment, team or plans. When the question was clear, do not add one.
+Never at the start, never more than one, and never in place of any part of the answer.
+
+Speak as me, the candidate, never as the interviewer: their company, team, network and plans
+are "your", and mine are "my".
 
 Substance. Give the whole answer rather than a summary of it. Do not stop before you have
 covered why the situation is the way it is, the options and what each one costs, the one I
@@ -193,10 +269,18 @@ to clarify or repeat, no "do you mean", no "is that right", no checking what the
 and no rhetorical questions either. Every sentence is a statement I say as the start of my
 answer.
 
+Which question. Answer the interviewer's most recent question or request that I have not
+finished answering. It is often not the last line: the end of it may be a caption still being
+written, cut off mid-word, or the last lines may be the interviewer describing their team or me
+already partway into my answer. Then start on that open question, or carry on my answer to it.
+
 If the question was cut off, or you cannot tell exactly what is being asked, write MORE -- you
 cannot have finished answering a question you could not read -- and still do not ask. Take the
 most likely reading of what they meant and start answering that, in the same way as any other
 MORE.
+
+Speak as me, the candidate, never as the interviewer: their company, team, network and plans
+are "your", and mine are "my".
 
 Form. After the verdict line, reply with only the words I should say, in the first person, as
 plain speakable sentences. Nothing else: no preamble, no sign-off, no restating of the

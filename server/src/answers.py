@@ -31,6 +31,7 @@ from typing import Protocol
 
 import httpx
 
+from contracts import NOTES_HEADING
 from keypool import KeyPool, Lease, is_key_fault, parse_retry_after
 from transcript import OMISSION_MARKER
 
@@ -58,28 +59,30 @@ TRANSCRIPT_PREAMBLE = 'Interview transcript so far. "You" is me; "They" is the i
 ASK_SUFFIX = "\n\nWhat should I say?"
 
 
-def compose_system_prompt(role_prompt: str, contract: str) -> str:
-    """The caller's role prompt, then the stage's output contract.
+def compose_system_prompt(role_prompt: str, contract: str, *, brief: str) -> str:
+    """The server's brief, then the client's notes for this interview, then the contract.
 
-    The contract goes last on purpose: the closing instruction is the one a model weights most
-    heavily, so a client prompt that asks for bullet points loses to it rather than fighting
-    it. That ordering is the whole mechanism, which is why composition happens here -- in the
-    server, for every engine -- rather than being left to the client.
+    The brief (``answer_brief``) is what every answer is for, the same for every interview;
+    the client's text is only what is particular to this one -- the role, the company, the
+    job description -- and goes under NOTES_HEADING so it reads as facts rather than as a
+    second set of rules. The contract goes last on purpose: the closing instruction is the one
+    a model weights most heavily, so a client prompt that asks for bullet points loses to it
+    rather than fighting it. That ordering is the whole mechanism, which is why composition
+    happens here -- in the server, for every engine -- rather than being left to the client.
 
-    One function for both stages. *What* to say is the client's business and identical either
-    way; only the contract differs, and which one that is belongs to the caller: the answer
-    proper passes ``answer_output_contract`` and the pre-answer ``answer_quick_output_contract``
-    (see Session._run_primary and Session._run_quick). Passed in rather than defaulted here, so
-    a contract is resolved from the settings and from nowhere else.
+    One function for both stages. The brief and the notes are identical either way; only the
+    contract differs, and which one that is belongs to the caller: the answer proper passes
+    ``answer_output_contract`` and the pre-answer ``answer_quick_output_contract`` (see
+    Session._run_primary and Session._run_quick). Passed in rather than defaulted here, so
+    every part is resolved from the settings and from nowhere else.
 
-    A blank contract appends nothing, leaving the role prompt as the whole system prompt -- an
-    allowed configuration, and an unguarded one; see contracts.py.
+    A blank part is left out, heading and all -- an allowed configuration for the brief and
+    the contract, and an unguarded one for the contract; see contracts.py.
     """
+    brief = brief.strip()
     role_prompt = role_prompt.strip()
-    contract = contract.strip()
-    if not contract:
-        return role_prompt
-    return f"{role_prompt}\n\n{contract}"
+    notes = f"{NOTES_HEADING}\n\n{role_prompt}" if role_prompt and brief else role_prompt
+    return "\n\n".join(part for part in (brief, notes, contract.strip()) if part)
 
 
 #: The pre-answer's two possible verdicts on whether the answer proper is needed, emitted as
