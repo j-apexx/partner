@@ -506,7 +506,11 @@ async def test_the_backend_resumes_a_meeting_across_connections():
     await persistence.start()
     sid = session_id()
     try:
-        assert persistence.status() == {"database": "ok", "transcript_store": "ok"}
+        assert persistence.status() == {
+            "database": "ok",
+            "transcript_store": "ok",
+            "recording": "ok",
+        }
 
         first = await persistence.open_session(session_id=sid, sources=[0, 1], client="cli")
         assert first.owns_transcript is True
@@ -649,6 +653,75 @@ async def test_the_close_snapshot_lands_in_postgres():
         assert [r.text for r in rows] == [f"sentence {i}" for i in range(4)]
         assert ended is not None
     finally:
+        await persistence.shutdown()
+
+
+async def test_a_failing_snapshot_is_reported_until_one_succeeds():
+    """A store can be reachable and still refuse every write; /healthz has to say so.
+
+    The case that motivated it: Redis 6.0 rejected the snapshot's exclusive range, so every
+    snapshot after the first failed for a whole meeting while `transcript_store` said "ok".
+    """
+    config = settings()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    db = persistence.db
+    real = db.flush_turns
+    try:
+        recorder = await persistence.open_session(session_id=session_id(), sources=[0])
+        await recorder.prime()
+        await recorder.append_final(
+            source=0, text="sentence", start=0.0, end=1.0, seq=0, reason="silence"
+        )
+
+        async def refuse(**_):
+            raise RuntimeError("INSERT ... parameters: ('what the candidate said',)")
+
+        db.flush_turns = refuse
+        await recorder.flush_now()
+        await recorder.flush_now()
+        recording = persistence.status()["recording"]
+        assert recording.startswith("failing: snapshot (RuntimeError, 2x since ")
+        # The type, never the message: /healthz needs no token.
+        assert "candidate" not in recording
+
+        db.flush_turns = real
+        await recorder.flush_now()
+        assert persistence.status()["recording"] == "ok"
+        await recorder.close("bye")
+    finally:
+        db.flush_turns = real
+        await persistence.shutdown()
+
+
+async def test_a_failing_queued_write_is_reported_by_its_kind():
+    config = settings()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    db = persistence.db
+    real = db.record_discard
+    try:
+        recorder = await persistence.open_session(session_id=session_id(), sources=[0])
+
+        async def refuse(**_):
+            raise ConnectionError("gone")
+
+        db.record_discard = refuse
+        recorder.discard(
+            DiscardRecord(kind="echo", source=0, at=datetime.now(UTC), text="x", start=0, end=1)
+        )
+        await persistence.drain(timeout=2.0)
+        assert persistence.status()["recording"].startswith("failing: discard (ConnectionError")
+
+        db.record_discard = real
+        recorder.discard(
+            DiscardRecord(kind="echo", source=0, at=datetime.now(UTC), text="x", start=0, end=1)
+        )
+        await persistence.drain(timeout=2.0)
+        assert persistence.status()["recording"] == "ok"
+        await recorder.close("bye")
+    finally:
+        db.record_discard = real
         await persistence.shutdown()
 
 

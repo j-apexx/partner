@@ -333,7 +333,7 @@ class FakePersistence:
         self.purged.append(meeting_id)
 
     def status(self) -> dict:
-        return {"database": "ok", "transcript_store": "ok"}
+        return {"database": "ok", "transcript_store": "ok", "recording": "ok"}
 
 
 #: One password for every fake account. Hashed once and cached, because argon2 at its default

@@ -110,6 +110,9 @@ async def stream(ws: WebSocket) -> None:
     settings = state.settings
     #: For the `ready` frame below only. The session takes the holder, not this snapshot.
     run = state.llm.current()
+    # The model transcribing right now, which the dashboard may have changed since startup.
+    # Read once, so the connection's row and its `ready` frame name the same one.
+    whisper = state.whisper.active
     # Opened before the session and closed after it, by this route: the recorder outlives
     # `Session.close()` on purpose, because that cancels the session's own tasks before the
     # drain loop has produced the meeting's last finals -- and those are exactly the turns the
@@ -122,6 +125,9 @@ async def stream(ws: WebSocket) -> None:
         t0_epoch_ms=hello.get("t0_epoch_ms"),
         user_id=user_id,
         profile=profile,
+        whisper_model=whisper.whisper_model,
+        whisper_device=whisper.whisper_device,
+        whisper_compute_type=whisper.whisper_compute_type,
     )
     session = Session(
         session_id=session_id,
@@ -144,9 +150,9 @@ async def stream(ws: WebSocket) -> None:
         {
             "type": "ready",
             "session_id": session_id,
-            "model": state.whisper.active.whisper_model,
-            "device": state.whisper.active.whisper_device,
-            "compute_type": state.whisper.active.whisper_compute_type,
+            "model": whisper.whisper_model,
+            "device": whisper.whisper_device,
+            "compute_type": whisper.whisper_compute_type,
             "language": session.language,
             "partials": state.caption_engine is not None,
             "captions": (

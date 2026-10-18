@@ -104,6 +104,9 @@ class Persistence(Protocol):
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
         profile: ProfileSnapshot | None = None,
+        whisper_model: str | None = None,
+        whisper_device: str | None = None,
+        whisper_compute_type: str | None = None,
     ) -> SessionRecorder:
         """A recorder for one connection of one meeting. Never raises.
 
@@ -113,6 +116,10 @@ class Persistence(Protocol):
 
         ``profile`` is the profile the session was started with, already checked to belong to
         ``user_id``. The meeting keeps a copy of it, set when the meeting is first opened.
+
+        ``whisper_*`` is the model transcribing this connection, recorded on its row. The caller
+        passes the running one: the dashboard can change it, so the environment's
+        ``MS_WHISPER_*`` may be stale. Left out, the environment's values are recorded.
         """
 
     async def purge_meeting(self, meeting_id) -> None:
@@ -128,6 +135,10 @@ class Persistence(Protocol):
 
         ``/healthz`` is polled, and a blackholed Redis must not hang it -- so the values here
         are refreshed by a background probe rather than measured on request.
+
+        ``recording`` is whether writes are landing: "ok", or "failing: ..." naming each kind
+        of write whose last attempt failed. A store can be reachable and still refuse every
+        write, which ``database`` and ``transcript_store`` alone would report as "ok".
         """
 
 
@@ -203,6 +214,9 @@ class NullPersistence:
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
         profile: ProfileSnapshot | None = None,
+        whisper_model: str | None = None,
+        whisper_device: str | None = None,
+        whisper_compute_type: str | None = None,
     ) -> SessionRecorder:
         return NULL_RECORDER
 
@@ -212,7 +226,7 @@ class NullPersistence:
     def status(self) -> dict[str, str | None]:
         # `None`, not "off": the same convention as `captions` and `answers` in /healthz, where
         # null means "not available on this server" rather than "available and unwell".
-        return {"database": None, "transcript_store": None}
+        return {"database": None, "transcript_store": None, "recording": None}
 
 
 class WriteQueue:

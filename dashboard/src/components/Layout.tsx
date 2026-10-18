@@ -1,6 +1,7 @@
 import { NavLink, Outlet } from 'react-router-dom'
 
 import { useHealth } from '../api/hooks'
+import type { Health } from '../api/types'
 import { useAuth } from '../auth/session'
 import { Badge } from './ui'
 
@@ -64,6 +65,7 @@ function ServerState() {
   if (!data) return null
 
   const answers = data.answers
+  const saving = savingProblem(data)
   return (
     <span className="hidden items-center gap-1.5 md:inline-flex">
       {data.status === 'ok' ? (
@@ -84,6 +86,28 @@ function ServerState() {
           answers off
         </Badge>
       )}
+      {saving ? (
+        <Badge tone="bad" title={saving}>
+          not saving
+        </Badge>
+      ) : null}
     </span>
   )
+}
+
+/**
+ * Why meetings are not being saved, or null when they are (or when no store is configured).
+ * A store can be reachable and still refuse every write, so `recording` is checked as well as
+ * the two stores' reachability.
+ */
+function savingProblem(health: Health): string | null {
+  const problems: string[] = []
+  for (const [name, value] of [
+    ['database', health.database],
+    ['transcript store', health.transcript_store],
+  ] as const) {
+    if (value && value !== 'ok') problems.push(`${name}: ${value}`)
+  }
+  if (health.recording && health.recording !== 'ok') problems.push(health.recording)
+  return problems.length ? `${problems.join('; ')}. The server log has the details.` : null
 }

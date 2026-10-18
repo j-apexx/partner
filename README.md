@@ -439,6 +439,8 @@ uv run --directory server     pytest
 uv run --directory client_cli pytest
 
 # The store and admin-API tests that need real servers, skipped unless these are set.
+# `make test` sets them itself when server/.env points at a Postgres and Redis on this machine:
+# database <name>_test (created if missing; the tests truncate it) and Redis db 15.
 export MS_TEST_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support_test
 export MS_TEST_REDIS_URL=redis://127.0.0.1:6379/15
 uv run --directory server pytest tests/test_store_integration.py

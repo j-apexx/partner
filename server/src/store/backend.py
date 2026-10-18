@@ -23,6 +23,7 @@ import contextlib
 import logging
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import redis.asyncio as aioredis
@@ -62,12 +63,22 @@ class _Flush:
 
 
 class _Write:
-    """Queue marker: one durable write, as a coroutine factory."""
+    """Queue marker: one durable write, as a coroutine factory, and which kind it is."""
 
-    __slots__ = ("run",)
+    __slots__ = ("kind", "run")
 
-    def __init__(self, run) -> None:
+    def __init__(self, kind: str, run) -> None:
+        self.kind = kind
         self.run = run
+
+
+@dataclass(slots=True)
+class _Failing:
+    """One kind of write that has failed on every attempt since ``since``."""
+
+    error: str
+    since: datetime
+    count: int = 1
 
 
 class StorePersistence:
@@ -82,6 +93,11 @@ class StorePersistence:
         self._control: ControlStore = NULL_CONTROL
         self._queue = WriteQueue(self._handle, maxsize=settings.persist_queue_size)
         self._status: dict[str, str | None] = {"database": None, "transcript_store": None}
+        #: The kinds of write whose last attempt failed: "transcript" (to Redis), "snapshot"
+        #: (Redis to Postgres), "meeting", "ask", "discard". A success clears its kind. Kept
+        #: because every one of these failures is caught and logged, and nothing else -- a
+        #: snapshot that failed for a whole meeting once showed only in the server's terminal.
+        self._failing: dict[str, _Failing] = {}
         self._recorders: set[StoreRecorder] = set()
         self._tasks: list[asyncio.Task] = []
 
@@ -172,7 +188,32 @@ class StorePersistence:
                 await self._store.close()
 
     def status(self) -> dict[str, str | None]:
-        return dict(self._status)
+        status = dict(self._status)
+        if status["database"] is None and status["transcript_store"] is None:
+            status["recording"] = None
+        elif not self._failing:
+            status["recording"] = "ok"
+        else:
+            # The exception's type only, never its message: /healthz needs no token, and a
+            # database error message can quote the row it was writing -- transcript text.
+            status["recording"] = "failing: " + "; ".join(
+                f"{kind} ({failing.error}, {failing.count}x since "
+                f"{failing.since.strftime('%H:%M:%S')} UTC)"
+                for kind, failing in sorted(self._failing.items())
+            )
+        return status
+
+    def note_failure(self, kind: str, exc: BaseException) -> None:
+        """Record that a write of ``kind`` failed. See ``_failing``."""
+        failing = self._failing.get(kind)
+        if failing is None:
+            self._failing[kind] = _Failing(error=type(exc).__name__, since=datetime.now(UTC))
+        else:
+            failing.error = type(exc).__name__
+            failing.count += 1
+
+    def note_success(self, kind: str) -> None:
+        self._failing.pop(kind, None)
 
     @property
     def control(self) -> ControlStore:
@@ -192,6 +233,9 @@ class StorePersistence:
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
         profile: ProfileSnapshot | None = None,
+        whisper_model: str | None = None,
+        whisper_device: str | None = None,
+        whisper_compute_type: str | None = None,
     ) -> SessionRecorder:
         """A recorder for one connection. Never raises; degrades to the null recorder.
 
@@ -215,12 +259,16 @@ class StorePersistence:
                         t0_epoch_ms=t0_epoch_ms,
                         user_id=user_id,
                         profile=profile,
-                        whisper_model=self._settings.whisper_model,
-                        whisper_device=self._settings.whisper_device,
-                        whisper_compute_type=self._settings.whisper_compute_type,
+                        whisper_model=whisper_model or self._settings.whisper_model,
+                        whisper_device=whisper_device or self._settings.whisper_device,
+                        whisper_compute_type=(
+                            whisper_compute_type or self._settings.whisper_compute_type
+                        ),
                     )
-            except Exception:
+                self.note_success("meeting")
+            except Exception as exc:
                 logger.exception("could not open a meeting row for session %s", session_id)
+                self.note_failure("meeting", exc)
 
         if meeting_id is None:
             # Redis-only, or Postgres unavailable. The meeting id is derived, so it needs
@@ -273,7 +321,12 @@ class StorePersistence:
         if isinstance(item, _Flush):
             await item.recorder.flush_now()
         elif isinstance(item, _Write):
-            await item.run()
+            try:
+                await item.run()
+            except Exception as exc:
+                self.note_failure(item.kind, exc)
+                raise  # the queue logs it
+            self.note_success(item.kind)
 
     async def _flush_loop(self) -> None:
         """Snapshot every open meeting on a timer.
@@ -474,8 +527,9 @@ class StoreRecorder:
                 seq=seq,
                 reason=reason,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("could not record a transcript turn; it stays in memory only")
+            self._persistence.note_failure("transcript", exc)
             # Still mirrored, so this connection's own ask is unaffected. `turn_no` 0 marks it
             # as never having been given one.
             self._turns.append(
@@ -492,6 +546,7 @@ class StoreRecorder:
             )
             return
 
+        self._persistence.note_success("transcript")
         self._turns.append(record)
         self._since_flush += 1
         if self._since_flush >= self._settings.transcript_flush_turns:
@@ -515,7 +570,7 @@ class StoreRecorder:
                 meeting_id=meeting_id, connection_id=connection_id, record=record
             )
 
-        self._persistence.submit(_Write(write))
+        self._persistence.submit(_Write("discard", write))
 
     def record_ask(self, record: AskRecord) -> None:
         if self._persistence.db is None:
@@ -525,7 +580,7 @@ class StoreRecorder:
         async def write() -> None:
             await db.record_ask(meeting_id=meeting_id, connection_id=connection_id, record=record)
 
-        self._persistence.submit(_Write(write))
+        self._persistence.submit(_Write("ask", write))
 
     # ------------------------------------------------------------------ the snapshot
 
@@ -541,17 +596,19 @@ class StoreRecorder:
         try:
             cursor = await store.flushed_through(self._meeting_id)
             pending = await store.read_after(self._meeting_id, after_turn_no=cursor)
-            if not pending:
-                return
-            highest = await db.flush_turns(
-                meeting_id=self._meeting_id,
-                connection_id=self._connection_id,
-                turns=pending,
-            )
-            if highest:
-                await store.mark_flushed(self._meeting_id, highest)
-        except Exception:
+            if pending:
+                highest = await db.flush_turns(
+                    meeting_id=self._meeting_id,
+                    connection_id=self._connection_id,
+                    turns=pending,
+                )
+                if highest:
+                    await store.mark_flushed(self._meeting_id, highest)
+        except Exception as exc:
             logger.exception("could not snapshot meeting %s", self._meeting_id)
+            self._persistence.note_failure("snapshot", exc)
+        else:
+            self._persistence.note_success("snapshot")
 
     async def close(self, reason: str) -> None:
         """Final snapshot, then end-of-connection bookkeeping.
@@ -573,8 +630,10 @@ class StoreRecorder:
                         connection_id=self._connection_id,
                         reason=reason,
                     )
-        except Exception:
+                    self._persistence.note_success("meeting")
+        except Exception as exc:
             logger.exception("could not close out meeting %s", self._meeting_id)
+            self._persistence.note_failure("meeting", exc)
 
 
 def _alembic_head() -> str | None:

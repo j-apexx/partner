@@ -200,6 +200,8 @@ export interface Health {
   answer_keys: Record<string, { total: number; cooling: number }> | null
   database: string | null
   transcript_store: string | null
+  /** Whether writes are landing: "ok", or "failing: ..." naming each kind that is not. */
+  recording: string | null
 }
 
 /** The Whisper settings: one field per `MS_WHISPER_*` variable. */

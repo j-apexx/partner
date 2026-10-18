@@ -191,7 +191,9 @@ class TranscriptStore:
 
     async def read_after(self, meeting_id, *, after_turn_no: int) -> list[TurnRecord]:
         """Turns newer than ``after_turn_no``, oldest first. The snapshot's cursor read."""
-        start = f"({after_turn_no}-0" if after_turn_no > 0 else "-"
+        # `n-1` is the first id after `n-0`. Not the exclusive `(n-0` form: that needs Redis 6.2,
+        # and Ubuntu 22.04 ships 6.0, where it fails every snapshot after the first.
+        start = f"{after_turn_no}-1" if after_turn_no > 0 else "-"
         entries = await self._redis.xrange(self.turns_key(meeting_id), min=start, max="+")
         return [t for t in (self._parse(f) for _, f in entries) if t is not None]
 

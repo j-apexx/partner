@@ -287,6 +287,18 @@ def test_a_token_in_the_hello_attributes_the_meeting():
     assert persistence.opened["user_id"] == account.id
 
 
+def test_the_connection_records_the_model_that_is_running():
+    """A model chosen on the dashboard, not the environment's ``MS_WHISPER_MODEL``."""
+    persistence, _, _ = signed_in()
+    with make_client(persistence=persistence) as client:
+        runtime = client.app.state.whisper
+        runtime.active = runtime.active.model_copy(update={"whisper_model": "large-v3"})
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["model"] == "large-v3"
+    assert client.app.state.settings.whisper_model != "large-v3"
+    assert persistence.opened["whisper_model"] == "large-v3"
+
+
 def test_a_stream_without_a_token_belongs_to_nobody():
     """What `client_cli` does, and must keep doing: transcribed and recorded, owned by no one."""
     persistence, _, _ = signed_in()
@@ -1524,6 +1536,7 @@ def test_healthz_reports_both_stores_as_unavailable():
         assert body["status"] == "ok"
         assert body["database"] is None
         assert body["transcript_store"] is None
+        assert body["recording"] is None
 
 
 def test_an_ask_is_still_answered_from_the_clients_transcript():
@@ -1720,3 +1733,4 @@ def test_healthz_reports_the_stores_when_they_are_configured():
         body = client.get("/healthz").json()
         assert body["database"] == "ok"
         assert body["transcript_store"] == "ok"
+        assert body["recording"] == "ok"

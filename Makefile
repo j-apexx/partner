@@ -147,18 +147,21 @@ package-client: client/node_modules ## Build the client as one portable .exe for
 test: dashboard/node_modules client/node_modules ## Run every test suite
 	@# One project at a time: the apps share module names (main.py, config.py).
 	$(UV) run --directory protocol pytest -q
-	$(UV) run --directory server pytest -q
+	@# The store tests run too when this machine has Postgres and Redis: see scripts/store_test_env.py.
+	@eval "$$($(UV) run python scripts/store_test_env.py $(ENV_FILE))" && \
+	  $(UV) run --directory server pytest -q
 	$(UV) run --directory client_cli pytest -q
 	$(NPM) run typecheck
 	$(CLIENT_NPM) run typecheck
 	$(CLIENT_NPM) run test
 
 test-integration: ## Run the store and admin-API tests that need a real Postgres and Redis
-	@test -n "$$MS_TEST_DATABASE_URL" -a -n "$$MS_TEST_REDIS_URL" || { \
-	  echo "set both first, against a database you do not mind being truncated:" >&2; \
+	@eval "$$($(UV) run python scripts/store_test_env.py $(ENV_FILE))"; \
+	test -n "$$MS_TEST_DATABASE_URL" -a -n "$$MS_TEST_REDIS_URL" || { \
+	  echo "no local Postgres and Redis in $(ENV_FILE); set both, against a database you do not mind being truncated:" >&2; \
 	  echo "  export MS_TEST_DATABASE_URL=postgresql://meeting:meeting@127.0.0.1:5432/meeting_support_test" >&2; \
 	  echo "  export MS_TEST_REDIS_URL=redis://127.0.0.1:6379/15" >&2; \
-	  exit 2; }
+	  exit 2; }; \
 	$(UV) run --directory server pytest tests/test_store_integration.py -q
 
 test-wire: client/node_modules ## Drive a real session against a running server, with no window

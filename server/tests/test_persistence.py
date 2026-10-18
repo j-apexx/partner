@@ -215,4 +215,8 @@ async def test_null_persistence_hands_out_a_null_recorder():
 async def test_null_persistence_reports_null_to_healthz():
     """`null` rather than "off": the same convention as `captions` and `answers`, where null
     means "not available on this server" rather than "available and unwell"."""
-    assert NullPersistence().status() == {"database": None, "transcript_store": None}
+    assert NullPersistence().status() == {
+        "database": None,
+        "transcript_store": None,
+        "recording": None,
+    }
