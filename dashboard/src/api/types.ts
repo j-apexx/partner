@@ -60,6 +60,12 @@ export interface Session {
   turn_count: number
   connections: number
   asks: number
+  /**
+   * The profile the session was started with, as it was then -- a copy, so later edits do not
+   * show here. `id` is null once the profile has been deleted. `content` only on the detail
+   * route. Null for a session started without one (an older client, or `client_cli`).
+   */
+  profile: { id: string | null; title: string; content?: string } | null
 }
 
 export interface SessionPage {

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { useDeleteSession, useSession, useTranscript } from '../api/hooks'
-import type { Ask, Connection, Stage } from '../api/types'
+import type { Ask, Connection, Session, Stage } from '../api/types'
 import {
   Badge,
   Confirm,
@@ -67,6 +67,11 @@ export default function SessionDetailPage() {
           <span className="font-mono text-xs">{session.id}</span>
         </Stat>
       </dl>
+
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">Profile</h2>
+        <ProfilePanel profile={session.profile} />
+      </section>
 
       <section className="space-y-3">
         <h2 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
@@ -295,6 +300,45 @@ function StageCard({ title, stage }: { title: string; stage: Stage | undefined }
           .filter(Boolean)
           .join(' · ')}
       </p>
+    </div>
+  )
+}
+
+/**
+ * The profile the session was started with: the role prompt every ask carried. A copy taken
+ * when the session started, so it reads the same however the profile was edited since.
+ */
+function ProfilePanel({ profile }: { profile: Session['profile'] }) {
+  if (!profile) {
+    return (
+      <div className="panel">
+        <Empty>
+          Started without a profile — by the command-line client, or by a desktop client from
+          before profiles existed.
+        </Empty>
+      </div>
+    )
+  }
+  return (
+    <div className="panel p-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-base font-semibold text-zinc-100">{profile.title}</h3>
+        <span className="text-xs text-zinc-500">
+          {profile.id ? 'as it was when the session started' : 'since deleted; this is the copy kept with the session'}
+        </span>
+      </div>
+      {profile.content ? (
+        <details className="group mt-3">
+          <summary className="cursor-pointer select-none text-xs font-medium text-zinc-400 hover:text-zinc-200">
+            <span className="group-open:hidden">Show prompt</span>
+            <span className="hidden group-open:inline">Hide prompt</span>
+            <span className="ml-2 font-mono text-zinc-600">{profile.content.length.toLocaleString()} chars</span>
+          </summary>
+          <p className="mt-3 max-h-96 overflow-y-auto whitespace-pre-wrap rounded-md bg-zinc-950/60 p-4 text-[13px] leading-relaxed text-zinc-300 ring-1 ring-inset ring-zinc-800">
+            {profile.content}
+          </p>
+        </details>
+      ) : null}
     </div>
   )
 }

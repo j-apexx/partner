@@ -34,6 +34,7 @@ export default function SessionsPage() {
               <th className="th">Started</th>
               <th className="th">Session id</th>
               <th className="th">Owner</th>
+              <th className="th">Profile</th>
               <th className="th text-right">Turns</th>
               <th className="th text-right">Asks</th>
               <th className="th text-right">Conns</th>
@@ -59,6 +60,9 @@ export default function SessionsPage() {
                 <td className="td font-mono text-xs text-zinc-400">{session.client_session_id}</td>
                 <td className="td text-zinc-400">
                   {session.user?.email ?? <span className="text-zinc-600">—</span>}
+                </td>
+                <td className="td max-w-[16rem] truncate text-zinc-300" title={session.profile?.title}>
+                  {session.profile?.title ?? <span className="text-zinc-600">—</span>}
                 </td>
                 <td className="td text-right tabular-nums">{session.turn_count}</td>
                 <td className="td text-right tabular-nums">{session.asks}</td>
