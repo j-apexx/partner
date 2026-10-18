@@ -3,6 +3,7 @@
     uv run python server/src/adduser.py --email you@example.com --name You --role admin
     uv run python server/src/adduser.py --email you@example.com --reset-password
     uv run python server/src/adduser.py --list
+    uv run python server/src/adduser.py --if-none     # first admin only; prompts for the email
 
 Run it from the repository root, like alembic: it reads the same ``.env`` the server does, and
 ``Settings(env_file=".env")`` resolves that against the working directory.
@@ -63,6 +64,16 @@ async def run(args: argparse.Namespace) -> int:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         if args.list:
             return await _list(sessions)
+        if args.if_none:
+            async with sessions() as session:
+                if await session.scalar(select(User.id).limit(1)) is not None:
+                    return 0
+            print("no accounts yet -- create the first admin")
+            if not args.email:
+                args.email = input("email: ").strip()
+                if not args.email:
+                    print("an email is required", file=sys.stderr)
+                    return 1
         return await _upsert(sessions, args)
     finally:
         await engine.dispose()
@@ -161,9 +172,14 @@ def main() -> None:
         "--reset-password", action="store_true", help="set a new password for an existing account"
     )
     parser.add_argument("--list", action="store_true", help="list the accounts and exit")
+    parser.add_argument(
+        "--if-none",
+        action="store_true",
+        help="do nothing if any account exists; otherwise create one (prompting for the email)",
+    )
     args = parser.parse_args()
-    if not args.list and not args.email:
-        parser.error("--email is required (or --list)")
+    if not args.list and not args.if_none and not args.email:
+        parser.error("--email is required (or --list, or --if-none)")
     raise SystemExit(asyncio.run(run(args)))
 
 

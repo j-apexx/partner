@@ -1,55 +1,37 @@
-# meeting-support -- the commands in the READMEs, as targets.
+# meeting-support -- the READMEs' commands as targets. Start with `make run-server`.
 #
-# `make run-server` is the one to remember: it brings up the API and the dashboard together,
-# which is what "running this project" means now that there are two halves to run.
-#
-# Two things this file knows that a bare command line does not:
-#
-# **It hands the server its configuration.** `Settings(env_file=".env")` resolves against the
-# working directory, so a command run from the repository root -- which is where alembic and
-# `adduser.py` must be run from -- does not read `server/.env` at all, and silently comes up with
-# no database, no accounts and no answers. Every target below passes `--env-file server/.env`
-# when that file exists, so one file configures the server however it is started. uv parses it
-# the same way pydantic-settings does, inline comments included.
-#
-# **It points the dashboard at the port the server is actually on.** The dev server proxies
-# `/v1` rather than being given an API base URL, so that the browser sees the same origin in
-# development as in production. That proxy target comes from `MS_SERVER`, set here from `PORT`.
+# Every target passes `--env-file $(ENV_FILE)` when it exists: the server reads `.env` from the
+# working directory, and these run from the repo root, so `server/.env` would otherwise be ignored.
 
 SHELL := /bin/bash
 
-# Where the server's settings live. Override for a second deployment on one box:
-#   make run-server ENV_FILE=server/.env.staging
+# Override for a second deployment: make run-server ENV_FILE=server/.env.staging
 ENV_FILE ?= server/.env
 ENV_ARG := $(if $(wildcard $(ENV_FILE)),--env-file $(ENV_FILE),)
 
-# The API port. Also what the dashboard proxies to, so one variable moves both.
+# The API port; the dashboard proxies /v1 here.
 PORT ?= 8000
-# Left empty on purpose: the bind address then comes from MS_HOST in $(ENV_FILE), which is
-# where a deployment that needs 0.0.0.0 has already said so.
+# Empty: the bind address comes from MS_HOST in $(ENV_FILE).
 HOST ?=
 DASHBOARD_PORT ?= 5173
-# Loopback by default, because a Vite dev server is a development tool: it serves unminified
-# source with maps, and it proxies straight to the API. To reach it from another machine --
-# this repository is usually run on a box you ssh into -- either expose it deliberately:
-#
-#   make run-server DASHBOARD_HOST=0.0.0.0        (and open the port in the firewall)
-#
-# or, better for anything but editing the dashboard itself, `make serve`: that builds the
-# bundle and serves it from the API's own port, which is already open for the client.
+# Exposes the Vite dev server on every interface. For a production-like setup use `make serve`.
 DASHBOARD_HOST ?= 0.0.0.0
 
 UV := uv
 NPM := npm --prefix dashboard
-# The desktop client is a third npm project, and the one that needs a newer Node than the
-# dashboard: electron-vite wants >= 20.19. `make run-client` says so rather than failing inside
-# a bundler.
+# The client needs Node >= 20.19 (electron-vite).
 CLIENT_NPM := npm --prefix client
 SERVER_ARGS := --port $(PORT) $(if $(HOST),--host $(HOST),)
 
+# $(call require_node,MAJOR,MINOR,WHAT): fail early with a clear message on an old Node.
+require_node = @node -e 'const [a,b]=process.versions.node.split(".").map(Number); \
+  if (a<$(1)||(a==$(1)&&b<$(2))) { console.error("$(3) needs Node >= $(1).$(2); this is " + \
+  process.version + ". Install a newer Node (e.g. https://github.com/nodesource/distributions)."); \
+  process.exit(1) }'
+
 .DEFAULT_GOAL := help
-.PHONY: help install run-server run-backend run-frontend run-client serve build package-client \
-        migrate adduser test test-integration test-wire lint format clean
+.PHONY: check-node check-node-client help install install-server setup run-server run-backend run-frontend run-client serve \
+        build package-client createdb migrate adduser first-admin test test-integration test-wire lint format clean
 
 help: ## Show this help
 	@echo "meeting-support"
@@ -67,18 +49,19 @@ help: ## Show this help
 install: dashboard/node_modules client/node_modules ## Install every dependency (Python, dashboard, client)
 	$(UV) sync --all-packages
 
+install-server: ## Install the server's Python dependencies
+	@# --inexact keeps packages that `make install` added for the rest of the workspace.
+	$(UV) sync --package server --inexact
+
+setup: install-server dashboard/node_modules ## Install deps, create and migrate the database, make the first admin
+	@$(MAKE) --no-print-directory migrate
+	@$(MAKE) --no-print-directory first-admin
+
 # ------------------------------------------------------------------ running
 
-run-server: dashboard/node_modules ## Run the API and the dashboard together (Ctrl-C stops both)
+run-server: setup ## Set up (see `setup`), then run the API and the dashboard (Ctrl-C stops both)
 	@echo "  API        http://127.0.0.1:$(PORT)        /v1, /healthz, ws /v1/stream"
-	@# The address to actually open, rather than the bind address. `0.0.0.0` is a bind address
-	@# and not a URL: printed as one it is the single most likely thing in this output for
-	@# somebody to paste into a browser, and "connection refused" is not a diagnosis. Likewise
-	@# the loopback default is worth saying out loud, because this repository is usually run on
-	@# a box you ssh into, where the dashboard is then reachable from nowhere.
-	@#
-	@# Only this port matters to a browser: `/v1` is proxied from it, which is what keeps the
-	@# API's own port out of the browser and CORS out of the design.
+	@# Print an address you can open, not the 0.0.0.0 bind address.
 	@if [ "$(DASHBOARD_HOST)" = "0.0.0.0" ]; then \
 	  addr=$$(hostname -I 2>/dev/null | awk '{print $$1}'); \
 	  echo "  dashboard  http://$${addr:-<this-host>}:$(DASHBOARD_PORT)   (every interface -- also on"; \
@@ -91,23 +74,9 @@ run-server: dashboard/node_modules ## Run the API and the dashboard together (Ct
 	fi
 	@echo "  config     $(if $(ENV_ARG),$(ENV_FILE),defaults -- no $(ENV_FILE), so no database)"
 	@echo
-	@# Two servers from one target, which needs three things to be right.
-	@#
-	@# **Both halves stay in this make's process group**, so a Ctrl-C from the terminal reaches
-	@# them directly -- that is what makes the ordinary case ordinary. Job control (`set -m`)
-	@# would be the obvious way to make each half killable as a group, and it is a trap: it
-	@# moves *this shell* into a group of its own, so Ctrl-C then reaches neither the shell nor
-	@# its trap, and both servers survive as orphans still holding their ports.
-	@#
-	@# **Teardown walks the tree.** `uv run` execs a python child and `npm run dev` spawns vite
-	@# under an `sh -c`, so signalling the two jobs alone would leave the real servers running.
-	@# Depth-first, parent last, so nothing restarts a child while it is being stopped.
-	@# (`kill 0` is the usual one-liner for this and signals make itself, which turns a routine
-	@# Ctrl-C into a reported crash.)
-	@#
-	@# **`wait -n` returns as soon as *either* half exits**, so a server that cannot bind its
-	@# port takes the dashboard down with it instead of leaving half a stack up behind a dev
-	@# server that looks perfectly healthy.
+	@# Both halves stay in make's process group so Ctrl-C reaches them (no `set -m`).
+	@# kill_tree stops child processes too (uv -> python, npm -> sh -> vite).
+	@# wait -n: if either half exits, stop the other.
 	@kill_tree() { local pid=$$1 child; \
 	  for child in $$(pgrep -P $$pid 2>/dev/null); do kill_tree $$child; done; \
 	  kill -TERM $$pid 2>/dev/null || true; }; \
@@ -129,8 +98,7 @@ run-frontend: dashboard/node_modules ## Run just the dashboard dev server
 	  $(NPM) run dev -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT)
 
 run-client: client/node_modules ## Run the desktop client (Electron) against the API
-	@# No MS_SERVER here, unlike the dashboard: the client has the server URL on its sign-in
-	@# screen and remembers it, because it is installed on a laptop that is not this box.
+	@# The client's server URL is fixed in client/src/shared/server.ts.
 	$(CLIENT_NPM) run dev
 
 serve: build ## Run the API serving the built dashboard from / (one process, one origin)
@@ -140,8 +108,15 @@ serve: build ## Run the API serving the built dashboard from / (one process, one
 
 # ------------------------------------------------------------------ database
 
-migrate: ## Apply the database migrations
+createdb: ## Create the database in MS_DATABASE_URL if it does not exist
+	$(UV) run $(ENV_ARG) python server/src/createdb.py
+
+migrate: createdb ## Create the database if needed, and apply the migrations
 	$(UV) run $(ENV_ARG) alembic -c server/alembic.ini upgrade head
+
+first-admin: ## Create an admin only if there are no accounts yet (prompts; EMAIL= skips the email prompt)
+	$(UV) run $(ENV_ARG) python server/src/adduser.py --if-none \
+	  $(if $(EMAIL),--email '$(EMAIL)',) $(if $(NAME),--name '$(NAME)',) --role '$(if $(ROLE),$(ROLE),admin)'
 
 adduser: ## Create the first admin: make adduser EMAIL=you@example.com [NAME=You] [ROLE=admin]
 	@test -n "$(EMAIL)" || { \
@@ -156,14 +131,11 @@ build: dashboard/node_modules ## Build the dashboard into dashboard/dist
 	$(NPM) run build
 
 package-client: client/node_modules ## Build the client as one portable .exe for Windows
-	@# Cross-builds from any host -- electron-builder ships a native makensis -- but only a
-	@# Windows host can sign the result. The script says so, and says what SmartScreen does
-	@# about an unsigned exe. ~95 MB in client/dist.
+	@# Cross-builds from any host; only Windows can sign it. Output: client/dist.
 	$(CLIENT_NPM) run package:portable
 
 test: dashboard/node_modules client/node_modules ## Run every test suite
-	@# One project at a time: both apps have a src/ on sys.path and a main.py and config.py in
-	@# each, so a combined run would import the wrong one.
+	@# One project at a time: the apps share module names (main.py, config.py).
 	$(UV) run --directory protocol pytest -q
 	$(UV) run --directory server pytest -q
 	$(UV) run --directory client_cli pytest -q
@@ -180,10 +152,7 @@ test-integration: ## Run the store and admin-API tests that need a real Postgres
 	$(UV) run --directory server pytest tests/test_store_integration.py -q
 
 test-wire: client/node_modules ## Drive a real session against a running server, with no window
-	@# What no unit test can tell you: that this server accepted the hello, recognised the frame
-	@# header, transcribed the audio, answered the ask and attributed the meeting to the account
-	@# that streamed it. Needs `make run-backend` (or run-server) up, and a WAV to replay:
-	@#   make test-wire WAV=/path/to/16k-mono.wav
+	@# Needs a running server. Usage: make test-wire WAV=/path/to/16k-mono.wav
 	cd client && node scripts/wire-test.mjs --server http://127.0.0.1:$(PORT) \
 	  $(if $(WAV),--wav '$(WAV)',)
 
@@ -203,16 +172,20 @@ clean: ## Remove the built dashboard and client, and the Python caches
 
 # ------------------------------------------------------------------ dependencies
 #
-# A real file target, so `npm install` runs when the lockfile changes and never otherwise --
-# every target above can then depend on the dashboard's dependencies without paying for a check
-# on each run.
+# File targets: npm install reruns only when package.json or the lockfile changes.
 
-dashboard/node_modules: dashboard/package-lock.json dashboard/package.json
+# Order-only (after |), so the check runs every time without forcing a reinstall.
+check-node:
+	$(call require_node,18,0,The dashboard)
+
+check-node-client:
+	$(call require_node,20,19,The desktop client)
+
+dashboard/node_modules: dashboard/package-lock.json dashboard/package.json | check-node
 	$(NPM) install
 	@touch $@
 
-client/node_modules: client/package-lock.json client/package.json
-	@# Electron's own download is ~100 MB, so this is the slow one, and it is also the one with
-	@# a Node floor: electron-vite needs >= 20.19, while the dashboard is happy on 18.
+client/node_modules: client/package-lock.json client/package.json | check-node-client
+	@# Slow: Electron is a ~100 MB download.
 	$(CLIENT_NPM) install
 	@touch $@
