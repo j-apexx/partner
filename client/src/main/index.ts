@@ -16,9 +16,13 @@ import type {
   CaptionEvent,
   ClientSettings,
   Health,
+  Profile,
+  ProfileInput,
+  SessionDetail,
   SessionConfig,
   SessionsPage,
   StartSessionOptions,
+  TranscriptPage,
 } from '@shared/types'
 
 import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
@@ -36,7 +40,7 @@ import {
 } from './windows'
 
 /** What `startSession` minted, or null between sessions. */
-let current: { sessionId: string; systemPrompt: string } | null = null
+let current: { sessionId: string; systemPrompt: string; profileId: string | null } | null = null
 
 // ---------------------------------------------------------------- IPC plumbing
 //
@@ -143,14 +147,49 @@ function register(): void {
   })
 
   handle('ms:sessions:delete', (id: string) =>
-    api<void>(`/v1/sessions/${id}`, { method: 'DELETE' }),
+    api<void>(`/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   )
 
+  handle('ms:sessions:get', (id: string) =>
+    api<SessionDetail>(`/v1/sessions/${encodeURIComponent(id)}`),
+  )
+
+  handle('ms:sessions:transcript', (id: string, after?: number | null) => {
+    const query = new URLSearchParams({ limit: '500' })
+    if (after != null) query.set('after_turn_no', String(after))
+    return api<TranscriptPage>(`/v1/sessions/${encodeURIComponent(id)}/transcript?${query.toString()}`)
+  })
+
+  // ---------------------------------------------------------------- profiles
+
+  handle('ms:profiles:list', async () => (await api<{ profiles: Profile[] }>('/v1/profiles')).profiles)
+
+  handle('ms:profiles:create', (input: ProfileInput) =>
+    api<Profile>('/v1/profiles', { method: 'POST', body: input }),
+  )
+
+  handle('ms:profiles:update', (id: string, input: Partial<ProfileInput>) =>
+    api<Profile>(`/v1/profiles/${encodeURIComponent(id)}`, { method: 'PATCH', body: input }),
+  )
+
+  handle('ms:profiles:delete', (id: string) =>
+    api<void>(`/v1/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  )
+
+  handle('ms:profiles:starter', () => store.starterPrompt())
+
   handle('ms:session:start', (options: StartSessionOptions) => {
-    const settings = store.updateSettings({ systemPrompt: options.systemPrompt })
+    if (typeof options?.systemPrompt !== 'string' || !options.systemPrompt.trim()) {
+      throw new ApiError(400, 'no_profile', 'pick a profile with a prompt before starting a session')
+    }
+    const settings = store.updateSettings({ profileId: options.profileId })
     // Minted once per session and re-sent on every reconnect, which is what lets the server
     // treat a dropped socket as the same meeting and keep the transcript behind it.
-    current = { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
+    current = {
+      sessionId: randomUUID(),
+      systemPrompt: options.systemPrompt,
+      profileId: options.profileId,
+    }
     captions.clear()
     toSession()
     registerAskShortcut(settings.askShortcut)
@@ -167,12 +206,13 @@ function register(): void {
     const signedIn = store.session()
     // A window reloaded mid-session still gets a usable config: the session id is the one thing
     // that must not be re-minted, so an absent `current` is a new session rather than a crash.
-    current ??= { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
+    current ??= { sessionId: randomUUID(), systemPrompt: store.starterPrompt(), profileId: null }
     return {
       streamUrl: streamUrlFor(),
       token: signedIn?.token ?? null,
       sessionId: current.sessionId,
       systemPrompt: current.systemPrompt,
+      profileId: current.profileId,
       askShortcut: settings.askShortcut,
       // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
       // between them. The server's own default is the same.

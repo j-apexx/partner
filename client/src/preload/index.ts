@@ -19,9 +19,13 @@ import type {
   ApiErrorShape,
   ClientSettings,
   Health,
+  Profile,
+  ProfileInput,
   SessionConfig,
+  SessionDetail,
   SessionsPage,
   StartSessionOptions,
+  TranscriptPage,
 } from '@shared/types'
 
 export class ApiError extends Error {
@@ -86,6 +90,19 @@ const bridge = {
   sessions: {
     list: (cursor?: string | null) => invoke<SessionsPage>('ms:sessions:list', cursor ?? null),
     remove: (id: string) => invoke<void>('ms:sessions:delete', id),
+    get: (id: string) => invoke<SessionDetail>('ms:sessions:get', id),
+    transcript: (id: string, after?: number | null) =>
+      invoke<TranscriptPage>('ms:sessions:transcript', id, after ?? null),
+  },
+
+  /** Your saved role prompts; a session starts with one of them. */
+  profiles: {
+    list: () => invoke<Profile[]>('ms:profiles:list'),
+    create: (input: ProfileInput) => invoke<Profile>('ms:profiles:create', input),
+    update: (id: string, input: Partial<ProfileInput>) => invoke<Profile>('ms:profiles:update', id, input),
+    remove: (id: string) => invoke<void>('ms:profiles:delete', id),
+    /** The text a first profile starts from. */
+    starter: () => invoke<string>('ms:profiles:starter'),
   },
 
   session: {

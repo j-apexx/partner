@@ -36,6 +36,45 @@ export interface SessionRow {
   turn_count: number
   connections: number
   asks: number
+  /** The profile the session was started with, as it was then. `id` is null once deleted. */
+  profile: { id: string | null; title: string } | null
+}
+
+/** `GET /v1/sessions/:id`, as far as this client reads it. */
+export interface SessionDetail {
+  session: Omit<SessionRow, 'profile'> & {
+    profile: { id: string | null; title: string; content: string } | null
+  }
+}
+
+/** One stored final of a session's transcript. */
+export interface TranscriptTurn {
+  turn_no: number
+  source: number
+  /** "You" or "They", labelled by the server. */
+  speaker: string
+  text: string
+  at: string
+}
+
+export interface TranscriptPage {
+  turns: TranscriptTurn[]
+  /** Pass back as `after` for the next page; null on the last one. */
+  next_after_turn_no: number | null
+}
+
+/** A saved role prompt. `content` is what every ask of a session started with it carries. */
+export interface Profile {
+  id: string
+  title: string
+  content: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ProfileInput {
+  title: string
+  content: string
 }
 
 export interface SessionsPage {
@@ -45,8 +84,8 @@ export interface SessionsPage {
 
 /** Everything this install remembers between launches. See `src/main/store.ts`. */
 export interface ClientSettings {
-  /** Sent with every ask of the next session. Seeded from `DEFAULT_SYSTEM_PROMPT`. */
-  systemPrompt: string
+  /** The profile last started with, selected again on the next launch. Empty for none. */
+  profileId: string
   /** An Electron accelerator, registered globally while a session is running. */
   askShortcut: string
   captureMic: boolean
@@ -66,7 +105,10 @@ export interface SessionConfig {
   token: string | null
   /** Minted once per session and re-sent on every reconnect, so the server resumes it. */
   sessionId: string
+  /** The profile's content: the prompt every ask carries. */
   systemPrompt: string
+  /** Named in the hello, so the server records which profile the meeting was started with. */
+  profileId: string | null
   askShortcut: string
   language: string
   captureMic: boolean
@@ -78,6 +120,8 @@ export interface SessionConfig {
 
 /** The options `startSession` takes. Everything else comes from the stored settings. */
 export interface StartSessionOptions {
+  profileId: string
+  /** The profile's content, as the user last saw it. */
   systemPrompt: string
 }
 

@@ -4,8 +4,8 @@ The desktop client: Electron + React + TypeScript + Tailwind. Three screens.
 
 ```
 sign in / sign up  ->  dashboard  ->  session overlay
-                       your sessions
-                       system prompt
+                       your sessions (open one: its profile and transcript, as tabs)
+                       your profiles
                        [Start session]
 ```
 
@@ -21,7 +21,7 @@ differences that matter:
 | - | - | - |
 | needs | Python, a terminal, 66 MB of site-packages | an installed app |
 | accounts | none | sign in / sign up; sessions are **yours** |
-| system prompt | a constant you edit in `config.py` | a field on the dashboard |
+| system prompt | a constant you edit in `config.py` | profiles: saved on the server, pick one per session |
 | on screen | transcript, captions, answers | answers |
 | asking | `?` in the focused terminal | a global shortcut, from inside your meeting app |
 
@@ -55,7 +55,7 @@ USB stick and run it. That shape is chosen for the person who needs it: somebody
 interview on a laptop they may not administer, under time pressure.
 
 What it still writes, because it has to, is `%APPDATA%\meeting-support\client.json` — the server
-URL, the system prompt and the bearer token, the last of which goes through DPAPI (see
+URL, the last profile you used and the bearer token, the last of which goes through DPAPI (see
 `src/main/store.ts`). *Portable* here means no install, not no trace: sign out before handing
 the machine back, which revokes the token server-side rather than merely forgetting it.
 
@@ -84,7 +84,7 @@ src/
 │   ├── protocol.ts    the 8-byte frame header, and the JSON message types
 │   ├── transcript.ts  a port of client_cli/src/transcript.py
 │   ├── answers.ts     the two-stage answer state machine and its labels
-│   └── prompt.ts      the system prompt a new install starts with
+│   └── prompt.ts      the prompt a first profile starts with
 ├── main/       the Node side: windows, IPC, HTTP, the store, the global shortcut
 ├── preload/    one `contextBridge` surface, five groups of functions
 └── renderer/   React: three pages, the audio pipeline, the WebSocket
@@ -137,7 +137,7 @@ participants, and removing that at the source beats suppressing it server-side a
 
 The GUI equivalent of `--wav-mic/--wav-speaker`, and the only way to exercise this app on a
 machine with no microphone and no loopback -- a CI box, or the headless host it was written on.
-`npm run dev` shows a file picker for it under the system prompt. It plays through an
+`npm run dev` shows a file picker for it under the profiles. It plays through an
 `AudioBufferSourceNode`, so the frames arrive at the same cadence a device produces them and the
 server's VAD sees silences of real length; the file must be 16-bit PCM (any rate, any channel
 count).

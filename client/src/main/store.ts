@@ -43,7 +43,7 @@ interface Persisted {
 }
 
 export const DEFAULT_SETTINGS: ClientSettings = {
-  systemPrompt: DEFAULT_SYSTEM_PROMPT,
+  profileId: '',
   // Not a bare key: the window is not focused during a meeting -- the meeting app is -- so this
   // is registered globally, and a global binding has to be one nothing else wants.
   askShortcut: 'CommandOrControl+Shift+Space',
@@ -57,6 +57,13 @@ export const DEFAULT_SETTINGS: ClientSettings = {
 let file = ''
 let state: Persisted = { settings: { ...DEFAULT_SETTINGS }, session: null }
 let warnedAboutPlaintext = false
+/** The prompt an older build stored, if there was one. See `load`. */
+let legacy: string | null = null
+
+/** The text a first profile starts from: the old single prompt, or the default. */
+export function starterPrompt(): string {
+  return legacy ?? DEFAULT_SYSTEM_PROMPT
+}
 
 export function load(): void {
   file = join(app.getPath('userData'), 'client.json')
@@ -66,9 +73,17 @@ export function load(): void {
     // Merged over the defaults, so a settings file written by an older build is missing keys
     // rather than broken by them.
     // `serverUrl` is dropped: older builds stored one, and the server is now fixed.
-    const { serverUrl: _dropped, ...stored } = (parsed.settings ?? {}) as Partial<ClientSettings> & {
+    // `systemPrompt` is moved aside: older builds kept one prompt here, which profiles have
+    // replaced. It is offered as the text of the first profile, so nobody loses theirs.
+    const {
+      serverUrl: _dropped,
+      systemPrompt,
+      ...stored
+    } = (parsed.settings ?? {}) as Partial<ClientSettings> & {
       serverUrl?: string
+      systemPrompt?: string
     }
+    legacy = typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : null
     state = {
       settings: { ...DEFAULT_SETTINGS, ...stored },
       session: parsed.session ?? null,
@@ -83,7 +98,10 @@ export function load(): void {
 function save(): void {
   const temp = `${file}.tmp`
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 })
+  // The legacy prompt is written back until it is no longer needed, or a save before the
+  // first profile exists would throw it away.
+  const written = legacy ? { ...state, settings: { ...state.settings, systemPrompt: legacy } } : state
+  writeFileSync(temp, JSON.stringify(written, null, 2), { mode: 0o600 })
   // Rename, so a crash mid-write cannot leave a truncated file that logs somebody out.
   renameSync(temp, file)
 }

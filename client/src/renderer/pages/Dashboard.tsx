@@ -1,39 +1,48 @@
 /**
- * The dashboard: your past sessions, the system prompt, and the button that starts a meeting.
+ * The dashboard: your past sessions on the left, your profiles and the Start button on the
+ * right.
  *
- * Three things on one screen because they are the three things you do before an interview, in
- * order: check the server recorded the last one, write who you are and what you are going for,
- * and press start.
+ * Those are the things you do before an interview, in order: check the last one was recorded,
+ * pick who you are for this one, and press start. A profile replaces the single prompt box this
+ * screen used to have -- the same prompt, but saved on the server, several of them, and recorded
+ * against each session so you can see later which one it was run with.
  *
- * The system prompt is the interesting one. In `client_cli` it is a constant in `config.py` --
- * the part only the candidate knows, edited by hand before the interview. Here it is a field,
- * saved per install, and sent with every ask of the session that follows.
+ * Clicking a session opens it in place of the list (`SessionView`), with its profile and its
+ * transcript as two tabs. The right column stays put, so you can start the next session from
+ * there without going back.
  */
 
 import { useCallback, useEffect, useState } from 'react'
 
-import { DEFAULT_SYSTEM_PROMPT } from '@shared/prompt'
-import type { Account, ClientSettings, SessionRow } from '@shared/types'
+import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
 
-import { Banner, Button, Card, Dot, Spinner, TitleBar, inputStyles, messageOf } from '../ui'
+import { Banner, Button, Card, Dot, Spinner, TitleBar, messageOf } from '../ui'
+import { ProfileEditor, ProfileList } from './Profiles'
+import { SessionView, formatDate } from './SessionView'
 
 /** Development affordances are offered only where there is nothing to capture; see below. */
 const DEV = import.meta.env.DEV
 
+/** What the profile editor is open on: a profile, a new one, or nothing. */
+type Editing = { profile: Profile | null } | null
+
 export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () => void }) {
   const [settings, setSettings] = useState<ClientSettings | null>(null)
-  const [prompt, setPrompt] = useState('')
   const [sessions, setSessions] = useState<SessionRow[] | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
+  const [openSession, setOpenSession] = useState<string | null>(null)
+  const [profiles, setProfiles] = useState<Profile[] | null>(null)
+  const [selectedId, setSelectedId] = useState('')
+  const [editing, setEditing] = useState<Editing>(null)
+  const [starter, setStarter] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
+  const [profileError, setProfileError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
 
   useEffect(() => {
-    void window.ms.settings.get().then((stored) => {
-      setSettings(stored)
-      setPrompt(stored.systemPrompt)
-    })
+    void window.ms.settings.get().then(setSettings)
+    void window.ms.profiles.starter().then(setStarter, () => undefined)
   }, [])
 
   const loadSessions = useCallback(async (after: string | null = null) => {
@@ -45,20 +54,44 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     } catch (cause) {
       // A server with no Postgres answers 503 here and says so, which is a fact about the
       // server rather than a failure of this screen -- so it is shown beside the list and the
-      // rest of the page keeps working. You can still run a session; it just is not recorded.
+      // rest of the page keeps working.
       setListError(messageOf(cause))
+    }
+  }, [])
+
+  const loadProfiles = useCallback(async () => {
+    try {
+      setProfiles(await window.ms.profiles.list())
+      setProfileError(null)
+    } catch (cause) {
+      setProfiles([])
+      setProfileError(messageOf(cause))
     }
   }, [])
 
   useEffect(() => {
     void loadSessions()
-  }, [loadSessions])
+    void loadProfiles()
+  }, [loadSessions, loadProfiles])
+
+  // Keep a valid selection: the profile used last time if it still exists, else the first.
+  useEffect(() => {
+    if (!profiles || !settings) return
+    setSelectedId((current) => {
+      if (profiles.some((profile) => profile.id === current)) return current
+      if (profiles.some((profile) => profile.id === settings.profileId)) return settings.profileId
+      return profiles[0]?.id ?? ''
+    })
+  }, [profiles, settings])
+
+  const selected = profiles?.find((profile) => profile.id === selectedId) ?? null
 
   const start = async () => {
+    if (!selected) return
     setStarting(true)
     setError(null)
     try {
-      await window.ms.session.start({ systemPrompt: prompt })
+      await window.ms.session.start({ profileId: selected.id, systemPrompt: selected.content })
       // No navigation here: the main process opens the overlay and closes this window.
     } catch (cause) {
       setError(messageOf(cause))
@@ -66,13 +99,25 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     }
   }
 
-  const remove = async (id: string) => {
+  const removeSession = async (id: string) => {
     try {
       await window.ms.sessions.remove(id)
       setSessions((previous) => previous?.filter((row) => row.id !== id) ?? null)
+      if (openSession === id) setOpenSession(null)
     } catch (cause) {
       setListError(messageOf(cause))
     }
+  }
+
+  const saved = (profile: Profile) => {
+    setProfiles((previous) => [profile, ...(previous ?? []).filter((row) => row.id !== profile.id)])
+    setSelectedId(profile.id)
+    setEditing(null)
+  }
+
+  const deleted = (id: string) => {
+    setProfiles((previous) => previous?.filter((row) => row.id !== id) ?? null)
+    setEditing(null)
   }
 
   const signOut = async () => {
@@ -107,125 +152,183 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
 
       <div className="grid min-h-0 flex-1 grid-cols-5 gap-5 p-5">
         <section className="col-span-3 flex min-h-0 flex-col">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h2 className="text-[15px] font-semibold tracking-tight">Sessions</h2>
-              <p className="text-xs text-zinc-500">Your recorded meetings</p>
-            </div>
-            <Button variant="subtle" size="sm" onClick={() => void loadSessions()}>
-              <RefreshIcon />
-              Refresh
-            </Button>
-          </div>
-
-          {listError ? (
-            <div className="mb-3">
-              <Banner kind="warning">{listError}</Banner>
-            </div>
-          ) : null}
-
-          <Card className="min-h-0 flex-1 overflow-y-auto">
-            {sessions === null ? (
-              <div className="p-5">
-                <Spinner label="Loading sessions" />
-              </div>
-            ) : sessions.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-                <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.04] text-zinc-500">
-                  <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-                    <path d="M3 7v2M6 4.5v7M9 6v4M12 3.5v9" />
-                  </svg>
-                </div>
-                <p className="text-sm font-medium text-zinc-300">No sessions yet</p>
-                <p className="mt-1 max-w-xs text-xs text-zinc-500">
-                  Start a session and it will show up here.
-                </p>
-              </div>
-            ) : (
-              <ul className="divide-y divide-white/[0.04] p-1.5">
-                {sessions.map((row) => (
-                  <li
-                    key={row.id}
-                    className="group flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-white/[0.03]"
-                  >
-                    <div className="min-w-0">
-                      <p className="flex items-center gap-2 truncate text-sm font-medium text-zinc-200">
-                        {new Date(row.started_at).toLocaleString(undefined, {
-                          dateStyle: 'medium',
-                          timeStyle: 'short',
-                        })}
-                        {row.live ? (
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
-                            <Dot tone="ok" />
-                            Live
-                          </span>
-                        ) : null}
-                      </p>
-                      <p className="mt-0.5 text-xs text-zinc-500">
-                        {row.turn_count} turns · {row.asks} asks
-                      </p>
-                    </div>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      className="opacity-0 group-hover:opacity-100"
-                      onClick={() => void remove(row.id)}
-                    >
-                      Delete
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
-
-          {cursor ? (
-            <div className="mt-3 flex justify-center">
-              <Button variant="subtle" size="sm" onClick={() => void loadSessions(cursor)}>
-                Load older
-              </Button>
-            </div>
-          ) : null}
+          {openSession ? (
+            <SessionView
+              key={openSession}
+              id={openSession}
+              onBack={() => setOpenSession(null)}
+              onDelete={(id) => void removeSession(id)}
+            />
+          ) : (
+            <SessionList
+              sessions={sessions}
+              cursor={cursor}
+              error={listError}
+              onOpen={setOpenSession}
+              onRefresh={() => void loadSessions()}
+              onMore={() => void loadSessions(cursor)}
+            />
+          )}
         </section>
 
         <section className="col-span-2 flex min-h-0 flex-col gap-4">
-          <Card className="flex min-h-0 flex-1 flex-col p-4">
-            <div className="mb-3 flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-[15px] font-semibold tracking-tight">System prompt</h2>
-                <p className="text-xs text-zinc-500">Who you are and the role you are going for</p>
-              </div>
-              <Button variant="subtle" size="sm" onClick={() => setPrompt(DEFAULT_SYSTEM_PROMPT)}>
-                Reset
-              </Button>
-            </div>
-            <textarea
-              className={`${inputStyles} min-h-[180px] flex-1 resize-none text-[13px] leading-relaxed`}
-              value={prompt}
-              onChange={(event) => setPrompt(event.target.value)}
-              spellCheck={false}
-            />
-          </Card>
+          <ProfileList
+            profiles={profiles}
+            error={profileError}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            onNew={() => setEditing({ profile: null })}
+            onEdit={(profile) => setEditing({ profile })}
+          />
 
           {DEV ? <DevPanel settings={settings} onChange={setSettings} /> : null}
 
           {error ? <Banner kind="error">{error}</Banner> : null}
 
           <div>
-            <Button variant="primary" size="lg" className="w-full" onClick={() => void start()} disabled={starting}>
+            <Button
+              variant="primary"
+              size="lg"
+              className="w-full"
+              onClick={() => void start()}
+              disabled={starting || !selected}
+              title={selected ? undefined : 'Create or pick a profile first'}
+            >
               {starting ? 'Starting…' : 'Start session'}
             </Button>
-            <p className="mt-2 text-center text-xs text-zinc-500">
-              Press{' '}
-              <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                {settings.askShortcut}
-              </kbd>{' '}
-              during the meeting to ask what to say
+            <p className="mt-2 truncate text-center text-xs text-zinc-500">
+              {selected ? (
+                <>
+                  As <span className="font-medium text-zinc-300">{selected.title}</span> · press{' '}
+                  <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                    {settings.askShortcut}
+                  </kbd>{' '}
+                  to ask
+                </>
+              ) : (
+                'Pick a profile to start a session'
+              )}
             </p>
           </div>
         </section>
       </div>
+
+      {editing ? (
+        <ProfileEditor
+          profile={editing.profile}
+          starter={profiles && profiles.length > 0 ? '' : starter}
+          onSaved={saved}
+          onDeleted={deleted}
+          onClose={() => setEditing(null)}
+        />
+      ) : null}
     </div>
+  )
+}
+
+function SessionList({
+  sessions,
+  cursor,
+  error,
+  onOpen,
+  onRefresh,
+  onMore,
+}: {
+  sessions: SessionRow[] | null
+  cursor: string | null
+  error: string | null
+  onOpen: (id: string) => void
+  onRefresh: () => void
+  onMore: () => void
+}) {
+  return (
+    <>
+      <div className="mb-3 flex items-center justify-between">
+        <div>
+          <h2 className="text-[15px] font-semibold tracking-tight">Sessions</h2>
+          <p className="text-xs text-zinc-500">Your recorded meetings. Open one to see its profile and transcript.</p>
+        </div>
+        <Button variant="subtle" size="sm" onClick={onRefresh}>
+          <RefreshIcon />
+          Refresh
+        </Button>
+      </div>
+
+      {error ? (
+        <div className="mb-3">
+          <Banner kind="warning">{error}</Banner>
+        </div>
+      ) : null}
+
+      <Card className="min-h-0 flex-1 overflow-y-auto">
+        {sessions === null ? (
+          <div className="p-5">
+            <Spinner label="Loading sessions" />
+          </div>
+        ) : sessions.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.04] text-zinc-500">
+              <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                <path d="M3 7v2M6 4.5v7M9 6v4M12 3.5v9" />
+              </svg>
+            </div>
+            <p className="text-sm font-medium text-zinc-300">No sessions yet</p>
+            <p className="mt-1 max-w-xs text-xs text-zinc-500">Start a session and it will show up here.</p>
+          </div>
+        ) : (
+          <ul className="divide-y divide-white/[0.04] p-1.5">
+            {sessions.map((row) => (
+              <li key={row.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpen(row.id)}
+                  className="group flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-white/[0.03]"
+                >
+                  <div className="min-w-0">
+                    <p className="flex items-center gap-2 truncate text-sm font-medium text-zinc-200">
+                      {formatDate(row.started_at)}
+                      {row.live ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                          <Dot tone="ok" />
+                          Live
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="mt-0.5 truncate text-xs text-zinc-500">
+                      {row.profile ? (
+                        <span className="text-zinc-400">{row.profile.title} · </span>
+                      ) : null}
+                      {row.turn_count} turns · {row.asks} asks
+                    </p>
+                  </div>
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="14"
+                    height="14"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="shrink-0 text-zinc-600 transition-colors group-hover:text-zinc-300"
+                  >
+                    <path d="M6 3l5 5-5 5" />
+                  </svg>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      {cursor ? (
+        <div className="mt-3 flex justify-center">
+          <Button variant="subtle" size="sm" onClick={onMore}>
+            Load older
+          </Button>
+        </div>
+      ) : null}
+    </>
   )
 }
 

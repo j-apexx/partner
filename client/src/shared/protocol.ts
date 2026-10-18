@@ -76,6 +76,8 @@ export interface Hello {
   client?: string
   /** A bearer token, which attributes the meeting to the signed-in account. */
   token?: string
+  /** One of that account's profiles; the meeting records a copy of it. */
+  profile_id?: string
 }
 
 export interface Ask {

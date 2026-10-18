@@ -114,6 +114,8 @@ export class StreamSession {
           t0_epoch_ms: Date.now(),
           client: 'client-desktop/0.1.0',
           ...(this.config.token ? { token: this.config.token } : {}),
+          // Only with a token: a profile is one account's, and means nothing anonymously.
+          ...(this.config.token && this.config.profileId ? { profile_id: this.config.profileId } : {}),
         }),
       )
       this.drain()
