@@ -171,6 +171,48 @@ class AuthToken(Base):
     )
 
 
+#: Limits on a profile, enforced by CHECKs below and by the route's validation.
+PROFILE_TITLE_MAX = 120
+PROFILE_CONTENT_MAX = 20000
+
+
+class Profile(Base):
+    """A saved role prompt: who the user is and what they are interviewing for.
+
+    The desktop client starts a session *with* a profile, and its ``content`` is the prompt
+    every ask of that session carries. Per account, and private to it: CASCADE on the user,
+    because a profile is the user's own notes and means nothing without them.
+
+    A meeting keeps a copy of the profile it was started with (``Meeting.profile_title`` and
+    ``profile_content``) rather than only a reference, so editing or deleting a profile later
+    does not rewrite what a past session was run with.
+    """
+
+    __tablename__ = "profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(f"char_length(title) BETWEEN 1 AND {PROFILE_TITLE_MAX}", name="title_len"),
+        CheckConstraint(
+            f"char_length(content) BETWEEN 1 AND {PROFILE_CONTENT_MAX}", name="content_len"
+        ),
+        Index("profiles_user_id_updated_at_idx", "user_id", updated_at.desc()),
+    )
+
+
 class LlmConfig(Base):
     """The one row of answer configuration this server reads at startup, if it has a database.
 
@@ -249,6 +291,14 @@ class Meeting(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    #: The profile this meeting was started with. SET NULL: deleting a profile must not
+    #: destroy transcripts, and the copy below still says what it was.
+    profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True
+    )
+    #: The profile as it was when the meeting started -- see `Profile`.
+    profile_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    profile_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: High-water `turn_no`. Not decoration: it reseeds the Redis counter at connect time, so a
     #: counter that expired or was evicted resumes *above* everything already persisted.
     #: Without it a restarted counter would renumber from 1 and the flusher's ON CONFLICT DO

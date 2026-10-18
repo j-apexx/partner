@@ -21,6 +21,7 @@ from store.control import (
     LastAdmin,
     MeetingDetail,
     MeetingRow,
+    ProfileRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -532,6 +533,8 @@ class FakeControlStore:
             detail.meeting.id: detail for detail in (meetings or ())
         }
         self.turns: dict[uuid.UUID, list[TurnRow]] = {}
+        #: Profiles, each with the account that owns it.
+        self.profiles: dict[uuid.UUID, tuple[uuid.UUID, ProfileRow]] = {}
 
     def _touch(self, by) -> None:
         self.written = True
@@ -707,6 +710,45 @@ class FakeControlStore:
     def _owns(self, meeting_id, owner_id) -> bool:
         detail = self.meetings.get(meeting_id)
         return detail is not None and detail.meeting.user_id == owner_id
+
+    # ------------------------------------------------------------------ profiles
+
+    def _profile(self, profile_id, owner_id) -> ProfileRow | None:
+        entry = self.profiles.get(profile_id)
+        return entry[1] if entry is not None and entry[0] == owner_id else None
+
+    async def list_profiles(self, owner_id):
+        rows = [row for owner, row in self.profiles.values() if owner == owner_id]
+        return sorted(rows, key=lambda row: row.updated_at, reverse=True)
+
+    async def get_profile(self, profile_id, *, owner_id):
+        return self._profile(profile_id, owner_id)
+
+    async def create_profile(self, owner_id, *, title, content, now=None):
+        now = now or datetime.now(UTC)
+        row = ProfileRow(
+            id=uuid.uuid4(), title=title, content=content, created_at=now, updated_at=now
+        )
+        self.profiles[row.id] = (owner_id, row)
+        return row
+
+    async def update_profile(self, profile_id, *, owner_id, title=None, content=None, now=None):
+        row = self._profile(profile_id, owner_id)
+        if row is None:
+            return None
+        changes = {"updated_at": now or datetime.now(UTC)}
+        if title is not None:
+            changes["title"] = title
+        if content is not None:
+            changes["content"] = content
+        self.profiles[profile_id] = (owner_id, replace(row, **changes))
+        return self.profiles[profile_id][1]
+
+    async def delete_profile(self, profile_id, *, owner_id):
+        if self._profile(profile_id, owner_id) is None:
+            return False
+        del self.profiles[profile_id]
+        return True
 
 
 class BoomRecorder(FakeRecorder):

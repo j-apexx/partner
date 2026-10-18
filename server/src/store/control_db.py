@@ -35,6 +35,7 @@ from store.control import (
     LastAdmin,
     MeetingDetail,
     MeetingRow,
+    ProfileRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -47,6 +48,7 @@ from store.models import (
     Connection,
     LlmConfig,
     Meeting,
+    Profile,
     TranscriptTurn,
     User,
 )
@@ -312,6 +314,68 @@ class PostgresControlStore:
             result = await session.execute(delete(User).where(User.id == user_id))
             return bool(result.rowcount)
 
+    # ------------------------------------------------------------------ profiles
+
+    async def list_profiles(self, owner_id: uuid.UUID) -> list[ProfileRow]:
+        async with self._session() as session:
+            profiles = (
+                await session.scalars(
+                    select(Profile)
+                    .where(Profile.user_id == owner_id)
+                    .order_by(Profile.updated_at.desc(), Profile.id)
+                )
+            ).all()
+        return [_profile_row(profile) for profile in profiles]
+
+    async def get_profile(self, profile_id: uuid.UUID, *, owner_id: uuid.UUID) -> ProfileRow | None:
+        async with self._session() as session:
+            profile = await session.scalar(
+                select(Profile).where(Profile.id == profile_id, Profile.user_id == owner_id)
+            )
+        return None if profile is None else _profile_row(profile)
+
+    async def create_profile(
+        self, owner_id: uuid.UUID, *, title: str, content: str, now: datetime | None = None
+    ) -> ProfileRow:
+        now = now or datetime.now(UTC)
+        profile = Profile(
+            user_id=owner_id, title=title, content=content, created_at=now, updated_at=now
+        )
+        async with self._session() as session, session.begin():
+            session.add(profile)
+            await session.flush()
+            return _profile_row(profile)
+
+    async def update_profile(
+        self,
+        profile_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID,
+        title: str | None = None,
+        content: str | None = None,
+        now: datetime | None = None,
+    ) -> ProfileRow | None:
+        values: dict[str, Any] = {"updated_at": now or datetime.now(UTC)}
+        if title is not None:
+            values["title"] = title
+        if content is not None:
+            values["content"] = content
+        async with self._session() as session, session.begin():
+            profile = await session.scalar(
+                update(Profile)
+                .where(Profile.id == profile_id, Profile.user_id == owner_id)
+                .values(**values)
+                .returning(Profile)
+            )
+            return None if profile is None else _profile_row(profile)
+
+    async def delete_profile(self, profile_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        async with self._session() as session, session.begin():
+            result = await session.execute(
+                delete(Profile).where(Profile.id == profile_id, Profile.user_id == owner_id)
+            )
+            return bool(result.rowcount)
+
     # ------------------------------------------------------------------ the meeting record
 
     async def list_meetings(
@@ -518,6 +582,19 @@ def _meeting_row(
         turn_count=meeting.turn_count,
         connections=connections,
         asks=asks,
+        profile_id=meeting.profile_id,
+        profile_title=meeting.profile_title,
+        profile_content=meeting.profile_content,
+    )
+
+
+def _profile_row(profile: Profile) -> ProfileRow:
+    return ProfileRow(
+        id=profile.id,
+        title=profile.title,
+        content=profile.content,
+        created_at=profile.created_at,
+        updated_at=profile.updated_at,
     )
 
 

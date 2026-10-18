@@ -105,8 +105,10 @@ make run-client      # Electron + React, needs Node >= 20.19
 ```
 
 Three screens. **Sign in or sign up** against the server URL you type there. The **dashboard**
-lists your past sessions, holds the system prompt — who you are and what role you are going for,
-which is a constant you edit in `config.py` on the CLI — and has one button. Pressing it closes
+lists your past sessions (open one to see the profile it was started with and its transcript),
+holds your **profiles** — saved prompts saying who you are and what role you are going for, which
+is a constant you edit in `config.py` on the CLI — and has one button: start a session with the
+selected profile. Pressing it closes
 every other window and leaves the **session overlay**: a small frameless panel, always on top,
 parked in the corner of the screen next to your meeting.
 
@@ -185,7 +187,7 @@ uv run python client_cli/src/main.py \
 The files must be 16-bit PCM WAV; any sample rate and channel count works (they are downmixed
 and resampled like real device audio).
 
-The desktop client has the same thing — a file picker under the system prompt in `npm run dev`,
+The desktop client has the same thing — a file picker under the profiles in `npm run dev`,
 replaying through the real capture pipeline — and `make test-wire` drives a whole session,
 answer included, with no window at all. See [client/README.md](client/README.md).
 

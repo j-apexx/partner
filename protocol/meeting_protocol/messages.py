@@ -37,6 +37,10 @@ class Hello(TypedDict):
     #: anonymous instead -- transcription is local, and a live interview must not be lost to a
     #: store being down.
     token: NotRequired[str]
+    #: The id of one of that account's profiles (``/v1/profiles``), which the meeting records
+    #: a copy of. Ignored without a ``token``, and ignored -- not refused -- when the account
+    #: has no such profile: it labels the record, it does not gate the interview.
+    profile_id: NotRequired[str]
 
 
 class Flush(TypedDict):

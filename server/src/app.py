@@ -19,6 +19,7 @@ from routes import (
     auth_router,
     config_router,
     health_router,
+    profiles_router,
     sessions_router,
     stream_router,
     users_router,
@@ -129,6 +130,7 @@ def create_app(
     app.include_router(config_router)
     app.include_router(users_router)
     app.include_router(sessions_router)
+    app.include_router(profiles_router)
     # So a 422 from the config API reads like every other error this server produces, and so
     # the usual mistake -- an environment-only setting -- says so. See the handler.
     app.add_exception_handler(RequestValidationError, validation_error_handler)

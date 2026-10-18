@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
@@ -93,7 +94,7 @@ def make_client(
     return TestClient(app)
 
 
-def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER), token: str | None = None) -> dict:
+def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER), token: str | None = None, **extra) -> dict:
     ws.send_json(
         {
             "type": "hello",
@@ -104,6 +105,7 @@ def hello(ws, sources=(SOURCE_MIC, SOURCE_SPEAKER), token: str | None = None) ->
             # Omitted entirely when there is none: an unauthenticated stream is the CLI's
             # normal case, and `None` is not the same message as absent.
             **({"token": token} if token is not None else {}),
+            **extra,
         }
     )
     message = ws.receive_json()
@@ -320,6 +322,53 @@ def test_a_token_on_a_server_with_no_accounts_is_transcribed_anyway():
         with client.websocket_connect("/v1/stream") as ws:
             assert hello(ws, token="x")["type"] == "ready"
     assert persistence.opened["user_id"] is None
+
+
+# ---------------------------------------------------------------- the profile it was started with
+
+
+def test_a_profile_in_the_hello_is_copied_onto_the_meeting():
+    persistence, token, account = signed_in()
+    control = persistence.control
+    profile = asyncio.run(
+        control.create_profile(account.id, title="Backend role", content="I am a backend dev.")
+    )
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws, token=token, profile_id=str(profile.id))["type"] == "ready"
+    opened = persistence.opened["profile"]
+    assert (opened.id, opened.title, opened.content) == (
+        profile.id,
+        "Backend role",
+        "I am a backend dev.",
+    )
+
+
+@pytest.mark.parametrize("whose", ["someone-else", "missing", "garbage"])
+def test_a_profile_the_account_does_not_have_is_ignored_not_refused(whose):
+    """It labels the record; it must never cost a live interview."""
+    persistence, token, _ = signed_in()
+    control = persistence.control
+    other = control.accounts["admin@example.com"].account
+    theirs = asyncio.run(control.create_profile(other.id, title="Theirs", content="private"))
+    profile_id = {
+        "someone-else": str(theirs.id),
+        "missing": "11111111-1111-4111-8111-111111111111",
+        "garbage": "not-a-uuid",
+    }[whose]
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws, token=token, profile_id=profile_id)["type"] == "ready"
+    assert persistence.opened["profile"] is None
+
+
+def test_a_profile_without_a_token_is_ignored():
+    persistence, _, account = signed_in()
+    profile = asyncio.run(persistence.control.create_profile(account.id, title="t", content="c"))
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws, profile_id=str(profile.id))["type"] == "ready"
+    assert persistence.opened["profile"] is None
 
 
 def test_source_restart_resets_the_timeline():

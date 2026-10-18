@@ -19,6 +19,7 @@ from meeting_protocol import (
     decode_audio_frame,
 )
 from session import Session
+from store.control import ProfileSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ async def stream(ws: WebSocket) -> None:
             status=1008,
         )
         return
+    profile = await _profile_for(state, user_id, hello.get("profile_id"))
 
     # Wait for the model rather than failing: the first run of a fresh install downloads
     # several hundred MB, and the client shows this as a status line.
@@ -119,6 +121,7 @@ async def stream(ws: WebSocket) -> None:
         language=hello.get("language"),
         t0_epoch_ms=hello.get("t0_epoch_ms"),
         user_id=user_id,
+        profile=profile,
     )
     session = Session(
         session_id=session_id,
@@ -247,6 +250,35 @@ async def _account_id(state, token: object) -> uuid.UUID | None:
     if account is None:
         raise _BadToken
     return account.id
+
+
+async def _profile_for(state, user_id: uuid.UUID | None, raw: object) -> ProfileSnapshot | None:
+    """The profile the hello named, if it is one of this account's. Otherwise ``None``.
+
+    Never closes the socket: the profile is a label on the record, and the prompt itself
+    travels with every ask anyway, so a profile that was deleted a moment ago, or a store that
+    is down, must not cost a live interview. It is logged and the meeting is recorded without
+    one.
+    """
+    if raw is None or user_id is None:
+        return None
+    try:
+        profile_id = uuid.UUID(str(raw))
+    except ValueError:
+        logger.warning("a stream hello named a profile_id that is not a uuid: %r", raw)
+        return None
+    control = state.control
+    if not control.available:
+        return None
+    try:
+        row = await control.get_profile(profile_id, owner_id=user_id)
+    except Exception:
+        logger.exception("could not read profile %s; recording the meeting without it", raw)
+        return None
+    if row is None:
+        logger.warning("a stream hello named profile %s, which its account does not have", raw)
+        return None
+    return ProfileSnapshot(id=row.id, title=row.title, content=row.content)
 
 
 async def _receive_loop(ws: WebSocket, session: Session) -> str:

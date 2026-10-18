@@ -35,6 +35,9 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
 - `GET|POST /v1/users`, `PATCH|DELETE /v1/users/{id}` — admin only, including the reads
 - `GET /v1/sessions`, `GET /v1/sessions/{id}`, `GET /v1/sessions/{id}/transcript`,
   `DELETE /v1/sessions/{id}` — your own meetings; an admin's are everybody's
+- `GET|POST /v1/profiles`, `PATCH|DELETE /v1/profiles/{id}` — your saved role prompts, private
+  to you (admins included). A stream hello may name one as `profile_id`; the meeting keeps a copy
+  of it, which `GET /v1/sessions/{id}` returns as `profile`
 
 With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
 **Dashboard** below.

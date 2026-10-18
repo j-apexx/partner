@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from config import Settings
+from store.control import ProfileSnapshot
 from store.models import (
     AnswerStage,
     Ask,
@@ -95,6 +96,7 @@ class Database:
         whisper_device: str | None = None,
         whisper_compute_type: str | None = None,
         user_id: uuid.UUID | None = None,
+        profile: ProfileSnapshot | None = None,
         now: datetime | None = None,
     ) -> tuple[uuid.UUID, int, uuid.UUID]:
         """Get-or-create the meeting, then open a connection on it.
@@ -110,6 +112,9 @@ class Database:
         above does nothing on a reconnect -- so a session that started before the user signed
         in can still become theirs, while a token swapped mid-meeting cannot take an interview
         off the account that recorded it.
+
+        ``profile`` is copied onto the meeting the same way: set when the meeting is created, or
+        adopted by a meeting that has none, and never replaced by a reconnect.
         """
         now = now or datetime.now(UTC)
         meeting_id = meeting_id_for(session_id)
@@ -123,6 +128,7 @@ class Database:
                     user_id=user_id,
                     started_at=now,
                     turn_count=0,
+                    **_profile_columns(profile),
                 )
                 # A reconnect: the meeting already exists and keeps its original started_at.
                 .on_conflict_do_nothing(index_elements=["id"])
@@ -132,6 +138,12 @@ class Database:
                     update(Meeting)
                     .where(Meeting.id == meeting_id, Meeting.user_id.is_(None))
                     .values(user_id=user_id)
+                )
+            if profile is not None:
+                await session.execute(
+                    update(Meeting)
+                    .where(Meeting.id == meeting_id, Meeting.profile_title.is_(None))
+                    .values(**_profile_columns(profile))
                 )
             turn_count = await session.scalar(
                 select(Meeting.turn_count).where(Meeting.id == meeting_id)
@@ -316,3 +328,14 @@ class Database:
 
     async def close(self) -> None:
         await self._engine.dispose()
+
+
+def _profile_columns(profile: ProfileSnapshot | None) -> dict:
+    """The meeting's copy of the profile it was started with; nothing when there is none."""
+    if profile is None:
+        return {}
+    return {
+        "profile_id": profile.id,
+        "profile_title": profile.title,
+        "profile_content": profile.content,
+    }

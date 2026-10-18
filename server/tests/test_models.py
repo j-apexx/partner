@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "discarded_turns",
     "llm_config",
     "meetings",
+    "profiles",
     "transcript_turns",
     "users",
 }

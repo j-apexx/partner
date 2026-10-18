@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from config import Settings
 from passwords import hash_password
 from store.backend import StorePersistence, build_persistence
-from store.control import ControlUnavailable, LastAdmin
+from store.control import ControlUnavailable, LastAdmin, ProfileSnapshot
 from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
 from store.models import User, meeting_id_for
@@ -67,6 +67,7 @@ TABLES = (
     "transcript_turns",
     "connections",
     "meetings",
+    "profiles",
     "users",
 )
 
@@ -1346,4 +1347,77 @@ async def test_deleting_a_meeting_cascades_and_purges_redis():
     finally:
         await client.aclose()
         await persistence.shutdown()
+        await engine.dispose()
+
+
+# ------------------------------------------------------------------ profiles
+
+
+async def test_profiles_are_scoped_to_their_owner():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        mine, theirs = await _an_admin(engine), await _an_admin(engine)
+        first = await control.create_profile(mine, title="Backend", content="I build APIs.")
+        second = await control.create_profile(mine, title="Data", content="I build pipelines.")
+        await control.create_profile(theirs, title="Theirs", content="private")
+
+        # Most recently edited first.
+        await control.update_profile(first.id, owner_id=mine, title="Backend (senior)")
+        rows = await control.list_profiles(mine)
+        assert [row.title for row in rows] == ["Backend (senior)", "Data"]
+        # Only the named field changed.
+        assert rows[0].content == "I build APIs."
+
+        # Somebody else's profile is invisible and untouchable.
+        assert await control.get_profile(first.id, owner_id=theirs) is None
+        assert await control.update_profile(first.id, owner_id=theirs, title="x") is None
+        assert await control.delete_profile(first.id, owner_id=theirs) is False
+
+        assert await control.delete_profile(second.id, owner_id=mine) is True
+        assert [row.id for row in await control.list_profiles(mine)] == [first.id]
+    finally:
+        await engine.dispose()
+
+
+async def test_a_meeting_keeps_its_profile_copy_through_edits_deletes_and_reconnects():
+    config = settings()
+    engine, control = await _control(config)
+    db = Database(create_engine(config))
+    sid = session_id()
+    try:
+        owner = await _an_admin(engine)
+        profile = await control.create_profile(owner, title="Backend", content="I build APIs.")
+        snapshot = ProfileSnapshot(id=profile.id, title=profile.title, content=profile.content)
+        meeting_id, _, _ = await db.open_meeting(
+            session_id=sid,
+            sources=[0, 1],
+            client="desktop",
+            language="en",
+            t0_epoch_ms=1,
+            user_id=owner,
+            profile=snapshot,
+        )
+        # A reconnect naming a different profile does not replace the one it started with.
+        other = ProfileSnapshot(id=profile.id, title="Other", content="other")
+        await db.open_meeting(
+            session_id=sid,
+            sources=[0, 1],
+            client="desktop",
+            language="en",
+            t0_epoch_ms=2,
+            user_id=owner,
+            profile=other,
+        )
+        await control.update_profile(profile.id, owner_id=owner, content="Edited later.")
+        await control.delete_profile(profile.id, owner_id=owner)
+
+        detail = await control.get_meeting(meeting_id)
+        assert detail.meeting.profile_id is None  # SET NULL
+        assert detail.meeting.profile_title == "Backend"
+        assert detail.meeting.profile_content == "I build APIs."
+        listed = await control.list_meetings(limit=10, user_id=owner)
+        assert listed[0].profile_title == "Backend"
+    finally:
+        await db.close()
         await engine.dispose()

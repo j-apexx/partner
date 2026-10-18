@@ -35,7 +35,7 @@ import time
 import uuid
 from typing import Protocol
 
-from store.control import NULL_CONTROL, ControlStore
+from store.control import NULL_CONTROL, ControlStore, ProfileSnapshot
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 
 logger = logging.getLogger(__name__)
@@ -103,12 +103,16 @@ class Persistence(Protocol):
         language: str | None = None,
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
+        profile: ProfileSnapshot | None = None,
     ) -> SessionRecorder:
         """A recorder for one connection of one meeting. Never raises.
 
         ``user_id`` is whose meeting this is, from the hello's optional token, and ``None`` for
         an unauthenticated stream. It is recorded on the meeting rather than the connection:
         a reconnect is the same meeting and cannot change hands.
+
+        ``profile`` is the profile the session was started with, already checked to belong to
+        ``user_id``. The meeting keeps a copy of it, set when the meeting is first opened.
         """
 
     async def purge_meeting(self, meeting_id) -> None:
@@ -198,6 +202,7 @@ class NullPersistence:
         language: str | None = None,
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
+        profile: ProfileSnapshot | None = None,
     ) -> SessionRecorder:
         return NULL_RECORDER
 

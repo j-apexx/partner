@@ -125,8 +125,11 @@ async def get_session(meeting_id: uuid.UUID, control: ControlDep, account: Accou
     scope = _scope(account)
     if detail is None or (scope is not None and detail.meeting.user_id != scope):
         raise error(404, "unknown_session", "no session with that id")
+    session = session_json(detail.meeting)
+    if session["profile"] is not None:
+        session["profile"]["content"] = detail.meeting.profile_content
     return {
-        "session": session_json(detail.meeting),
+        "session": session,
         "connections": [connection_json(row) for row in detail.connections],
         "asks": [ask_json(row) for row in detail.asks],
     }
@@ -218,6 +221,13 @@ def session_json(row: MeetingRow) -> dict:
         "turn_count": row.turn_count,
         "connections": row.connections,
         "asks": row.asks,
+        # The profile the session was started with, as it was then. Title only in the list;
+        # the detail route below adds the content.
+        "profile": (
+            {"id": str(row.profile_id) if row.profile_id else None, "title": row.profile_title}
+            if row.profile_title is not None
+            else None
+        ),
     }
 
 

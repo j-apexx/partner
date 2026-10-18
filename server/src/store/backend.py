@@ -35,6 +35,7 @@ from store.control import (
     STORE_UNAVAILABLE,
     ControlStore,
     NullControlStore,
+    ProfileSnapshot,
 )
 from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
@@ -190,6 +191,7 @@ class StorePersistence:
         language: str | None = None,
         t0_epoch_ms: int | None = None,
         user_id: uuid.UUID | None = None,
+        profile: ProfileSnapshot | None = None,
     ) -> SessionRecorder:
         """A recorder for one connection. Never raises; degrades to the null recorder.
 
@@ -212,6 +214,7 @@ class StorePersistence:
                         language=language,
                         t0_epoch_ms=t0_epoch_ms,
                         user_id=user_id,
+                        profile=profile,
                         whisper_model=self._settings.whisper_model,
                         whisper_device=self._settings.whisper_device,
                         whisper_compute_type=self._settings.whisper_compute_type,

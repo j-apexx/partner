@@ -152,6 +152,12 @@ class MeetingRow:
     turn_count: int
     connections: int
     asks: int
+    #: The profile the meeting was started with, as it was then (a copy, not a live reference),
+    #: or ``None`` for a meeting started without one. ``profile_id`` is ``None`` too once that
+    #: profile has been deleted; the title and content survive it.
+    profile_id: uuid.UUID | None = None
+    profile_title: str | None = None
+    profile_content: str | None = None
 
     @property
     def live(self) -> bool:
@@ -162,6 +168,26 @@ class MeetingRow:
         check. See ``Meeting.ended_at``.
         """
         return self.ended_at is None
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileRow:
+    """A saved role prompt. ``content`` is what every ask of a session started with it carries."""
+
+    id: uuid.UUID
+    title: str
+    content: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileSnapshot:
+    """The profile a meeting is opened with, resolved and owner-checked by the stream route."""
+
+    id: uuid.UUID
+    title: str
+    content: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +406,42 @@ class ControlStore(Protocol):
         destroy transcripts.
         """
 
+    # ------------------------------------------------------------------ profiles
+    #
+    # Every method takes the owner and filters on it in SQL, like the meeting reads: somebody
+    # else's profile is indistinguishable from a missing one.
+
+    async def list_profiles(self, owner_id: uuid.UUID) -> list[ProfileRow]:
+        """The account's profiles, most recently edited first."""
+
+    async def get_profile(self, profile_id: uuid.UUID, *, owner_id: uuid.UUID) -> ProfileRow | None:
+        """One of the account's profiles, or ``None``."""
+
+    async def create_profile(
+        self, owner_id: uuid.UUID, *, title: str, content: str, now: datetime | None = None
+    ) -> ProfileRow:
+        """Save a new profile for the account."""
+
+    async def update_profile(
+        self,
+        profile_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID,
+        title: str | None = None,
+        content: str | None = None,
+        now: datetime | None = None,
+    ) -> ProfileRow | None:
+        """Change what was named and nothing else. ``None`` when the account has no such profile.
+
+        Past meetings keep the copy they were started with; this changes only future sessions.
+        """
+
+    async def delete_profile(self, profile_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        """Delete a profile. ``False`` when the account has no such profile.
+
+        Meetings started with it keep their copy (``meetings.profile_id`` is SET NULL).
+        """
+
     # ------------------------------------------------------------------ the meeting record
 
     async def list_meetings(
@@ -505,6 +567,21 @@ class NullControlStore:
         self._fail()
 
     async def delete_meeting(self, meeting_id, *, owner_id=None):
+        self._fail()
+
+    async def list_profiles(self, owner_id):
+        self._fail()
+
+    async def get_profile(self, profile_id, *, owner_id):
+        self._fail()
+
+    async def create_profile(self, owner_id, *, title, content, now=None):
+        self._fail()
+
+    async def update_profile(self, profile_id, *, owner_id, title=None, content=None, now=None):
+        self._fail()
+
+    async def delete_profile(self, profile_id, *, owner_id):
         self._fail()
 
 
