@@ -115,7 +115,8 @@ export function Session() {
           // rendered), then the window holds its height.
           requestAnimationFrame(() => requestAnimationFrame(() => setFitting(false)))
         },
-        transcript: (kind, source, text) => window.ms.captions.push({ kind, source, text }),
+        transcript: (kind, source, text, start, end) =>
+          window.ms.captions.push({ kind, source, text, start, end }),
       })
       stream.current = session
       session.start()

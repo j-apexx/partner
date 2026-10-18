@@ -742,22 +742,28 @@ class Session:
         norm, prompt = normalize_text(text), normalize_text(state.prompt_tail)
         return bool(norm) and bool(prompt) and norm in prompt
 
-    def _acoustic_echo(self, start_sample: int, end_sample: int) -> EnvelopeMatch | None:
-        """The acoustic echo test over a stretch of mic audio: a match, or ``None``."""
+    def _acoustic_match(self, start_sample: int, end_sample: int) -> EnvelopeMatch | None:
+        """How closely a stretch of mic audio follows the speaker channel, or ``None`` when
+        there is nothing to compare (too short, no speech on the speaker side, no clock)."""
         mic = self._sources.get(SOURCE_MIC)
         speaker = self._sources.get(SOURCE_SPEAKER)
         if mic is None or speaker is None or mic.energy is None or speaker.energy is None:
             return None
         s = self.settings
-        match = envelope_correlation(
+        return envelope_correlation(
             mic.energy,
             speaker.energy,
             start_sample,
             end_sample,
             max_lag_ms=s.echo_acoustic_max_lag_ms,
+            lead_ms=s.echo_acoustic_lead_ms,
             min_frames=max(1, s.echo_acoustic_min_ms // 20),
         )
-        if match is None or match.correlation < s.echo_acoustic_correlation:
+
+    def _acoustic_echo(self, start_sample: int, end_sample: int) -> EnvelopeMatch | None:
+        """The acoustic echo test over a stretch of mic audio: a match, or ``None``."""
+        match = self._acoustic_match(start_sample, end_sample)
+        if match is None or match.correlation < self.settings.echo_acoustic_correlation:
             return None
         return match
 
@@ -769,30 +775,41 @@ class Session:
         speaker = self._sources.get(SOURCE_SPEAKER)
         if speaker is None:
             return None
-        if not self._echo.overlaps_speaker_speech(
-            utterance.start, utterance.end, speaker.segmenter.speech_intervals
-        ):
-            return None
-        # The sound first: it needs no speaker transcript, so it neither waits for one nor
-        # misses when the transcriber writes the echo as different words.
-        acoustic = self._acoustic_echo(utterance.start_sample, utterance.end_sample)
-        if acoustic is not None:
+        # The sound first, and on every mic final: it needs no speaker transcript, so it neither
+        # waits for one nor misses when the transcriber writes the echo as different words. And
+        # it does not wait for the speaker channel's segmenter either, which is still inside a
+        # long turn when the echo of its start comes back.
+        match = self._acoustic_match(utterance.start_sample, utterance.end_sample)
+        if match is not None and match.correlation >= self.settings.echo_acoustic_correlation:
             detail = {
                 "method": "acoustic",
-                "correlation": round(acoustic.correlation, 3),
-                "lag_ms": acoustic.lag_ms,
+                "correlation": round(match.correlation, 3),
+                "lag_ms": match.lag_ms,
             }
         else:
-            detail = {"method": "text"}
-        # There is overlapping speaker speech, but the speaker utterance that covers it is
-        # very likely still inside the model -- transcription takes seconds, far longer than
-        # any fixed hold worth imposing. So wait for that specific utterance to come back
-        # rather than for a timeout. The wait happens on the mic worker, which also keeps
-        # this source's output in order.
-        if acoustic is None and not self._echo.is_echo(utterance.start, utterance.end, text):
-            await self._await_speaker_catchup(speaker, utterance.end)
-            if not self._echo.is_echo(utterance.start, utterance.end, text):
+            if match is not None and match.correlation >= 0.4:
+                # Kept, but close enough to be worth knowing about when tuning the threshold.
+                logger.info(
+                    "session %s: kept mic final over meeting audio (r=%.2f at %d ms): %s",
+                    self.session_id,
+                    match.correlation,
+                    match.lag_ms,
+                    text[:80],
+                )
+            if not self._echo.overlaps_speaker_speech(
+                utterance.start, utterance.end, speaker.segmenter.speech_intervals
+            ):
                 return None
+            # There is overlapping speaker speech, but the speaker utterance that covers it is
+            # very likely still inside the model -- transcription takes seconds, far longer than
+            # any fixed hold worth imposing. So wait for that specific utterance to come back
+            # rather than for a timeout. The wait happens on the mic worker, which also keeps
+            # this source's output in order.
+            if not self._echo.is_echo(utterance.start, utterance.end, text):
+                await self._await_speaker_catchup(speaker, utterance.end)
+                if not self._echo.is_echo(utterance.start, utterance.end, text):
+                    return None
+            detail = {"method": "text"}
         if not self._echo_warned:
             self._echo_warned = True
             self.warn(

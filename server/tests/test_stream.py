@@ -488,6 +488,29 @@ def test_an_echo_with_different_words_is_caught_by_its_sound():
     assert not [m for m in messages if m.get("type") == "final"]
 
 
+def test_an_echo_is_caught_before_the_speaker_channel_has_cut_its_turn():
+    """The interviewer is still talking -- their utterance is not cut, so the speaker channel
+    has no speech interval yet -- when the mic's copy of it comes back. The sound test must not
+    wait for one: that gate is what let most echo through untested."""
+    transcriber = FakeTranscriber(texts=["i'm the senior director"])
+    with make_client(transcriber, echo_suppression=True, echo_hold_ms=50) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            audio = silence(100) + speech(1600)
+            # No trailing silence on the speaker side: their turn is still open.
+            send_audio(ws, SOURCE_SPEAKER, audio)
+            send_audio(ws, SOURCE_MIC, audio + silence(800))
+            # Whichever comes first: the echo warning, or the mic final it should have stopped.
+            first = next_of(ws, "warning", "final")
+            ws.send_json({"type": "bye"})
+            messages = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    messages.append(ws.receive_json())
+    assert first["type"] == "warning" and first["code"] == "echo", first
+    assert not [m for m in messages if m.get("type") == "final" and m["source"] == SOURCE_MIC]
+
+
 def test_your_own_voice_over_theirs_survives_the_sound_test():
     """Talking over the interviewer is not echo: different rhythm, so both lines stay."""
     transcriber = FakeTranscriber(texts=["can we push that to thursday", "totally different"])

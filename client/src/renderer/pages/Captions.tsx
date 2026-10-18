@@ -13,8 +13,9 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 
+import { EMPTY_CAPTIONS, applyCaption, expireCaptions } from '@shared/captions'
 import { label } from '@shared/protocol'
-import type { CaptionEvent, CaptionSnapshot } from '@shared/types'
+import type { CaptionSnapshot } from '@shared/types'
 
 const FONT_KEY = 'ms.captions.fontSize'
 const FONT_DEFAULT = 18
@@ -35,18 +36,6 @@ function storedFontSize(): number {
   return FONT_DEFAULT
 }
 
-function apply(state: CaptionSnapshot, line: CaptionEvent): CaptionSnapshot {
-  const text = line.text.trim()
-  const partials = { ...state.partials }
-  if (line.kind === 'final') {
-    delete partials[line.source]
-    return text ? { finals: [...state.finals, { source: line.source, text }], partials } : { ...state, partials }
-  }
-  if (text) partials[line.source] = text
-  else delete partials[line.source]
-  return { ...state, partials }
-}
-
 interface Paragraph {
   source: number
   /**
@@ -55,7 +44,8 @@ interface Paragraph {
    * would wipe out whatever the user had selected in it.
    */
   lines: string[]
-  live?: string
+  /** Live captions at the end of the paragraph, oldest first. */
+  live: string[]
 }
 
 /** Finals grouped by speaker, with each live caption on the end of its speaker's last paragraph. */
@@ -63,20 +53,19 @@ function paragraphs(state: CaptionSnapshot): Paragraph[] {
   const out: Paragraph[] = []
   for (const final of state.finals) {
     const last = out[out.length - 1]
-    if (last && last.source === final.source) last.lines.push(final.text)
-    else out.push({ source: final.source, lines: [final.text] })
+    if (last && last.source === final.source && !last.live.length) last.lines.push(final.text)
+    else out.push({ source: final.source, lines: [final.text], live: [] })
   }
-  for (const [key, text] of Object.entries(state.partials)) {
-    const source = Number(key)
+  for (const live of state.partials) {
     const last = out[out.length - 1]
-    if (last && last.source === source && !last.live) last.live = text
-    else out.push({ source, lines: [], live: text })
+    if (last && last.source === live.source) last.live.push(live.text)
+    else out.push({ source: live.source, lines: [], live: [live.text] })
   }
   return out
 }
 
 export function Captions() {
-  const [state, setState] = useState<CaptionSnapshot>({ finals: [], partials: {} })
+  const [state, setState] = useState<CaptionSnapshot>(EMPTY_CAPTIONS)
   const [fontSize, setFontSize] = useState(storedFontSize)
   const scroller = useRef<HTMLDivElement | null>(null)
   // Follow new lines only while the view is at the bottom; scrolling up to reread stops it.
@@ -86,9 +75,14 @@ export function Captions() {
 
   useEffect(() => {
     // Subscribe first: the snapshot already includes anything that arrives before it does.
-    const off = window.ms.captions.onLine((line) => setState((previous) => apply(previous, line)))
+    const off = window.ms.captions.onLine((line) => setState((previous) => applyCaption(previous, line)))
     void window.ms.captions.snapshot().then(setState, () => undefined)
-    return off
+    // A caption whose final was filtered out is never settled; let it go after a while.
+    const timer = window.setInterval(() => setState((previous) => expireCaptions(previous)), 1000)
+    return () => {
+      off()
+      window.clearInterval(timer)
+    }
   }, [])
 
   useEffect(() => {
@@ -168,17 +162,19 @@ export function Captions() {
                 {label(paragraph.source)}:
               </span>
               {paragraph.lines.map((line, lineIndex) => (
-                <span key={lineIndex}>
+                // Each settled line eases in from the live caption's colour instead of
+                // snapping, so the caption being replaced does not flash.
+                <span key={lineIndex} className="caption-settle">
                   {lineIndex > 0 ? ' ' : ''}
                   {line}
                 </span>
               ))}
-              {paragraph.live ? (
-                <span className="text-zinc-400">
-                  {paragraph.lines.length ? ' ' : ''}
-                  {paragraph.live}
+              {paragraph.live.map((text, liveIndex) => (
+                <span key={`live-${paragraph.lines.length + liveIndex}`} className="text-zinc-300">
+                  {paragraph.lines.length || liveIndex ? ' ' : ''}
+                  {text}
                 </span>
-              ) : null}
+              ))}
             </p>
           ))
         )}

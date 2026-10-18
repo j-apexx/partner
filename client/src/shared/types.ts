@@ -135,14 +135,26 @@ export interface ApiErrorShape {
 
 /** One transcript line, relayed from the session window to the caption window. */
 export interface CaptionEvent {
-  /** `final` is settled text; `partial` is the live caption for that source, replaced as it grows. */
+  /** `final` is settled text; `partial` is the live caption of one utterance, replaced as it grows. */
   kind: 'final' | 'partial'
   source: number
   text: string
+  /** Seconds into the stream: which utterance this is, so a final settles the right caption. */
+  start: number
+  end: number
 }
 
-/** What the caption window shows when it opens: the finals so far, and each source's partial. */
+/** A live caption: one utterance still being recognised. */
+export interface LiveCaption {
+  source: number
+  start: number
+  text: string
+  /** When it was last updated (ms), so one that is never settled can expire. */
+  at: number
+}
+
+/** What the caption window shows when it opens: the finals so far, and the live captions. */
 export interface CaptionSnapshot {
   finals: { source: number; text: string }[]
-  partials: Record<number, string>
+  partials: LiveCaption[]
 }

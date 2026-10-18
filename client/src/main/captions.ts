@@ -4,35 +4,21 @@
  * the socket); this is just a relay with a memory.
  */
 
+import { EMPTY_CAPTIONS, applyCaption, expireCaptions } from '@shared/captions'
 import type { CaptionEvent, CaptionSnapshot } from '@shared/types'
 
-/** Enough to scroll back through; a caption window is not an archive. */
-const MAX_FINALS = 500
-
-let finals: CaptionSnapshot['finals'] = []
-let partials = new Map<number, string>()
+let state: CaptionSnapshot = EMPTY_CAPTIONS
 
 export function add(event: CaptionEvent): void {
-  const text = event.text.trim()
-  if (event.kind === 'final') {
-    // The final replaces the caption it was transcribed from.
-    partials.delete(event.source)
-    if (!text) return
-    finals.push({ source: event.source, text })
-    if (finals.length > MAX_FINALS) finals = finals.slice(-MAX_FINALS)
-  } else if (text) {
-    partials.set(event.source, text)
-  } else {
-    partials.delete(event.source)
-  }
+  state = applyCaption(state, event)
 }
 
 export function snapshot(): CaptionSnapshot {
-  return { finals: [...finals], partials: Object.fromEntries(partials) }
+  state = expireCaptions(state)
+  return state
 }
 
 /** A new session starts with an empty transcript. */
 export function clear(): void {
-  finals = []
-  partials = new Map()
+  state = EMPTY_CAPTIONS
 }

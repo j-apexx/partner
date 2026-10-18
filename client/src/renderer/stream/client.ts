@@ -52,7 +52,7 @@ export interface StreamEvents {
   delta(askId: string, stage: AnswerStage, text: string): void
   end(askId: string, reason: string, quickOnly: boolean): void
   /** A transcript line, for the caption window. */
-  transcript(kind: 'final' | 'partial', source: number, text: string): void
+  transcript(kind: 'final' | 'partial', source: number, text: string, start: number, end: number): void
 }
 
 interface QueuedFrame {
@@ -305,11 +305,11 @@ export class StreamSession {
         // Kept as the fallback transcript an ask carries when the server has none of its own,
         // and the answer to "has anything been said yet?". Shown only in the caption window.
         this.transcript.addFinal(message.source, message.text)
-        this.events.transcript('final', message.source, message.text)
+        this.events.transcript('final', message.source, message.text, message.start, message.end)
         break
       case 'partial':
         this.transcript.notePartial(message.source, message.text)
-        this.events.transcript('partial', message.source, message.text)
+        this.events.transcript('partial', message.source, message.text, message.start, message.end)
         break
       case 'answer_start':
         // Already opened locally on the keypress, so there is nothing to do here.

@@ -57,3 +57,14 @@
     background-color: rgb(255 255 255 / 0.18);
   }
 }
+
+/* A settled caption line eases from the live caption's grey to full white, so the live text it
+   replaces does not appear to vanish. */
+@keyframes caption-settle {
+  from {
+    color: theme('colors.zinc.300');
+  }
+}
+.caption-settle {
+  animation: caption-settle 600ms ease-out;
+}

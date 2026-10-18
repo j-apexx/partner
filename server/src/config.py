@@ -541,19 +541,26 @@ class Settings(BaseSettings):
     #: exceed one transcription (several seconds on CPU) or echoes slip through unchecked.
     echo_hold_ms: int = 6000
     echo_window_s: float = 3.0
-    #: The acoustic test (see `echo.py`): a mic utterance over speaker speech is an echo when
-    #: its loudness envelope follows the speaker's this closely (Pearson r), whatever its text
-    #: says. Needs a client that stamps both sources from one clock, as the desktop client
-    #: does; with any other, the envelopes never line up and only the text test applies.
-    #: 0.75 over at least a second caught ~all echo in synthetic tests, including quiet echo,
-    #: while dropping none of the user's own speech over the interviewer's.
+    #: The acoustic test (see `echo.py`): a mic utterance is an echo when its loudness envelope
+    #: follows the speaker channel's this closely (Pearson r), whatever its text says. Needs a
+    #: client that stamps both sources from one clock, as the desktop client does; with any
+    #: other, the envelopes never line up and only the text test applies.
+    #:
+    #: Tuned on simulated laptop-speaker echo (real speech through a band-limited, clipping
+    #: speaker, a room, noise suppression and AGC): 0.7 over at least half a second, at a
+    #: delay of -100..+300 ms, caught 87% of echo utterances and cost 2% of the user's own
+    #: speech -- almost all of it in utterances that were mostly echo anyway.
     echo_acoustic: bool = True
-    echo_acoustic_correlation: float = 0.75
+    echo_acoustic_correlation: float = 0.7
     #: Shorter stretches are left to the text test: two unrelated voices can line up by chance
     #: over a few syllables.
-    echo_acoustic_min_ms: int = 1000
-    #: How far apart the echo and its source may be: room, output buffer and capture latency.
-    echo_acoustic_max_lag_ms: int = 400
+    echo_acoustic_min_ms: int = 500
+    #: How much later the mic may hear the echo than the speaker channel carried it: output
+    #: buffer, room and capture latency. Measured at 40 ms on a real laptop.
+    echo_acoustic_max_lag_ms: int = 300
+    #: And how much *earlier*: physically impossible, but the two capture paths do not have
+    #: identical latency. Every lag outside this window is a chance match, not an echo.
+    echo_acoustic_lead_ms: int = 100
 
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).

@@ -31,7 +31,7 @@ require_node = @node -e 'const [a,b]=process.versions.node.split(".").map(Number
 
 .DEFAULT_GOAL := help
 .PHONY: check-node check-node-client help install install-server setup run-server run-backend run-frontend run-client serve \
-        build package-client createdb migrate adduser first-admin fetch-models test test-integration test-wire lint format clean
+        build package-client redis createdb migrate adduser first-admin fetch-models test test-integration test-wire lint format clean
 
 help: ## Show this help
 	@echo "meeting-support"
@@ -53,7 +53,8 @@ install-server: ## Install the server's Python dependencies
 	@# --inexact keeps packages that `make install` added for the rest of the workspace.
 	$(UV) sync --package server --inexact
 
-setup: install-server dashboard/node_modules ## Install deps, fetch the caption model, migrate the database, make the first admin
+setup: install-server dashboard/node_modules ## Install deps, Redis and the caption model, migrate the database, make the first admin
+	@$(MAKE) --no-print-directory redis
 	@$(MAKE) --no-print-directory fetch-models
 	@$(MAKE) --no-print-directory migrate
 	@$(MAKE) --no-print-directory first-admin
@@ -112,6 +113,10 @@ fetch-models: ## Download the live-caption model into models/ (skipped when alre
 	$(UV) run $(ENV_ARG) python server/src/fetch_models.py
 
 # ------------------------------------------------------------------ database
+
+redis: ## Install and start a local Redis (the live transcript store) and set MS_REDIS_URL
+	@# Without it, transcripts are never saved: Postgres is filled from Redis.
+	@scripts/setup-redis.sh $(ENV_FILE)
 
 createdb: ## Create the database in MS_DATABASE_URL if it does not exist
 	$(UV) run $(ENV_ARG) python server/src/createdb.py

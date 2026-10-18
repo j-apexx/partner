@@ -4,9 +4,10 @@ On laptop speakers the microphone hears the remote participants, so the same sen
 transcribed twice and printed as both ``They:`` and ``You:``. Headphones are the only real fix
 and the client says so, but we can catch most of it cheaply.
 
-A mic utterance is suppressed only when **both** hold:
+Two tests, either of which suppresses a mic utterance: the acoustic test below, and a text
+test, which needs **both** of:
 
-* it overlaps known speaker speech by more than ``overlap_ratio`` of its own duration, and
+* the utterance overlaps known speaker speech by more than ``overlap_ratio`` of its duration, and
 * its text is lexically close to a ``They:`` line in the same time window.
 
 The comparison is deliberately fuzzy per token. Echoed speech reaches the mic through a
@@ -27,8 +28,11 @@ compare against may never be transcribed at all.
 So there is a second, acoustic test that needs no text: :func:`envelope_correlation`. An echo's
 loudness rises and falls with the meeting audio it is a copy of, syllable for syllable, a few
 tens of milliseconds later; the user's own voice, even talking over the interviewer, does not.
-A mic utterance over speaker speech whose 20 ms loudness envelope correlates with the speaker's
-is an echo, whatever the transcriber made of it. This works only when the two sources share a
+A mic utterance whose 20 ms loudness envelope correlates with the speaker's, at a plausible
+delay, is an echo, whatever the transcriber made of it. It runs on every mic utterance rather
+than only those the speaker channel's segmenter has already marked as overlapping speech: that
+segmenter cuts late (a long turn is still open when the mic line comes back), so gating on it
+let most echo past untested. This works only when the two sources share a
 timeline -- the desktop client stamps both from one audio clock -- and a client that does not
 simply never passes it, leaving the text test as before.
 """
@@ -199,22 +203,28 @@ def envelope_correlation(
     start_sample: int,
     end_sample: int,
     *,
-    max_lag_ms: int = 400,
+    max_lag_ms: int = 300,
+    lead_ms: int = 100,
     min_frames: int = 25,
 ) -> EnvelopeMatch | None:
     """How closely the mic's loudness over ``[start, end)`` follows the speaker's.
 
-    Searched over ``±max_lag_ms`` -- the room, the output buffer and the two capture paths all
-    add delay -- and the best lag wins. ``None`` when there is too little audio on either side,
-    or when the speaker channel was not carrying speech then.
+    Searched over delays from ``-lead_ms`` to ``+max_lag_ms`` -- an echo arrives late, by the
+    output buffer, the room and the capture path, and only the two capture paths' different
+    latencies can make it look early -- and the best delay wins. Only plausible delays are
+    searched because every extra one is another chance for two unrelated voices to line up.
+    ``None`` when there is too little audio on either side, or when the speaker channel was not
+    carrying speech then.
     """
     first = start_sample // ENVELOPE_FRAME
     count = max(0, (end_sample - start_sample) // ENVELOPE_FRAME)
     if count < min_frames:
         return None
-    lag = max(0, max_lag_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
+    late = max(0, max_lag_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
+    early = max(0, lead_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
     m = _shape(mic.levels(first, count))
-    raw = speaker.levels(first - lag, count + 2 * lag)
+    # Speaker frames from `late` before the utterance to `early` after it.
+    raw = speaker.levels(first - late, count + late + early)
     if np.isfinite(raw).sum() < min_frames:
         return None
     if np.nanmax(raw) - np.nanmin(raw) < _MIN_SPEAKER_SWING_DB:
@@ -222,9 +232,9 @@ def envelope_correlation(
     s_all = _shape(raw)
 
     best: EnvelopeMatch | None = None
-    for shift in range(-lag, lag + 1):
+    for shift in range(-early, late + 1):
         # A positive shift compares the mic against *earlier* speaker audio: echo arrives late.
-        s = s_all[lag - shift : lag - shift + count]
+        s = s_all[late - shift : late - shift + count]
         known = np.isfinite(m) & np.isfinite(s)
         if known.sum() < min_frames:
             continue

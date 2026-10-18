@@ -52,3 +52,14 @@ def test_a_restarted_timeline_forgets_old_frames():
     track.feed(speech(200), 0)
     track.reset()
     assert np.isnan(track.levels(0, 200 * 16 // ENVELOPE_FRAME)).all()
+
+
+def test_a_copy_at_an_implausible_delay_is_not_an_echo():
+    """Half a second late is not a room: only -100..+300 ms is searched, so an unrelated voice
+    that happens to line up at some far-off delay is not taken for an echo."""
+    speaker = silence(100) + speech(1600) + silence(1000)
+    delay = silence(600)
+    late = np.frombuffer(delay + speaker[: len(speaker) - len(delay)], dtype="<i2") * 0.1
+    a, b = tracks(late.astype("<i2").tobytes(), speaker, offset=48_000)
+    match = envelope_correlation(a, b, 48_000 + 11_200, 48_000 + 40_000)
+    assert match is None or match.correlation < 0.7
