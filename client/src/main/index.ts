@@ -13,6 +13,7 @@ import { BrowserWindow, app, desktopCapturer, dialog, globalShortcut, ipcMain, s
 
 import type {
   Account,
+  CaptionEvent,
   ClientSettings,
   Health,
   SessionConfig,
@@ -22,7 +23,17 @@ import type {
 
 import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
-import { broadcast, openMain, sessionWindow, toMain, toSession } from './windows'
+import * as captions from './captions'
+import {
+  broadcast,
+  captionsWindow,
+  fitSessionHeight,
+  openMain,
+  sessionWindow,
+  toggleCaptions,
+  toMain,
+  toSession,
+} from './windows'
 
 /** What `startSession` minted, or null between sessions. */
 let current: { sessionId: string; systemPrompt: string } | null = null
@@ -110,6 +121,20 @@ function register(): void {
     if (window) window.isMaximized() ? window.unmaximize() : window.maximize()
   })
   ipcMain.on('ms:window:close', (event) => sender(event)?.close())
+  // The transcript: the session window sends each line, the caption window shows them.
+  ipcMain.on('ms:captions:push', (event, line: CaptionEvent) => {
+    if (sender(event) !== sessionWindow() || !line || typeof line.text !== 'string') return
+    captions.add(line)
+    captionsWindow()?.webContents.send('ms:event:caption', line)
+  })
+  ipcMain.on('ms:captions:toggle', () => toggleCaptions())
+  handle('ms:captions:snapshot', () => captions.snapshot())
+  handle('ms:captions:isOpen', () => captionsWindow() !== null)
+
+  // The overlay asks for the height its content needs (and only the overlay is resized).
+  ipcMain.on('ms:window:fitHeight', (event, height: unknown) => {
+    if (sender(event) === sessionWindow() && typeof height === 'number') fitSessionHeight(height)
+  })
 
   handle('ms:sessions:list', (cursor?: string | null) => {
     const query = new URLSearchParams({ limit: '50' })
@@ -126,6 +151,7 @@ function register(): void {
     // Minted once per session and re-sent on every reconnect, which is what lets the server
     // treat a dropped socket as the same meeting and keep the transcript behind it.
     current = { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
+    captions.clear()
     toSession()
     registerAskShortcut(settings.askShortcut)
   })

@@ -14,6 +14,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 
 import type {
   Account,
+  CaptionEvent,
+  CaptionSnapshot,
   ApiErrorShape,
   ClientSettings,
   Health,
@@ -61,6 +63,8 @@ const bridge = {
     minimize: () => ipcRenderer.send('ms:window:minimize'),
     toggleMaximize: () => ipcRenderer.send('ms:window:toggleMaximize'),
     close: () => ipcRenderer.send('ms:window:close'),
+    /** The overlay only: resize to this content height, in CSS pixels. */
+    fitHeight: (height: number) => ipcRenderer.send('ms:window:fitHeight', height),
     onMaximized: (listener: (maximized: boolean) => void) =>
       on('ms:event:maximized', (payload) => listener(Boolean(payload))),
   },
@@ -88,6 +92,20 @@ const bridge = {
     start: (options: StartSessionOptions) => invoke<void>('ms:session:start', options),
     end: () => invoke<void>('ms:session:end'),
     config: () => invoke<SessionConfig>('ms:session:config'),
+  },
+
+  /** The live transcript, shown in its own window. */
+  captions: {
+    /** From the session window: one transcript line as it arrives. */
+    push: (line: CaptionEvent) => ipcRenderer.send('ms:captions:push', line),
+    /** Open the caption window, or close it. */
+    toggle: () => ipcRenderer.send('ms:captions:toggle'),
+    snapshot: () => invoke<CaptionSnapshot>('ms:captions:snapshot'),
+    isOpen: () => invoke<boolean>('ms:captions:isOpen'),
+    onLine: (listener: (line: CaptionEvent) => void) =>
+      on('ms:event:caption', (payload) => listener(payload as CaptionEvent)),
+    onOpen: (listener: (open: boolean) => void) =>
+      on('ms:event:captionsOpen', (payload) => listener(Boolean(payload))),
   },
 
   dev: {

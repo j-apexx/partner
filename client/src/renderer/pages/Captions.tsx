@@ -1,0 +1,193 @@
+/**
+ * The live transcript, in its own window: what both sides said, as it is said.
+ *
+ * Kept out of the session window on purpose (see the note at the top of `Session.tsx`): it is
+ * there when you want to check what was asked, and closed otherwise. The lines arrive from the
+ * session window through the main process, which also keeps what was said before this window
+ * opened.
+ *
+ * Consecutive lines from the same speaker run together into one paragraph, like subtitles. The
+ * live caption -- the words still being recognised -- is shown dimmer at the end of its
+ * speaker's paragraph until the settled text replaces it.
+ */
+
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+
+import { label } from '@shared/protocol'
+import type { CaptionEvent, CaptionSnapshot } from '@shared/types'
+
+const FONT_KEY = 'ms.captions.fontSize'
+const FONT_DEFAULT = 18
+const FONT_MIN = 12
+const FONT_MAX = 40
+const FONT_STEP = 2
+
+const drag = { WebkitAppRegion: 'drag' } as CSSProperties
+const noDrag = { WebkitAppRegion: 'no-drag' } as CSSProperties
+
+function storedFontSize(): number {
+  try {
+    const value = Number(localStorage.getItem(FONT_KEY))
+    if (value >= FONT_MIN && value <= FONT_MAX) return value
+  } catch {
+    // Storage unavailable: the default is fine.
+  }
+  return FONT_DEFAULT
+}
+
+function apply(state: CaptionSnapshot, line: CaptionEvent): CaptionSnapshot {
+  const text = line.text.trim()
+  const partials = { ...state.partials }
+  if (line.kind === 'final') {
+    delete partials[line.source]
+    return text ? { finals: [...state.finals, { source: line.source, text }], partials } : { ...state, partials }
+  }
+  if (text) partials[line.source] = text
+  else delete partials[line.source]
+  return { ...state, partials }
+}
+
+interface Paragraph {
+  source: number
+  text: string
+  live?: string
+}
+
+/** Finals grouped by speaker, with each live caption on the end of its speaker's last paragraph. */
+function paragraphs(state: CaptionSnapshot): Paragraph[] {
+  const out: Paragraph[] = []
+  for (const final of state.finals) {
+    const last = out[out.length - 1]
+    if (last && last.source === final.source) last.text += ` ${final.text}`
+    else out.push({ source: final.source, text: final.text })
+  }
+  for (const [key, text] of Object.entries(state.partials)) {
+    const source = Number(key)
+    const last = out[out.length - 1]
+    if (last && last.source === source && !last.live) last.live = text
+    else out.push({ source, text: '', live: text })
+  }
+  return out
+}
+
+export function Captions() {
+  const [state, setState] = useState<CaptionSnapshot>({ finals: [], partials: {} })
+  const [fontSize, setFontSize] = useState(storedFontSize)
+  const scroller = useRef<HTMLDivElement | null>(null)
+  // Follow new lines only while the view is at the bottom; scrolling up to reread stops it.
+  const following = useRef(true)
+
+  useEffect(() => {
+    // Subscribe first: the snapshot already includes anything that arrives before it does.
+    const off = window.ms.captions.onLine((line) => setState((previous) => apply(previous, line)))
+    void window.ms.captions.snapshot().then(setState, () => undefined)
+    return off
+  }, [])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FONT_KEY, String(fontSize))
+    } catch {
+      // Not remembered across windows, which is all this costs.
+    }
+  }, [fontSize])
+
+  useLayoutEffect(() => {
+    const element = scroller.current
+    if (element && following.current) element.scrollTop = element.scrollHeight
+  }, [state, fontSize])
+
+  const onScroll = () => {
+    const element = scroller.current
+    if (element) following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24
+  }
+
+  const resize = (step: number) =>
+    setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step)))
+
+  const shown = paragraphs(state)
+
+  return (
+    <div className="flex h-full flex-col">
+      <header
+        className="flex h-9 shrink-0 select-none items-center justify-between border-b border-white/[0.06] pl-3"
+        style={drag}
+      >
+        <span className="text-[12px] font-medium text-zinc-300">Transcript</span>
+        <div className="flex h-full items-center" style={noDrag}>
+          <span className="mr-1 w-7 text-center font-mono text-[11px] text-zinc-500">{fontSize}</span>
+          <HeaderButton label="Smaller text" onClick={() => resize(-FONT_STEP)} disabled={fontSize <= FONT_MIN}>
+            <path d="M3 8h10" />
+          </HeaderButton>
+          <HeaderButton label="Larger text" onClick={() => resize(FONT_STEP)} disabled={fontSize >= FONT_MAX}>
+            <path d="M3 8h10M8 3v10" />
+          </HeaderButton>
+          <HeaderButton label="Close" danger onClick={() => window.ms.window.close()}>
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </HeaderButton>
+        </div>
+      </header>
+
+      <div
+        ref={scroller}
+        onScroll={onScroll}
+        className="selectable min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 leading-snug"
+        style={{ fontSize }}
+      >
+        {shown.length === 0 ? (
+          <p className="text-zinc-500" style={{ fontSize: Math.min(fontSize, 14) }}>
+            Nothing said yet. Lines appear here as they are heard.
+          </p>
+        ) : (
+          shown.map((paragraph, index) => (
+            <p key={index} className="text-zinc-100">
+              <span
+                className={`mr-2 font-semibold ${paragraph.source === 0 ? 'text-accent-400' : 'text-amber-300'}`}
+              >
+                {label(paragraph.source)}:
+              </span>
+              {paragraph.text}
+              {paragraph.live ? (
+                <span className="text-zinc-400">
+                  {paragraph.text ? ' ' : ''}
+                  {paragraph.live}
+                </span>
+              ) : null}
+            </p>
+          ))
+        )}
+      </div>
+    </div>
+  )
+}
+
+function HeaderButton({
+  label: name,
+  danger = false,
+  disabled = false,
+  onClick,
+  children,
+}: {
+  label: string
+  danger?: boolean
+  disabled?: boolean
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      title={name}
+      aria-label={name}
+      disabled={disabled}
+      onClick={onClick}
+      className={`flex h-full w-9 items-center justify-center text-zinc-400 transition-colors disabled:opacity-30 ${
+        danger ? 'hover:bg-red-500 hover:text-white' : 'hover:bg-white/[0.08] hover:text-zinc-100'
+      }`}
+    >
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+        {children}
+      </svg>
+    </button>
+  )
+}

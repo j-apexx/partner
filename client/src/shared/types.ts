@@ -88,3 +88,17 @@ export interface ApiErrorShape {
   message: string
   retryAfterS?: number
 }
+
+/** One transcript line, relayed from the session window to the caption window. */
+export interface CaptionEvent {
+  /** `final` is settled text; `partial` is the live caption for that source, replaced as it grows. */
+  kind: 'final' | 'partial'
+  source: number
+  text: string
+}
+
+/** What the caption window shows when it opens: the finals so far, and each source's partial. */
+export interface CaptionSnapshot {
+  finals: { source: number; text: string }[]
+  partials: Record<number, string>
+}

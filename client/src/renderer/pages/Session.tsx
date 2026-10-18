@@ -6,6 +6,7 @@
  * that is supposed to be on the other person, and the thing you actually need -- the answer --
  * scrolls away underneath it. It is still accumulated (see `shared/transcript.ts`), because an
  * ask against a server with no transcript store has to carry one.
+ * When it is wanted, the Transcript button opens it in a window of its own (`Captions.tsx`).
  *
  * What is on screen, top to bottom: a draggable header with the Ask and End buttons, the status
  * line, and the answers -- newest first, because the one you are reading is the one that just
@@ -16,7 +17,7 @@
  * a failure, or "that's the whole answer" when the bridge turned out to be enough.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
 import { SOURCE_MIC, type Source } from '@shared/protocol'
@@ -41,10 +42,32 @@ export function Session() {
   const [fatal, setFatal] = useState<string | null>(null)
   const [shortcut, setShortcut] = useState<string>('')
   const [shortcutFailed, setShortcutFailed] = useState(false)
+  // Collapsed: only the header shows, and the window shrinks to it.
+  const [collapsed, setCollapsed] = useState(false)
+  const [captionsOpen, setCaptionsOpen] = useState(false)
 
   const stream = useRef<StreamSession | null>(null)
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
+  const header = useRef<HTMLElement | null>(null)
+  const content = useRef<HTMLDivElement | null>(null)
+
+  // The window is as tall as what it shows: the header, plus the content's natural height
+  // unless collapsed. Re-measured whenever the content changes size -- an answer streaming in,
+  // a notice arriving or leaving -- and the main process caps it at the screen's bottom edge,
+  // past which the content scrolls.
+  useLayoutEffect(() => {
+    const fit = () => {
+      const top = header.current?.offsetHeight ?? 0
+      const rest = collapsed ? 0 : (content.current?.offsetHeight ?? 0)
+      window.ms.window.fitHeight(top + rest)
+    }
+    fit()
+    if (collapsed || !content.current) return
+    const observer = new ResizeObserver(fit)
+    observer.observe(content.current)
+    return () => observer.disconnect()
+  }, [collapsed])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
     noticeId.current += 1
@@ -86,6 +109,7 @@ export function Session() {
               answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer,
             ),
           ),
+        transcript: (kind, source, text) => window.ms.captions.push({ kind, source, text }),
       })
       stream.current = session
       session.start()
@@ -118,7 +142,17 @@ export function Session() {
 
   const ask = useCallback(() => {
     const askId = stream.current?.ask()
-    if (askId) setAnswers((previous) => [openAnswer(askId), ...previous])
+    if (askId) {
+      setAnswers((previous) => [openAnswer(askId), ...previous])
+      // An answer is on its way; a collapsed overlay would hide it.
+      setCollapsed(false)
+    }
+  }, [])
+
+  // Whether the caption window is open, so the Transcript button can show it.
+  useEffect(() => {
+    void window.ms.captions.isOpen().then(setCaptionsOpen, () => undefined)
+    return window.ms.captions.onOpen(setCaptionsOpen)
   }, [])
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
@@ -150,7 +184,10 @@ export function Session() {
   return (
     <div className="flex h-full flex-col">
       <header
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pl-3 pr-1.5"
+        ref={header}
+        className={`flex h-11 shrink-0 items-center justify-between gap-2 pl-3 pr-1.5 ${
+          collapsed ? '' : 'border-b border-white/[0.06]'
+        }`}
         style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -166,60 +203,76 @@ export function Session() {
           <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
             Ask
           </Button>
+          <Button
+            variant={captionsOpen ? 'ghost' : 'subtle'}
+            size="sm"
+            title={captionsOpen ? 'Close the live transcript' : 'Show the live transcript'}
+            aria-pressed={captionsOpen}
+            onClick={() => window.ms.captions.toggle()}
+          >
+            Transcript
+          </Button>
           <Button variant="danger" size="sm" onClick={() => void end()}>
             End
           </Button>
           <button
             type="button"
-            title="Minimize"
-            aria-label="Minimize"
-            onClick={() => window.ms.window.minimize()}
+            title={collapsed ? 'Expand' : 'Collapse'}
+            aria-label={collapsed ? 'Expand' : 'Collapse'}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((previous) => !previous)}
             className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
           >
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-              <path d="M3 8h10" />
+              {collapsed ? <path d="M3 8h10M8 3v10" /> : <path d="M3 8h10" />}
             </svg>
           </button>
         </div>
       </header>
 
-      <div className="space-y-2 px-3 pt-2.5">
-        <p className="selectable truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
-          {status}
-        </p>
-        {shortcutFailed ? (
-          <Banner kind="warning">
-            {shortcut} is already taken by another app, so the global shortcut is off. The Ask
-            button still works.
-          </Banner>
-        ) : null}
-        {fatal ? <Banner kind="error">{fatal}</Banner> : null}
-        {notices.map((item) => (
-          <Banner key={item.id} kind={item.level}>
-            {item.text}
-          </Banner>
-        ))}
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {answers.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-            <kbd className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
-              {shortcut}
-            </kbd>
-            <p className="mt-3 text-sm text-zinc-400">
-              Press when you are asked something. The answer appears here as it is written.
+      {/* Kept mounted while collapsed (just hidden), so the answers and their scroll position
+          are still there when it opens again. */}
+      <div className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
+        <div ref={content}>
+          <div className="space-y-2 px-3 pt-2.5">
+            <p className="selectable truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
+              {status}
             </p>
-          </div>
-        ) : (
-          <ul className="space-y-3">
-            {answers.map((answer, index) => (
-              <li key={answer.askId} className={index > 0 ? 'opacity-60 transition-opacity hover:opacity-100' : ''}>
-                <AnswerView answer={answer} />
-              </li>
+            {shortcutFailed ? (
+              <Banner kind="warning">
+                {shortcut} is already taken by another app, so the global shortcut is off. The Ask
+                button still works.
+              </Banner>
+            ) : null}
+            {fatal ? <Banner kind="error">{fatal}</Banner> : null}
+            {notices.map((item) => (
+              <Banner key={item.id} kind={item.level}>
+                {item.text}
+              </Banner>
             ))}
-          </ul>
-        )}
+          </div>
+
+          <div className="px-3 py-3">
+            {answers.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-4 text-center">
+                <kbd className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
+                  {shortcut}
+                </kbd>
+                <p className="mt-3 text-sm text-zinc-400">
+                  Press when you are asked something. The answer appears here as it is written.
+                </p>
+              </div>
+            ) : (
+              <ul className="space-y-3">
+                {answers.map((answer, index) => (
+                  <li key={answer.askId} className={index > 0 ? 'opacity-60 transition-opacity hover:opacity-100' : ''}>
+                    <AnswerView answer={answer} />
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   )

@@ -51,6 +51,8 @@ export interface StreamEvents {
   connection(state: ConnectionState): void
   delta(askId: string, stage: AnswerStage, text: string): void
   end(askId: string, reason: string, quickOnly: boolean): void
+  /** A transcript line, for the caption window. */
+  transcript(kind: 'final' | 'partial', source: number, text: string): void
 }
 
 interface QueuedFrame {
@@ -266,7 +268,9 @@ export class StreamSession {
     switch (message.type) {
       case 'ready': {
         this.serverOwnsTranscript = message.transcript_owner === 'server'
-        this.events.status(
+        this.events.status('connected')
+        // The server's setup is for debugging, not for the session window.
+        console.info(
           `connected: ${message.model} on ${message.device} (${message.compute_type})` +
             `, language=${message.language ?? 'auto'}` +
             `, captions=${message.captions ?? 'off'}` +
@@ -289,12 +293,14 @@ export class StreamSession {
         this.events.status(message.message)
         break
       case 'final':
-        // Kept, never shown: this is the fallback transcript an ask carries when the server
-        // has none of its own, and the answer to "has anything been said yet?".
+        // Kept as the fallback transcript an ask carries when the server has none of its own,
+        // and the answer to "has anything been said yet?". Shown only in the caption window.
         this.transcript.addFinal(message.source, message.text)
+        this.events.transcript('final', message.source, message.text)
         break
       case 'partial':
         this.transcript.notePartial(message.source, message.text)
+        this.events.transcript('partial', message.source, message.text)
         break
       case 'answer_start':
         // Already opened locally on the keypress, so there is nothing to do here.

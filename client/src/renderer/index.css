@@ -11,6 +11,16 @@
     font-feature-settings: 'cv11', 'ss01';
   }
 
+  /* The overlay: semi-transparent black over a transparent window (see `glass()` in
+     windows.ts, which also says why only macOS blurs what is behind it). */
+  html.overlay,
+  html.overlay body {
+    background: transparent;
+  }
+  html.overlay #root {
+    @apply bg-black/60;
+  }
+
   /* Nothing in a desktop window should be text-selectable by accident; the answer text opts
      back in, because reading it aloud sometimes means copying a line of it. */
   body {
