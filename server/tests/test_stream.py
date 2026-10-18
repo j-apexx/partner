@@ -6,6 +6,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import pytest
 from conftest import (
     BoomRecorder,
@@ -15,6 +16,7 @@ from conftest import (
     FakePersistence,
     FakeTranscriber,
     HangingRecorder,
+    clicks,
     silence,
     speech,
 )
@@ -569,6 +571,119 @@ def test_an_echoed_live_caption_is_taken_off_the_screen():
     assert mic.count("") == 1
     assert mic[-1] == ""
     assert not [m for m in messages if m.get("type") == "final" and m["source"] == SOURCE_MIC]
+
+
+def interviewer(seconds: float) -> bytes:
+    """Their voice: syllables and pauses at their own irregular rhythm."""
+    rng = np.random.default_rng(11)
+    parts, total = [silence(200)], 200
+    while total < seconds * 1000:
+        on, off = int(rng.integers(120, 320)), int(rng.integers(60, 260))
+        parts += [speech(on, f0=120, seed=total), silence(off)]
+        total += on + off
+    return b"".join(parts)
+
+
+def through_the_speakers(audio: bytes, delay_ms: int = 60, gain: float = 0.08) -> bytes:
+    """What the mic hears of it on laptop speakers: later, much quieter, over a faint hiss."""
+    x = np.frombuffer(silence(delay_ms) + audio, "<i2")[: len(audio) // 2] * gain
+    x = x + np.random.default_rng(5).standard_normal(len(x)) * 20
+    return np.clip(x, -32768, 32767).astype("<i2").tobytes()
+
+
+def run_mic(mic: bytes, speaker: bytes, **overrides):
+    """Drive a Session directly and collect what the mic's segmenter hands the transcriber."""
+    from session import Session
+
+    env, _ = split_overrides({**TEST_SETTINGS, "echo_suppression": True, **overrides})
+    session = Session(
+        session_id="t",
+        settings=Settings(_env_file=None, **env),
+        transcriber=FakeTranscriber(),
+        sources=[SOURCE_MIC, SOURCE_SPEAKER],
+    )
+    cut = []
+    session._enqueue = lambda state, u: cut.append(u) if state.source == SOURCE_MIC else None
+    base = 48_000  # the desktop client's clock does not start at zero
+    for offset in range(0, min(len(mic), len(speaker)), 640):
+        session.on_audio(SOURCE_SPEAKER, base + offset // 2, speaker[offset : offset + 640])
+        session.on_audio(SOURCE_MIC, base + offset // 2, mic[offset : offset + 640])
+    return cut, session
+
+
+def test_once_echo_is_heard_the_meeting_audio_never_opens_a_mic_utterance():
+    """The interviewer through laptop speakers, with the server too far behind to have their
+    own line to compare against: the mic must not turn it into "You:" lines."""
+    theirs = interviewer(12)
+    cut, session = run_mic(through_the_speakers(theirs), theirs)
+    assert session._echo_heard_at is not None
+    assert session._echo_gate is not None and session._echo_gate.vetoed > 100
+    # The first second or two, before echo has been heard, still reach the utterance tests.
+    assert sum(u.duration for u in cut) < 3.0
+    assert all(u.end < 3.0 + 4.0 for u in cut), [(u.start, u.end) for u in cut]
+
+    ungated, _ = run_mic(through_the_speakers(theirs), theirs, echo_gate=False)
+    assert sum(u.duration for u in ungated) > 6.0
+
+
+def test_with_headphones_talking_over_them_is_kept():
+    """No echo is ever heard, so the gate never arms, whatever it learned from your voice."""
+    theirs = interviewer(8)
+    yours = silence(2000) + speech(2500, f0=210, amplitude=9000, seed=4) + silence(3500)
+    cut, session = run_mic(yours, theirs)
+    assert session._echo_heard_at is None
+    # Split by the test settings' 2 s hard cut, but all of it, and nothing else.
+    assert cut and cut[0].start == pytest.approx(2.0 + 3.0, abs=0.35)
+    assert sum(u.duration for u in cut) == pytest.approx(2.5, abs=0.3)
+
+
+class EagerCaptionStream:
+    """A decoder that writes words for anything at all, the way a real one does for noise."""
+
+    def __init__(self) -> None:
+        self._n = 0
+
+    async def feed(self, audio, *, speaking: bool = True):
+        from captions import split_trailing_word
+
+        self._n += 1
+        return split_trailing_word(" ".join(["word"] * self._n))
+
+    def reset(self) -> None:
+        self._n = 0
+
+    async def flush(self):
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+class EagerCaptionEngine(FakeCaptionEngine):
+    def create_stream(self):
+        return EagerCaptionStream()
+
+
+def test_mic_captions_wait_for_a_voice():
+    """Room noise is decoded into words by a streaming model; none of them may reach the
+    screen as yours, and the caption of what you then say must not start with them."""
+    with make_client(FakeTranscriber(), caption_engine=EagerCaptionEngine()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            index = send_audio(ws, SOURCE_MIC, clicks(1500))
+            send_audio(ws, SOURCE_MIC, speech(600) + silence(400), start=index)
+            final = next_of(ws, "final")
+            ws.send_json({"type": "bye"})
+            messages = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    messages.append(ws.receive_json())
+    mic = [m for m in messages if m.get("type") == "partial" and m["source"] == SOURCE_MIC]
+    assert final["source"] == SOURCE_MIC
+    shown = [m for m in mic if m["text"]]
+    # The final is read first, so the captions that preceded it are not in `messages`; what
+    # is left must all belong to the speech, never to the noise before it.
+    assert all(m["start"] >= 1.2 for m in shown), shown
 
 
 # ---------------------------------------------------------------- live captions

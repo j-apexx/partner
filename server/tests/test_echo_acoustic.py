@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from conftest import silence, speech
 
-from echo import ENVELOPE_FRAME, EnergyTrack, envelope_correlation
+from echo import ENVELOPE_FRAME, EchoGate, EnergyTrack, envelope_correlation
 
 
 def tracks(mic: bytes, speaker: bytes, offset: int = 0) -> tuple[EnergyTrack, EnergyTrack]:
@@ -63,3 +63,38 @@ def test_a_copy_at_an_implausible_delay_is_not_an_echo():
     a, b = tracks(late.astype("<i2").tobytes(), speaker, offset=48_000)
     match = envelope_correlation(a, b, 48_000 + 11_200, 48_000 + 40_000)
     assert match is None or match.correlation < 0.7
+
+
+# ---------------------------------------------------------------- the per-frame gate
+
+
+def playing(seconds: float = 4.0) -> EnergyTrack:
+    track = EnergyTrack()
+    track.feed(speech(seconds * 1000), 0)
+    return track
+
+
+def test_the_gate_learns_the_echo_level_and_vetoes_frames_at_it():
+    gate = EchoGate(playing(), warmup=20)
+    # The meeting audio comes back 25 dB down, give or take.
+    for frame in range(60):
+        gate.is_echo(frame * ENVELOPE_FRAME, 50.0 + (frame % 5), 0.0)
+    assert gate.threshold_db is not None and -27 < gate.threshold_db < -14
+    assert gate.is_echo(70 * ENVELOPE_FRAME, 52.0, 0.0)
+    # Your voice, much closer to the mic than the speakers are: kept.
+    assert not gate.is_echo(71 * ENVELOPE_FRAME, 75.0, 0.0)
+
+
+def test_the_gate_vetoes_nothing_until_it_is_armed():
+    gate = EchoGate(playing(), warmup=20)
+    verdicts = [gate.is_echo(f * ENVELOPE_FRAME, 50.0, 0.0, armed=False) for f in range(60)]
+    assert not any(verdicts)
+    assert gate.threshold_db is not None  # it learned all the same
+
+
+def test_nothing_is_echo_while_the_meeting_is_silent():
+    track = EnergyTrack()
+    track.feed(silence(4000), 0)
+    gate = EchoGate(track, warmup=1)
+    assert not any(gate.is_echo(f * ENVELOPE_FRAME, 50.0, 0.0) for f in range(60))
+    assert gate.threshold_db is None

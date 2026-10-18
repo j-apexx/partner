@@ -84,7 +84,11 @@ current one running and the dashboard shows why.
 | `MS_PARTIAL_MODEL`         | `tiny`  | only used by the `whisper` caption engine                   |
 | `MS_HANGOVER_MS`           | `600`   | trailing silence that ends an utterance                     |
 | `MS_MAX_UTTERANCE_MS`      | `7000`  | hard cut, bounds latency during a monologue                 |
+| `MS_VAD_MIN_SNR_DB`        | `10`    | a speech frame must be this far above the room's background; 0 turns it off |
+| `MS_VAD_MIN_PERIODICITY`   | `0.5`   | utterances must start on, and contain, voiced (pitched) audio; 0 turns it off |
 | `MS_ECHO_SUPPRESSION`      | `true`  | drop mic lines that duplicate the speaker channel           |
+| `MS_ECHO_GATE`             | `true`  | once echo is heard, mic audio no louder than echo is not speech while the meeting plays |
+| `MS_ECHO_GATE_MARGIN_DB`   | `6`     | lower keeps more of what you say over the interviewer; higher catches more echo |
 | `MS_PENDING_PER_SOURCE`    | `3`     | queued utterances before the oldest is dropped (with a warning) |
 | `MS_DATABASE_URL`          | unset   | `postgresql://…`; also where the answer configuration lives — see below |
 | `MS_REDIS_URL`             | unset   | the live transcript; unset means the client keeps owning it  |
@@ -108,7 +112,7 @@ All paths below are under `src/`.
 | `main.py`       | entry point; pins OpenBLAS to one thread *before* numpy is imported     |
 | `config.py`     | `Settings`, every knob with its rationale                               |
 | `transcriber.py`| faster-whisper wrapper and thread pool                                  |
-| `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested                    |
+| `segmenter.py`  | `VadSegmenter` — pure, synchronous, fully unit-tested; noise, click and rustle gates |
 | `captions.py`   | the caption engines: streaming transducer, and the whisper fallback      |
 | `answers.py`    | "what should I say?": SSE decoding, one engine for all three providers, prompt composition |
 | `contracts.py`  | the default output contract for each stage — prose, and the reasoning behind every line |
@@ -125,7 +129,7 @@ All paths below are under `src/`.
 | `transcript.py` | renders turns into the text a model sees; pure, and byte-identical to the client's |
 | `passwords.py`  | argon2id hashing for the users table                                    |
 | `store/`        | persistence: Redis for the live transcript, Postgres for the record     |
-| `echo.py`       | correlates the two channels to catch speaker-to-mic bleed               |
+| `echo.py`       | correlates the two channels to catch speaker-to-mic bleed; per-frame echo gate |
 | `filters.py`    | text normalisation and the hallucination filter                         |
 | `routes/stream.py` | the WebSocket endpoint: receive loop, single writer task             |
 | `bench.py`      | latency sweep used to pick the defaults above                           |

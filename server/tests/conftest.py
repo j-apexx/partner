@@ -52,6 +52,34 @@ def silence(ms: float) -> bytes:
     return b"\x00" * (int(SAMPLE_RATE * ms / 1000) * 2)
 
 
+def clicks(ms: float, per_second: float = 4, amplitude: int = 600, seed: int = 0) -> bytes:
+    """Keyboard-like noise: sharp decaying clicks over a faint hiss.
+
+    webrtcvad calls about a third of these frames speech, which on its own is enough to hold an
+    utterance open indefinitely.
+    """
+    n = int(SAMPLE_RATE * ms / 1000)
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n) * 30
+    for start in rng.integers(0, max(1, n - 400), size=max(1, int(ms / 1000 * per_second))):
+        x[start : start + 400] += (
+            rng.standard_normal(400) * np.exp(-np.arange(400) / 60) * amplitude
+        )
+    return np.clip(x, -32768, 32767).astype(np.int16).tobytes()
+
+
+def rustle(ms: float, amplitude: int = 300, seed: int = 0) -> bytes:
+    """Bursts of broadband noise, 100-400 ms each: clothing, a chair, breath. Loud and long
+    enough to pass any level test, with no pitch in it."""
+    n = int(SAMPLE_RATE * ms / 1000)
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n) * 20
+    for start in rng.integers(0, max(1, n - 6400), size=max(1, int(ms / 1000 * 1.5))):
+        length = int(rng.integers(1600, 6400))
+        x[start : start + length] += rng.standard_normal(length) * np.hanning(length) * amplitude
+    return np.clip(x, -32768, 32767).astype(np.int16).tobytes()
+
+
 class FakeTranscriber:
     """Returns a unique, plausible transcript per call, without loading a model."""
 

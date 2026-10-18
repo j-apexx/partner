@@ -12,8 +12,12 @@ use without reaching into private internals.
 from __future__ import annotations
 
 import logging
+import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
+
+import numpy as np
 
 from meeting_protocol import BYTES_PER_SAMPLE, SAMPLE_RATE, ms_to_samples
 
@@ -62,6 +66,28 @@ class VadSegmenter:
     * more than ``soft_flush_ms`` of speech and a pause of ``soft_flush_pause_ms`` -> cut at a
       natural clause boundary, so a long turn still produces output promptly.
     * ``max_utterance_ms`` of audio -> hard cut mid-speech.
+
+    What counts as a speech frame is stricter than webrtcvad's word for it, because on a laptop
+    microphone webrtcvad alone never lets go. It adapts to steady noise, but clicks, rustle and
+    the residue of the browser's noise suppression read as speech a third of the time, and one
+    voiced frame is enough to restart the hangover, so the utterance runs to the hard cut over
+    and over, the transcriber falls behind on both channels, and whisper writes something for
+    every noise clip. So a frame must also be:
+
+    * ``min_snr_db`` above the background, which is the quietest stretch of the last
+      ``noise_window_ms`` -- room noise, after the browser's gain control has pumped it up,
+      is still noise -- and never below ``min_level_db``;
+    * not vetoed by ``veto``, which the session uses to rule out frames that are only the
+      meeting audio coming back through the speakers (see ``Session._mic_frame_is_echo``);
+    * and one of at least ``vote_min`` such frames among the last ``vote_frames``, so isolated
+      clicks never open or prolong an utterance, while a syllable (100 ms and up) always does.
+
+    And an utterance has to *start* on a pitched frame (``min_periodicity``) and contain at
+    least ``min_pitched_ms`` of them, or it is dropped. A vowel repeats at the speaker's pitch;
+    rustle, breath, a chair and the hiss between words do not, and those are what is left once
+    the gates above have done their work. Unvoiced consonants are not pitched either, which is
+    why this decides only where speech may begin and whether there was any, and never ends an
+    utterance.
     """
 
     def __init__(
@@ -78,6 +104,14 @@ class VadSegmenter:
         max_utterance_ms: int = 7000,
         max_gap_ms: int = 2000,
         speech_history: int = 64,
+        min_snr_db: float = 0.0,
+        min_level_db: float = 0.0,
+        noise_window_ms: int = 3000,
+        vote_frames: int = 1,
+        vote_min: int = 1,
+        veto: Callable[[int, float], bool] | None = None,
+        min_periodicity: float = 0.0,
+        min_pitched_ms: int = 0,
     ) -> None:
         import webrtcvad
 
@@ -94,6 +128,24 @@ class VadSegmenter:
         self._soft_flush_pause_ms = soft_flush_pause_ms
         self._max_utterance_ms = max_utterance_ms
         self._max_gap_samples = ms_to_samples(max_gap_ms)
+
+        if not 1 <= vote_min <= vote_frames:
+            raise ValueError("need 1 <= vote_min <= vote_frames")
+        self._min_snr_db = min_snr_db
+        self._min_level_db = min_level_db
+        self._veto = veto
+        self._min_periodicity = min_periodicity
+        self._min_pitched_ms = min_pitched_ms
+        self._prev_frame = b""
+        self._pitched = False
+        self._pitched_ms = 0.0
+        self._vote_min = vote_min
+        self._votes: deque[bool] = deque(maxlen=vote_frames)
+        #: Frame levels over 60 ms, for the noise floor: the minimum of single frames would
+        #: find the one quiet gap between two clicks, not the level of the room.
+        self._recent_levels: deque[float] = deque(maxlen=3)
+        self._floor_levels: deque[float] = deque(maxlen=max(1, round(noise_window_ms / frame_ms)))
+        self._reset_floor()
 
         preroll_frames = max(1, round(preroll_ms / frame_ms))
         self._preroll: deque[bytes] = deque(maxlen=preroll_frames)
@@ -120,6 +172,11 @@ class VadSegmenter:
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def noise_floor_db(self) -> float | None:
+        """The background level the gate measures against, in the energy track's dB scale."""
+        return min(self._floor_levels) if self._floor_levels else None
 
     def feed(self, pcm: bytes | bytearray | memoryview, sample_index: int) -> list[Utterance]:
         """Absorb one wire frame. Returns any utterances it completed."""
@@ -175,8 +232,12 @@ class VadSegmenter:
         """Drop all state. Used when a client reopens a capture device."""
         self._speech.clear()
         self._preroll.clear()
+        self._votes.clear()
+        self._recent_levels.clear()
+        self._reset_floor()
+        self._prev_frame = b""
         self._in_speech = False
-        self._audio_ms = self._voiced_ms = self._silence_ms = 0.0
+        self._audio_ms = self._voiced_ms = self._silence_ms = self._pitched_ms = 0.0
         if hard:
             self._buf.clear()
             self._initialized = False
@@ -200,12 +261,45 @@ class VadSegmenter:
                 index += _WRAP
         return index
 
-    def _consume_frame(self, frame: bytes, frame_start: int) -> list[Utterance]:
+    def _reset_floor(self) -> None:
+        # Seeded quiet rather than empty: otherwise a stream that opens mid-sentence takes that
+        # sentence for its background and gates it out. The seed ages out of the window as real
+        # audio arrives, so until then only `min_level_db` applies.
+        self._floor_levels.clear()
+        seed = self._min_level_db - self._min_snr_db
+        self._floor_levels.extend([seed] * (self._floor_levels.maxlen or 1))
+
+    def _is_speech(self, frame: bytes, frame_start: int) -> bool:
+        """webrtcvad's verdict, held to the gates in the class docstring."""
         voiced = self._vad.is_speech(frame, SAMPLE_RATE)
+        level = 0.0
+        if self._min_snr_db > 0 or self._min_level_db > 0 or self._veto is not None:
+            samples = np.frombuffer(frame, dtype="<i2").astype(np.float64)
+            # The same scale as the echo suppressor's EnergyTrack, so the two can be compared.
+            level = 10 * math.log10(float(samples @ samples) / len(samples) + 1.0)
+        if self._min_snr_db > 0 or self._min_level_db > 0:
+            self._recent_levels.append(level)
+            self._floor_levels.append(sum(self._recent_levels) / len(self._recent_levels))
+            floor = min(self._floor_levels)
+            if level < max(floor + self._min_snr_db, self._min_level_db):
+                voiced = False
+        if voiced and self._veto is not None and self._veto(frame_start, level):
+            voiced = False
+        previous, self._prev_frame = self._prev_frame, frame
+        self._pitched = (
+            voiced
+            and self._min_periodicity > 0
+            and periodicity(previous + frame) >= self._min_periodicity
+        )
+        self._votes.append(voiced)
+        return sum(self._votes) >= self._vote_min
+
+    def _consume_frame(self, frame: bytes, frame_start: int) -> list[Utterance]:
         frame_end = frame_start + self._frame_samples
+        voiced = self._is_speech(frame, frame_start)
 
         if not self._in_speech:
-            if not voiced:
+            if not voiced or (self._min_periodicity > 0 and not self._pitched):
                 self._preroll.append(frame)
                 return []
             # Speech onset: adopt the pre-roll so we do not clip the leading consonant.
@@ -216,12 +310,15 @@ class VadSegmenter:
             self._in_speech = True
             self._audio_ms = self._frame_ms * len(self._speech)
             self._voiced_ms = float(self._frame_ms)
+            self._pitched_ms = float(self._frame_ms)
             self._silence_ms = 0.0
             self._last_voiced_end = frame_end
             return []
 
         self._speech.append(frame)
         self._audio_ms += self._frame_ms
+        if self._pitched:
+            self._pitched_ms += self._frame_ms
         if voiced:
             self._voiced_ms += self._frame_ms
             self._silence_ms = 0.0
@@ -250,6 +347,7 @@ class VadSegmenter:
         start = self._start_sample
         end = max(self._last_voiced_end, start)
         voiced_ms = self._voiced_ms
+        pitched_ms = self._pitched_ms
 
         # Record activity even for utterances we are about to drop: a half-second of echoed
         # speech still needs to be known to the echo suppressor.
@@ -260,7 +358,7 @@ class VadSegmenter:
 
         self._speech = []
         self._preroll.clear()
-        self._audio_ms = self._voiced_ms = self._silence_ms = 0.0
+        self._audio_ms = self._voiced_ms = self._silence_ms = self._pitched_ms = 0.0
         self._in_speech = False
 
         if continue_speech and next_sample is not None:
@@ -274,7 +372,46 @@ class VadSegmenter:
             # Too short to transcribe: whisper reliably hallucinates a "Thank you." here.
             logger.debug("source %s: dropping %.0fms utterance", self.source, voiced_ms)
             return None
+        if self._min_periodicity > 0 and pitched_ms < self._min_pitched_ms:
+            # Sound, but no voice in it: noise that got past the level gates.
+            logger.debug(
+                "source %s: dropping %.0fms utterance with %.0fms pitched",
+                self.source,
+                voiced_ms,
+                pitched_ms,
+            )
+            return None
 
         return Utterance(
             source=self.source, pcm=pcm, start_sample=start, end_sample=end, reason=reason
         )
+
+
+#: Pitch periods searched, in samples: 400 Hz down to 50 Hz.
+_MIN_PERIOD = SAMPLE_RATE // 400
+_MAX_PERIOD = SAMPLE_RATE // 50
+
+
+def periodicity(pcm: bytes) -> float:
+    """How strongly ``pcm`` repeats at a voice pitch: 0 for noise, toward 1 for a vowel.
+
+    The highest peak of the normalised autocorrelation between 50 and 400 Hz. Pre-emphasised
+    first, or low rumble -- which is smooth, so its autocorrelation stays high at short lags --
+    would pass for voice. Peaks only, for the same reason: a smoothly decaying curve has none.
+    Wants about two pitch periods, so pass it 40 ms.
+    """
+    x = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+    n = len(x)
+    if n <= _MAX_PERIOD + 1:
+        return 0.0
+    x = x - x.mean()
+    x[1:] -= 0.9 * x[:-1].copy()
+    spectrum = np.fft.rfft(x, 2 * n)
+    ac = np.fft.irfft(spectrum * np.conj(spectrum))[:n]
+    if ac[0] <= 1e-9:
+        return 0.0
+    # Divided by the overlap as well, so a long period is not penalised for its shorter overlap.
+    r = ac / ac[0] * n / (n - np.arange(n))
+    seg = r[_MIN_PERIOD : _MAX_PERIOD + 1]
+    peaks = (seg[1:-1] > seg[:-2]) & (seg[1:-1] >= seg[2:])
+    return float(seg[1:-1][peaks].max()) if peaks.any() else 0.0

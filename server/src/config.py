@@ -454,6 +454,27 @@ class Settings(BaseSettings):
     #: No frames for this long on a source -> force-flush whatever is pending, so the last
     #: sentence is not lost when a client dies mid-utterance.
     idle_flush_ms: int = 5000
+    # What counts as speech, beyond webrtcvad's word for it (see VadSegmenter). Without these
+    # a laptop mic in an ordinary room never stops "speaking": clicks and rustle hold every
+    # utterance open to `max_utterance_ms`, whisper falls behind on both channels and drops
+    # audio, and it writes a line for each noise clip.
+    #: A speech frame must be this far above the room's background level...
+    vad_min_snr_db: float = 10.0
+    #: ...and never below this, which is -60 dBFS (the scale is 10*log10 of the mean square
+    #: of int16 samples). Matters when the browser's noise suppression gates the background to
+    #: digital silence, which would otherwise make anything at all "above the background".
+    vad_min_level_db: float = 30.0
+    #: The background is the quietest moment in this much recent audio.
+    vad_noise_window_ms: int = 3000
+    #: A frame counts only with at least `vad_vote_min` speech frames among the last
+    #: `vad_vote_frames`: a click is one or two frames, a syllable five or more. 1/1 turns it off.
+    vad_vote_frames: int = 5
+    vad_vote_min: int = 3
+    #: An utterance must begin on a pitched frame (normalised autocorrelation at a voice pitch
+    #: of at least this) and hold `vad_min_pitched_ms` of them, or it is dropped as noise.
+    #: Vowels measure 0.6-0.9; room noise, rustle and breath under 0.3. 0 turns it off.
+    vad_min_periodicity: float = 0.5
+    vad_min_pitched_ms: int = 100
 
     # ------------------------------------------------------------------ hallucination filter
     max_no_speech_prob: float = 0.6
@@ -561,6 +582,20 @@ class Settings(BaseSettings):
     #: And how much *earlier*: physically impossible, but the two capture paths do not have
     #: identical latency. Every lag outside this window is a chance match, not an echo.
     echo_acoustic_lead_ms: int = 100
+    #: The per-frame echo gate (see `EchoGate` in echo.py): once the acoustic test has heard
+    #: echo in a meeting, mic frames that are no louder than echo usually is, while the meeting
+    #: audio is playing, are not speech. This is what keeps the interviewer's voice off your
+    #: line when it is never transcribed on theirs. Needs `echo_acoustic`.
+    echo_gate: bool = True
+    #: How much louder than the learned echo level a frame must be to count as your voice.
+    #: Lower keeps more of what you say over the interviewer; higher catches more echo. In
+    #: simulation (real speech, laptop-speaker echo at -3 to -20 dB, with and without gain
+    #: control), 6 left 2-4 s of echo per minute, nearly all of it before the gate armed, and
+    #: kept 99% of speech talked over the interviewer.
+    echo_gate_margin_db: float = 6.0
+    #: The gate stays armed this long after echo was last heard, so a long answer of yours
+    #: does not disarm it before the interviewer speaks again.
+    echo_gate_hold_s: float = 180.0
 
     # ------------------------------------------------------------------ backpressure
     #: Utterances queued per source before the oldest is dropped (and the client warned).
@@ -780,6 +815,14 @@ class Settings(BaseSettings):
             for scheme in ("postgresql://", "postgres://"):
                 if value.startswith(scheme):
                     return f"postgresql+asyncpg://{value[len(scheme) :]}"
+        return value
+
+    @field_validator("vad_vote_min")
+    @classmethod
+    def _check_vote(cls, value: int, info) -> int:
+        frames = info.data.get("vad_vote_frames", 1)
+        if not 1 <= value <= frames:
+            raise ValueError("MS_VAD_VOTE_MIN must be between 1 and MS_VAD_VOTE_FRAMES")
         return value
 
     @field_validator("vad_mode")

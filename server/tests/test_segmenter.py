@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
-from conftest import silence, speech
+from conftest import clicks, rustle, silence, speech
 
 from meeting_protocol import SOURCE_MIC, ms_to_samples
-from segmenter import VadSegmenter
+from segmenter import VadSegmenter, periodicity
 
 
 def make(**kwargs) -> VadSegmenter:
@@ -23,6 +24,26 @@ def make(**kwargs) -> VadSegmenter:
     )
     defaults.update(kwargs)
     return VadSegmenter(SOURCE_MIC, **defaults)
+
+
+def gated(**kwargs) -> VadSegmenter:
+    """The production gates on top of `make`'s timings."""
+    defaults = dict(
+        min_snr_db=10,
+        min_level_db=30,
+        vote_frames=5,
+        vote_min=3,
+        min_periodicity=0.5,
+        min_pitched_ms=100,
+    )
+    defaults.update(kwargs)
+    return make(**defaults)
+
+
+def mix(a: bytes, b: bytes) -> bytes:
+    n = min(len(a), len(b)) // 2
+    x = np.frombuffer(a[: n * 2], "<i2").astype(np.int32) + np.frombuffer(b[: n * 2], "<i2")
+    return np.clip(x, -32768, 32767).astype("<i2").tobytes()
 
 
 def feed_all(seg: VadSegmenter, chunks: list[bytes], start: int = 0):
@@ -199,3 +220,51 @@ def test_reset_clears_everything():
     assert not seg.in_speech
     # A fresh stream starting from a different index must not read as a gap.
     assert seg.feed(speech(100), 999_999) == []
+
+
+# ---------------------------------------------------------------- what counts as speech
+
+
+def test_clicks_alone_hold_webrtcvad_open_but_not_the_gated_segmenter():
+    """A laptop mic in a room: webrtcvad on its own turns typing into back-to-back utterances
+    running to the hard cut, which is what flooded the transcriber in a real meeting."""
+    noise = clicks(6000)
+    assert sum(u.duration for u in feed_all(make(), [noise])) > 2.0
+    assert feed_all(gated(), [noise]) == []
+
+
+def test_rustle_without_a_pitch_is_not_speech():
+    noise = rustle(6000)
+    assert feed_all(gated(), [noise]) == []
+
+
+def test_speech_over_room_noise_is_still_found():
+    noise = clicks(2600, seed=3)
+    voice = silence(1000) + speech(800) + silence(800)
+    utterances = feed_all(gated(), [mix(voice, noise)])
+    assert len(utterances) == 1
+    assert utterances[0].start == pytest.approx(1.0, abs=0.25)
+
+
+def test_a_stream_that_opens_mid_sentence_keeps_the_sentence():
+    """The background estimate starts quiet: the first audio heard is not taken for the room."""
+    utterances = feed_all(gated(), [speech(400), silence(400)])
+    assert len(utterances) == 1
+
+
+def test_a_vetoed_frame_is_not_speech():
+    seen = []
+
+    def veto(frame_start: int, level_db: float) -> bool:
+        seen.append(level_db)
+        return True
+
+    assert feed_all(gated(veto=veto), [silence(100), speech(800), silence(400)]) == []
+    assert seen and max(seen) > 60
+
+
+def test_periodicity_tells_a_voice_from_noise():
+    assert periodicity(speech(40)) > 0.6
+    hiss = np.random.default_rng(1).standard_normal(640) * 3000
+    assert periodicity(hiss.astype("<i2").tobytes()) < 0.3
+    assert periodicity(silence(40)) == 0.0

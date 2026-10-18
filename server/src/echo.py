@@ -247,3 +247,107 @@ def envelope_correlation(
         if best is None or r > best.correlation:
             best = EnvelopeMatch(correlation=r, lag_ms=shift * ENVELOPE_FRAME * 1000 // SAMPLE_RATE)
     return best
+
+
+# ------------------------------------------------------------------ the echo gate
+
+
+class EchoGate:
+    """Is this one mic frame only the meeting audio coming back through the speakers?
+
+    The tests above judge a whole utterance after the fact, and by then the damage is done:
+    the echo has held the mic's segmenter open, cost a transcription, and been on screen as a
+    caption. This one runs per 20 ms frame, before the segmenter, so the meeting audio never
+    opens a mic utterance at all.
+
+    It is the classic double-talk test. Echo reaches the mic a fixed acoustic distance below
+    the meeting audio that made it -- the speaker-to-mic coupling, a few tens of dB -- while
+    your own voice comes from much closer. So the gate learns that distance as the session runs
+    (``mic level - loudest speaker level a plausible delay earlier``, over frames where the
+    meeting audio is playing) and calls a frame echo when it is no louder than echo usually
+    is. Learned rather than fixed because it depends on the laptop, the volume and the
+    browser's gain control, which moves it by tens of dB.
+
+    The estimate is the median of what it has seen, plus ``margin_db``. Talking over the
+    interviewer adds frames far *above* the echo level, and those cannot move a median until
+    they are half of everything heard while the meeting audio plays -- in an interview, where
+    you mostly listen while they talk, they never are. A lower percentile would be safer still
+    against that, but it lands in echo's quiet tail (the loudest speaker frame nearby is often
+    well above the one being echoed), and the threshold then sits under the echo it is meant
+    to catch: in simulation, the 20th percentile let three times as much through as the median.
+    Frames with no meeting audio playing are never vetoed, so
+    whatever you say into a quiet call is kept, whatever the estimate. Until it has seen
+    enough of the meeting audio it vetoes nothing.
+
+    With headphones there is no echo, and then the only frames it sees during the meeting
+    audio are your own, so the "echo level" it learns is your voice. Hence ``armed``: the
+    session vetoes only once the acoustic test has actually heard echo in this meeting, and
+    until then the gate only learns.
+    """
+
+    def __init__(
+        self,
+        speaker: EnergyTrack,
+        *,
+        margin_db: float = 6.0,
+        speaker_snr_db: float = 15.0,
+        speaker_min_db: float = 30.0,
+        max_lag_ms: int = 300,
+        lead_ms: int = 100,
+        percentile: float = 50.0,
+        history: int = 1500,
+        warmup: int = 100,
+    ) -> None:
+        self._speaker = speaker
+        self._margin_db = margin_db
+        self._speaker_snr_db = speaker_snr_db
+        self._speaker_min_db = speaker_min_db
+        self._late = max(0, max_lag_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
+        self._early = max(0, lead_ms * SAMPLE_RATE // 1000 // ENVELOPE_FRAME)
+        self._percentile = percentile
+        self._warmup = warmup
+        self._seen: deque[float] = deque(maxlen=history)
+        self._since_update = 0
+        self._threshold: float | None = None
+        self.vetoed = 0
+
+    @property
+    def threshold_db(self) -> float | None:
+        """How far below the meeting audio a mic frame may be and still count as echo."""
+        return self._threshold
+
+    def reset(self) -> None:
+        self._seen.clear()
+        self._since_update = 0
+        self._threshold = None
+
+    def is_echo(
+        self,
+        frame_start: int,
+        level_db: float,
+        speaker_floor_db: float | None,
+        *,
+        armed: bool = True,
+    ) -> bool:
+        first = frame_start // ENVELOPE_FRAME - self._late
+        around = self._speaker.levels(first, self._late + self._early + 1)
+        if not np.isfinite(around).any():
+            return False
+        loudest = float(np.nanmax(around))
+        floor = speaker_floor_db if speaker_floor_db is not None else 0.0
+        if loudest < max(floor + self._speaker_snr_db, self._speaker_min_db):
+            return False  # nothing playing: whatever the mic hears is not the meeting
+        distance = level_db - loudest
+        self._seen.append(distance)
+        self._since_update += 1
+        # Refreshed every 25 frames (half a second): a percentile of 1500 values is cheap, but
+        # not free at 50 frames a second, and the estimate moves slowly anyway.
+        if len(self._seen) >= self._warmup and (
+            self._threshold is None or self._since_update >= 25
+        ):
+            self._since_update = 0
+            self._threshold = float(np.percentile(self._seen, self._percentile)) + self._margin_db
+        if not armed or self._threshold is None or distance >= self._threshold:
+            return False
+        self.vetoed += 1
+        return True

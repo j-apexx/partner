@@ -62,7 +62,7 @@ from answers import (
 )
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
-from echo import EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
+from echo import EchoGate, EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
 from runtime import LlmRuntime, LlmRuntimeHolder
@@ -77,6 +77,10 @@ OUT_QUEUE_SIZE = 256
 #: Audio frames that may wait for the caption decoder (~2s at 20ms frames).
 CAPTION_QUEUE_FRAMES = 100
 _WATCHDOG_INTERVAL = 0.5
+#: How often the mic is checked for echo while nobody is necessarily talking into it, and over
+#: how much audio. See `Session._watch_for_echo`.
+_ECHO_WATCH_EVERY = SAMPLE_RATE // 2
+_ECHO_WATCH_WINDOW = 3 * SAMPLE_RATE
 
 
 def _filter_detail(result) -> dict:
@@ -106,6 +110,13 @@ class CaptionJob:
     speaking: bool
     #: Sample index just past this frame. Unused on a cut.
     at_sample: int
+    #: The segmenter is inside an utterance after this frame. Mic captions show only then:
+    #: the decoder writes words for room noise and for the meeting audio coming back through
+    #: the speakers, and neither is you talking.
+    voice: bool = True
+    #: On a cut: the utterance was dropped (too short, or no voice in it), so no final will
+    #: replace its caption -- take it off the screen now.
+    clear: bool = False
 
 
 @dataclass(slots=True)
@@ -294,6 +305,11 @@ class Session:
             else None
         )
         self._echo_warned = False
+        #: Per-frame echo veto for the mic's segmenter (see `EchoGate`), and the mic sample
+        #: position where echo was last heard, which is what arms it.
+        self._echo_gate: EchoGate | None = None
+        self._echo_heard_at: int | None = None
+        self._echo_watched_at = 0
 
         self._sources: dict[int, SourceState] = {s: self._make_source(s) for s in sources}
         self._tasks: list[asyncio.Task] = []
@@ -322,6 +338,14 @@ class Session:
                 soft_flush_pause_ms=s.soft_flush_pause_ms,
                 max_utterance_ms=s.max_utterance_ms,
                 max_gap_ms=s.max_gap_ms,
+                min_snr_db=s.vad_min_snr_db,
+                min_level_db=s.vad_min_level_db,
+                noise_window_ms=s.vad_noise_window_ms,
+                vote_frames=s.vad_vote_frames,
+                vote_min=s.vad_vote_min,
+                min_periodicity=s.vad_min_periodicity,
+                min_pitched_ms=s.vad_min_pitched_ms,
+                veto=self._mic_frame_is_echo if source == SOURCE_MIC and self._gate_on() else None,
             ),
             pending=deque(maxlen=s.pending_per_source),
             captions=self._new_caption_stream(),
@@ -332,6 +356,10 @@ class Session:
                 else None
             ),
         )
+
+    def _gate_on(self) -> bool:
+        s = self.settings
+        return s.echo_suppression and s.echo_acoustic and s.echo_gate
 
     def _new_caption_stream(self) -> CaptionStream | None:
         if self.caption_engine is None or not self.caption_engine.loaded:
@@ -428,14 +456,24 @@ class Session:
         state.last_frame_at = time.monotonic()
         if state.energy is not None:
             state.energy.feed(pcm, sample_index)
+        if source == SOURCE_MIC:
+            self._watch_for_echo(sample_index + len(pcm) // 2)
         speaking_before = state.segmenter.in_speech
         utterances = state.segmenter.feed(pcm, sample_index)
-        self._queue_caption_frame(state, pcm, sample_index, speaking_before)
+        speaking_after = state.segmenter.in_speech
+        if source == SOURCE_MIC and speaking_after and not speaking_before and not utterances:
+            # Your voice starts here. Whatever the decoder made of the noise or the meeting
+            # audio before it was never shown, and must not lead this caption either.
+            self._queue_caption_reset(state)
+        self._queue_caption_frame(state, pcm, sample_index, speaking_before, speaking_after)
         for utterance in utterances:
             self._enqueue(state, utterance)
             # Cut the caption line where the utterance was cut, so caption segments and
             # finals describe the same span and the handoff between them is unambiguous.
             self._queue_caption_reset(state)
+        if speaking_before and not speaking_after and not utterances:
+            # The segmenter closed an utterance and threw it away: no final is coming.
+            self._queue_caption_reset(state, clear=True)
 
     def on_flush(self, source: int | None = None) -> None:
         if source is None:
@@ -461,6 +499,11 @@ class Session:
         state.prompt_tail = ""
         if state.energy is not None:
             state.energy.reset()
+        # Either device changing changes the echo path -- a headset plugged in may have
+        # removed it altogether -- so what the gate learned no longer applies.
+        if self._echo_gate is not None:
+            self._echo_gate.reset()
+        self._echo_heard_at = None
         # A fresh decoder rather than reset(): reset() is a soft one that keeps the encoder
         # cache and a couple of decoder tokens from audio that is no longer related.
         if state.captions is not None:
@@ -765,7 +808,61 @@ class Session:
         match = self._acoustic_match(start_sample, end_sample)
         if match is None or match.correlation < self.settings.echo_acoustic_correlation:
             return None
+        self._heard_echo(end_sample)
         return match
+
+    def _heard_echo(self, at_sample: int) -> None:
+        """The acoustic test found echo ending here: arm the per-frame gate."""
+        if self._echo_heard_at is None:
+            logger.info("session %s: echo heard on the mic; gating it out", self.session_id)
+        self._echo_heard_at = max(self._echo_heard_at or 0, at_sample)
+        # Now, rather than when a mic line is first suppressed: with the gate armed, that may
+        # never happen, and this is the one warning that tells the candidate to fix it properly.
+        self._warn_echo()
+
+    def _warn_echo(self) -> None:
+        if self._echo_warned:
+            return
+        self._echo_warned = True
+        self.warn(
+            "echo",
+            "your microphone is picking up the meeting audio; use headphones for a clean "
+            "transcript",
+            SOURCE_MIC,
+        )
+
+    def _watch_for_echo(self, end_sample: int) -> None:
+        """Run the acoustic test over the last few seconds of the mic, every half second.
+
+        Independent of the mic's segmenter on purpose. Once the gate is armed it keeps the
+        echo from ever becoming an utterance -- so utterances can no longer be what tells us
+        the echo is still there, and this is.
+        """
+        if not self._gate_on() or end_sample - self._echo_watched_at < _ECHO_WATCH_EVERY:
+            return
+        self._echo_watched_at = end_sample
+        self._acoustic_echo(end_sample - _ECHO_WATCH_WINDOW, end_sample)
+
+    def _mic_frame_is_echo(self, frame_start: int, level_db: float) -> bool:
+        """The mic segmenter's veto: is this frame only the meeting audio coming back?"""
+        speaker = self._sources.get(SOURCE_SPEAKER)
+        if speaker is None or speaker.energy is None:
+            return False
+        if self._echo_gate is None:
+            s = self.settings
+            self._echo_gate = EchoGate(
+                speaker.energy,
+                margin_db=s.echo_gate_margin_db,
+                max_lag_ms=s.echo_acoustic_max_lag_ms,
+                lead_ms=s.echo_acoustic_lead_ms,
+            )
+        heard = self._echo_heard_at
+        armed = (
+            heard is not None and frame_start - heard < self.settings.echo_gate_hold_s * SAMPLE_RATE
+        )
+        return self._echo_gate.is_echo(
+            frame_start, level_db, speaker.segmenter.noise_floor_db, armed=armed
+        )
 
     async def _maybe_suppress_echo(
         self, state: SourceState, utterance: Utterance, text: str
@@ -781,6 +878,7 @@ class Session:
         # long turn when the echo of its start comes back.
         match = self._acoustic_match(utterance.start_sample, utterance.end_sample)
         if match is not None and match.correlation >= self.settings.echo_acoustic_correlation:
+            self._heard_echo(utterance.end_sample)
             detail = {
                 "method": "acoustic",
                 "correlation": round(match.correlation, 3),
@@ -810,24 +908,22 @@ class Session:
                 if not self._echo.is_echo(utterance.start, utterance.end, text):
                     return None
             detail = {"method": "text"}
-        if not self._echo_warned:
-            self._echo_warned = True
-            self.warn(
-                "echo",
-                "your microphone is picking up the meeting audio; use headphones for a clean "
-                "transcript",
-                SOURCE_MIC,
-            )
+        self._warn_echo()
         return detail
 
     # ------------------------------------------------------------------ captions
 
     def _queue_caption_frame(
-        self, state: SourceState, pcm: memoryview | bytes, sample_index: int, speaking: bool
+        self,
+        state: SourceState,
+        pcm: memoryview | bytes,
+        sample_index: int,
+        speaking: bool,
+        voice: bool = True,
     ) -> None:
         if state.captions is None or state.caption_frames is None:
             return
-        job = CaptionJob(pcm_to_float32(pcm), speaking, sample_index + len(pcm) // 2)
+        job = CaptionJob(pcm_to_float32(pcm), speaking, sample_index + len(pcm) // 2, voice)
         try:
             state.caption_frames.put_nowait(job)
         except asyncio.QueueFull:
@@ -841,11 +937,11 @@ class Session:
                     state.caption_drops,
                 )
 
-    def _queue_caption_reset(self, state: SourceState) -> None:
+    def _queue_caption_reset(self, state: SourceState, *, clear: bool = False) -> None:
         if state.caption_frames is None:
             return
         with contextlib.suppress(asyncio.QueueFull):
-            state.caption_frames.put_nowait(CaptionJob(None, False, 0))
+            state.caption_frames.put_nowait(CaptionJob(None, False, 0, clear=clear))
 
     async def _caption_loop(self, state: SourceState) -> None:
         """Feed queued frames into the decoder, in order."""
@@ -854,6 +950,8 @@ class Session:
         while True:
             job = await state.caption_frames.get()
             if job.audio is None:
+                if job.clear:
+                    self._clear_caption(state)
                 if state.captions is not None:
                     state.captions.reset()
                 # The decoder's new segment starts at the current stream position, not at
@@ -868,7 +966,7 @@ class Session:
                 # frames from its audio clock), and the first segment starts where it does.
                 state.caption_start = job.at_sample - len(job.audio)
             fed_through = job.at_sample
-            await self._caption_feed(state, job.audio, job.speaking, job.at_sample)
+            await self._caption_feed(state, job.audio, job.speaking, job.at_sample, job.voice)
 
     def _caption_is_echo(self, state: SourceState, end_sample: int) -> bool:
         """Is the mic's live caption the meeting audio coming back? Then take it off screen.
@@ -904,7 +1002,12 @@ class Session:
             self._recorder.note_partial(state.source, "")
 
     async def _caption_feed(
-        self, state: SourceState, audio: np.ndarray, speaking: bool, start_sample: int
+        self,
+        state: SourceState,
+        audio: np.ndarray,
+        speaking: bool,
+        start_sample: int,
+        voice: bool = True,
     ) -> None:
         """Push one audio frame into the caption decoder and emit anything new.
 
@@ -933,6 +1036,10 @@ class Session:
             if self._caption_is_echo(state, start_sample):
                 return
         if update is None or not update.text:
+            return
+        if state.source == SOURCE_MIC and not voice:
+            # Decoded, but not shown: the segmenter does not hear a voice here. The decoder is
+            # reset where the next utterance begins, so none of this leads that caption.
             return
         state.caption_shown = True
 
