@@ -20,7 +20,7 @@ import type {
   StartSessionOptions,
 } from '@shared/types'
 
-import { ApiError, api, setBearer, setOrigin, setUnauthorizedHandler, streamUrlFor } from './api'
+import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
 import { broadcast, openMain, sessionWindow, toMain, toSession } from './windows'
 
@@ -98,13 +98,18 @@ function register(): void {
 
   handle('ms:settings:get', () => store.settings())
 
-  handle('ms:settings:save', (patch: Partial<ClientSettings>) => {
-    const next = store.updateSettings(patch)
-    // The origin is read per request, so a server URL changed here applies to the next call --
-    // no restart, which matters because a wrong URL is the first thing a new install gets wrong.
-    setOrigin(next.serverUrl)
-    return next
+  handle('ms:settings:save', (patch: Partial<ClientSettings>) => store.updateSettings(patch))
+
+  handle('ms:serverUrl', () => getOrigin())
+
+  // The title bar is drawn by the renderer (both windows are frameless), so its buttons land here.
+  const sender = (event: Electron.IpcMainEvent) => BrowserWindow.fromWebContents(event.sender)
+  ipcMain.on('ms:window:minimize', (event) => sender(event)?.minimize())
+  ipcMain.on('ms:window:toggleMaximize', (event) => {
+    const window = sender(event)
+    if (window) window.isMaximized() ? window.unmaximize() : window.maximize()
   })
+  ipcMain.on('ms:window:close', (event) => sender(event)?.close())
 
   handle('ms:sessions:list', (cursor?: string | null) => {
     const query = new URLSearchParams({ limit: '50' })
@@ -138,7 +143,7 @@ function register(): void {
     // that must not be re-minted, so an absent `current` is a new session rather than a crash.
     current ??= { sessionId: randomUUID(), systemPrompt: settings.systemPrompt }
     return {
-      streamUrl: streamUrlFor(settings.serverUrl),
+      streamUrl: streamUrlFor(),
       token: signedIn?.token ?? null,
       sessionId: current.sessionId,
       systemPrompt: current.systemPrompt,
@@ -249,8 +254,6 @@ function serveLoopbackAudio(): void {
 
 app.whenReady().then(() => {
   store.load()
-  const settings = store.settings()
-  setOrigin(settings.serverUrl)
   setBearer(store.session()?.token ?? null)
   // Any 401 ends the session: the server revokes tokens on logout, on a password change, on a
   // demotion and when an account is deleted, so the request that discovers it has to act.

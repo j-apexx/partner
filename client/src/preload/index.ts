@@ -53,6 +53,17 @@ function on(channel: string, listener: (payload?: unknown) => void): () => void 
 
 const bridge = {
   health: () => invoke<Health>('ms:health'),
+  /** The fixed API origin, for display. */
+  serverUrl: () => invoke<string>('ms:serverUrl'),
+
+  /** For the renderer-drawn title bar: every window is frameless. */
+  window: {
+    minimize: () => ipcRenderer.send('ms:window:minimize'),
+    toggleMaximize: () => ipcRenderer.send('ms:window:toggleMaximize'),
+    close: () => ipcRenderer.send('ms:window:close'),
+    onMaximized: (listener: (maximized: boolean) => void) =>
+      on('ms:event:maximized', (payload) => listener(Boolean(payload))),
+  },
 
   auth: {
     signIn: (email: string, password: string) => invoke<Account>('ms:auth:signIn', email, password),

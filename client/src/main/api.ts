@@ -19,6 +19,7 @@
  * * the token is attached here, so no call site passes it.
  */
 
+import { SERVER_URL } from '@shared/server'
 import type { ApiErrorShape } from '@shared/types'
 
 export class ApiError extends Error {
@@ -48,14 +49,10 @@ interface Options {
   anonymous?: boolean
 }
 
-let origin = 'http://127.0.0.1:8000'
+// Trailing slashes would double up in every path below.
+const origin = SERVER_URL.replace(/\/+$/, '')
 let bearer: string | null = null
 let onUnauthorized: (() => void) | null = null
-
-export function setOrigin(url: string): void {
-  // Trailing slashes would double up in every path below.
-  origin = url.replace(/\/+$/, '')
-}
 
 export function getOrigin(): string {
   return origin

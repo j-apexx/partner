@@ -14,7 +14,7 @@ import './index.css'
 import { Dashboard } from './pages/Dashboard'
 import { Session } from './pages/Session'
 import { SignIn } from './pages/SignIn'
-import { Spinner } from './ui'
+import { Spinner, TitleBar } from './ui'
 import type { Account } from '@shared/types'
 
 function MainWindow() {
@@ -31,8 +31,11 @@ function MainWindow() {
 
   if (user === undefined) {
     return (
-      <div className="flex h-full items-center justify-center">
-        <Spinner label="starting up" />
+      <div className="flex h-full flex-col">
+        <TitleBar />
+        <div className="flex flex-1 items-center justify-center">
+          <Spinner label="Starting up" />
+        </div>
       </div>
     )
   }

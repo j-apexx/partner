@@ -43,7 +43,6 @@ interface Persisted {
 }
 
 export const DEFAULT_SETTINGS: ClientSettings = {
-  serverUrl: 'http://127.0.0.1:8000',
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   // Not a bare key: the window is not focused during a meeting -- the meeting app is -- so this
   // is registered globally, and a global binding has to be one nothing else wants.
@@ -66,8 +65,12 @@ export function load(): void {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<Persisted>
     // Merged over the defaults, so a settings file written by an older build is missing keys
     // rather than broken by them.
+    // `serverUrl` is dropped: older builds stored one, and the server is now fixed.
+    const { serverUrl: _dropped, ...stored } = (parsed.settings ?? {}) as Partial<ClientSettings> & {
+      serverUrl?: string
+    }
     state = {
-      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
+      settings: { ...DEFAULT_SETTINGS, ...stored },
       session: parsed.session ?? null,
     }
   } catch {

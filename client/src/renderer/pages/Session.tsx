@@ -24,7 +24,7 @@ import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
 import { StreamSession, type ConnectionState } from '../stream/client'
-import { Banner, Button, Spinner, messageOf } from '../ui'
+import { Banner, Button, Dot, Spinner, messageOf } from '../ui'
 
 interface Notice {
   id: number
@@ -145,33 +145,51 @@ export function Session() {
     await window.ms.session.end()
   }
 
+  const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
+
   return (
     <div className="flex h-full flex-col">
       <header
-        className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2"
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] pl-3 pr-1.5"
         style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}
       >
-        <div className="min-w-0">
-          <p className="truncate text-xs font-semibold text-slate-300">
-            {connection === 'open' ? 'in session' : connection === 'connecting' ? 'connecting' : 'offline'}
-            {capturing ? ` · ${capturing.map(sourceName).join(' + ')}` : ''}
+        <div className="flex min-w-0 items-center gap-2">
+          <Dot tone={tone} />
+          <p className="truncate text-[13px] font-medium text-zinc-200">
+            {connection === 'open' ? 'Live' : connection === 'connecting' ? 'Connecting' : 'Offline'}
+            {capturing ? (
+              <span className="font-normal text-zinc-500"> · {capturing.map(sourceName).join(' + ')}</span>
+            ) : null}
           </p>
         </div>
-        <div className="flex gap-2" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-          <Button variant="primary" onClick={ask} disabled={connection !== 'open'}>
+        <div className="flex items-center gap-1" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+          <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
             Ask
           </Button>
-          <Button variant="danger" onClick={() => void end()}>
+          <Button variant="danger" size="sm" onClick={() => void end()}>
             End
           </Button>
+          <button
+            type="button"
+            title="Minimize"
+            aria-label="Minimize"
+            onClick={() => window.ms.window.minimize()}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+              <path d="M3 8h10" />
+            </svg>
+          </button>
         </div>
       </header>
 
-      <div className="space-y-2 px-3 py-2">
-        <p className="selectable font-mono text-[11px] leading-snug text-slate-500">{status}</p>
+      <div className="space-y-2 px-3 pt-2.5">
+        <p className="selectable truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
+          {status}
+        </p>
         {shortcutFailed ? (
           <Banner kind="warning">
-            {shortcut} is already taken by something else, so the global shortcut is off. The Ask
+            {shortcut} is already taken by another app, so the global shortcut is off. The Ask
             button still works.
           </Banner>
         ) : null}
@@ -183,16 +201,20 @@ export function Session() {
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {answers.length === 0 ? (
-          <p className="px-1 py-6 text-sm text-slate-500">
-            Press <span className="font-mono text-slate-400">{shortcut}</span> when you are asked
-            something, and the answer appears here as it is written.
-          </p>
+          <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+            <kbd className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
+              {shortcut}
+            </kbd>
+            <p className="mt-3 text-sm text-zinc-400">
+              Press when you are asked something. The answer appears here as it is written.
+            </p>
+          </div>
         ) : (
-          <ul className="space-y-4">
-            {answers.map((answer) => (
-              <li key={answer.askId}>
+          <ul className="space-y-3">
+            {answers.map((answer, index) => (
+              <li key={answer.askId} className={index > 0 ? 'opacity-60 transition-opacity hover:opacity-100' : ''}>
                 <AnswerView answer={answer} />
               </li>
             ))}
@@ -206,21 +228,21 @@ export function Session() {
 function AnswerView({ answer }: { answer: Answer }) {
   const note = closingNote(answer)
   return (
-    <article className="selectable rounded border border-slate-800 bg-slate-950/60 p-3">
-      <p className="mb-1 font-mono text-[10px] uppercase tracking-wide text-slate-600">
-        {new Date(answer.at).toLocaleTimeString()}
+    <article className="selectable rounded-xl border border-white/[0.06] bg-zinc-900/70 p-3.5">
+      <p className="mb-2 text-[11px] font-medium text-zinc-500">
+        {new Date(answer.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
       </p>
-      {answer.status === 'thinking' ? <Spinner label="thinking…" /> : null}
+      {answer.status === 'thinking' ? <Spinner label="Thinking…" /> : null}
       {answer.blocks.map((block, index) => (
-        <div key={`${block.stage}-${index}`} className="mb-2 last:mb-0">
-          <p className="font-mono text-[11px] font-semibold text-emerald-500">{block.label}</p>
+        <div key={`${block.stage}-${index}`} className="mb-3 last:mb-0">
+          <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-accent-400">{block.label}</p>
           {/* The pre-answer dimmer than the answer proper: it is scaffolding, true enough to
               say while waiting and abandoned once the real answer lands below it. Dim marks it
               as the thing to read *first* rather than the thing to read. `whitespace-pre-wrap`
               because the server's contract is one speakable sentence per line. */}
           <p
-            className={`whitespace-pre-wrap text-sm leading-relaxed ${
-              block.stage === 'quick' ? 'text-emerald-200/70' : 'text-emerald-100'
+            className={`whitespace-pre-wrap leading-relaxed ${
+              block.stage === 'quick' ? 'text-sm text-zinc-400' : 'text-[15px] text-zinc-100'
             }`}
           >
             {block.text}
@@ -229,7 +251,7 @@ function AnswerView({ answer }: { answer: Answer }) {
       ))}
       {note ? (
         <p
-          className="mt-1 font-mono text-[11px] text-amber-400"
+          className="mt-2 text-[11px] text-amber-400/90"
           title={answer.reason ? REASON_HELP[answer.reason] : undefined}
         >
           {note}

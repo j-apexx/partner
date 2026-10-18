@@ -40,8 +40,8 @@ npm run package      # electron-builder's default target for the host platform
 ```
 
 Or `make run-client` from the repository root, which is the same thing with the dependencies
-checked first. The server URL is typed on the sign-in screen and remembered -- there is no
-`MS_SERVER` here, because this app is installed on a laptop that is not the server's box.
+checked first. The server is fixed at `http://209.209.8.121:8000`; to point the client somewhere
+else, change `SERVER_URL` in `src/shared/server.ts` and rebuild.
 
 ## Shipping it: one portable .exe
 

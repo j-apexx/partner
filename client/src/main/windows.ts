@@ -1,7 +1,8 @@
 /**
  * Two windows, and the handover between them.
  *
- * `main` is an ordinary window showing sign-in or the dashboard. `session` is the overlay: small,
+ * `main` is a frameless window showing sign-in or the dashboard; its title bar is drawn by the
+ * renderer (`TitleBar` in `ui.tsx`), which drives the window through the `ms:window:*` channels. `session` is the overlay: small,
  * frameless, always on top, parked in the corner of the screen next to the meeting app -- because
  * what it shows is something you read *while talking to someone else*, and a normal window
  * disappears behind Teams the moment you click back into it.
@@ -47,7 +48,7 @@ function load(window: BrowserWindow, route: string): void {
 function common() {
   return {
     show: false,
-    backgroundColor: '#0f172a',
+    backgroundColor: '#09090b',
     webPreferences: {
       // `.mjs`, which is what electron-vite emits for an ESM preload and what Electron
       // requires the extension to be before it will load one as a module.
@@ -82,6 +83,7 @@ export function openMain(): BrowserWindow {
     height: 740,
     minWidth: 720,
     minHeight: 560,
+    frame: false,
     title: 'meeting-support',
   })
   externalLinksOutside(main)
@@ -89,6 +91,9 @@ export function openMain(): BrowserWindow {
   main.on('closed', () => {
     main = null
   })
+  const sendMaximized = () => main?.webContents.send('ms:event:maximized', main.isMaximized())
+  main.on('maximize', sendMaximized)
+  main.on('unmaximize', sendMaximized)
   load(main, '/main')
   return main
 }
@@ -110,7 +115,6 @@ export function openSession(): BrowserWindow {
     y: area.y + OVERLAY_MARGIN,
     frame: false,
     // Dragged by its header, which is a `-webkit-app-region: drag` strip in the renderer.
-    titleBarStyle: 'hidden',
     title: 'meeting-support session',
   })
   externalLinksOutside(session)

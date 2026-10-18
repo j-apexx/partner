@@ -45,8 +45,6 @@ export interface SessionsPage {
 
 /** Everything this install remembers between launches. See `src/main/store.ts`. */
 export interface ClientSettings {
-  /** The API origin, e.g. `http://127.0.0.1:8000`. The WebSocket URL is derived from it. */
-  serverUrl: string
   /** Sent with every ask of the next session. Seeded from `DEFAULT_SYSTEM_PROMPT`. */
   systemPrompt: string
   /** An Electron accelerator, registered globally while a session is running. */
@@ -62,7 +60,7 @@ export interface ClientSettings {
 
 /** What the overlay needs to open its socket. Fetched once, by the session window. */
 export interface SessionConfig {
-  /** `ws(s)://host/v1/stream`, derived from `serverUrl`. */
+  /** `ws(s)://host/v1/stream`, derived from `SERVER_URL` in `shared/server.ts`. */
   streamUrl: string
   /** Attributes the meeting to this account; see `Hello.token`. */
   token: string | null

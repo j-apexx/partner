@@ -15,7 +15,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { DEFAULT_SYSTEM_PROMPT } from '@shared/prompt'
 import type { Account, ClientSettings, SessionRow } from '@shared/types'
 
-import { Banner, Button, Field, Spinner, inputStyles, messageOf } from '../ui'
+import { Banner, Button, Card, Dot, Spinner, TitleBar, inputStyles, messageOf } from '../ui'
 
 /** Development affordances are offered only where there is nothing to capture; see below. */
 const DEV = import.meta.env.DEV
@@ -82,113 +82,158 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
 
   if (!settings) {
     return (
-      <div className="flex h-full items-center justify-center">
-        <Spinner label="loading your settings" />
+      <div className="flex h-full flex-col">
+        <TitleBar />
+        <div className="flex flex-1 items-center justify-center">
+          <Spinner label="Loading" />
+        </div>
       </div>
     )
   }
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex items-center justify-between border-b border-slate-800 px-6 py-3">
-        <div>
-          <h1 className="text-sm font-semibold">meeting-support</h1>
-          <p className="font-mono text-xs text-slate-500">
-            {user.email} · {settings.serverUrl}
-          </p>
-        </div>
-        <Button onClick={signOut}>Sign out</Button>
-      </header>
+      <TitleBar>
+        <span className="flex items-center gap-2 rounded-full bg-white/[0.04] py-1 pl-1 pr-3 text-xs text-zinc-300 ring-1 ring-inset ring-white/[0.06]">
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-500/20 text-[10px] font-semibold uppercase text-accent-300">
+            {(user.name || user.email).slice(0, 1)}
+          </span>
+          {user.email}
+        </span>
+        <Button variant="subtle" size="sm" onClick={() => void signOut()}>
+          Sign out
+        </Button>
+      </TitleBar>
 
-      <div className="grid min-h-0 flex-1 grid-cols-5 gap-6 p-6">
+      <div className="grid min-h-0 flex-1 grid-cols-5 gap-5 p-5">
         <section className="col-span-3 flex min-h-0 flex-col">
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-300">Your sessions</h2>
-            <Button onClick={() => void loadSessions()}>Refresh</Button>
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-tight">Sessions</h2>
+              <p className="text-xs text-zinc-500">Your recorded meetings</p>
+            </div>
+            <Button variant="subtle" size="sm" onClick={() => void loadSessions()}>
+              <RefreshIcon />
+              Refresh
+            </Button>
           </div>
 
-          {listError ? <Banner kind="warning">{listError}</Banner> : null}
+          {listError ? (
+            <div className="mb-3">
+              <Banner kind="warning">{listError}</Banner>
+            </div>
+          ) : null}
 
-          <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded border border-slate-800">
+          <Card className="min-h-0 flex-1 overflow-y-auto">
             {sessions === null ? (
-              <p className="p-4">
-                <Spinner label="loading your sessions" />
-              </p>
+              <div className="p-5">
+                <Spinner label="Loading sessions" />
+              </div>
             ) : sessions.length === 0 ? (
-              <p className="p-4 text-sm text-slate-500">
-                Nothing recorded yet. A session shows up here once it has started -- and it is
-                recorded only if the server has a database.
-              </p>
+              <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-white/[0.04] text-zinc-500">
+                  <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                    <path d="M3 7v2M6 4.5v7M9 6v4M12 3.5v9" />
+                  </svg>
+                </div>
+                <p className="text-sm font-medium text-zinc-300">No sessions yet</p>
+                <p className="mt-1 max-w-xs text-xs text-zinc-500">
+                  Start a session and it will show up here.
+                </p>
+              </div>
             ) : (
-              <ul className="divide-y divide-slate-800">
+              <ul className="divide-y divide-white/[0.04] p-1.5">
                 {sessions.map((row) => (
-                  <li key={row.id} className="flex items-center justify-between gap-3 px-4 py-3">
+                  <li
+                    key={row.id}
+                    className="group flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-white/[0.03]"
+                  >
                     <div className="min-w-0">
-                      <p className="truncate text-sm">
-                        {new Date(row.started_at).toLocaleString()}
+                      <p className="flex items-center gap-2 truncate text-sm font-medium text-zinc-200">
+                        {new Date(row.started_at).toLocaleString(undefined, {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
                         {row.live ? (
-                          <span className="ml-2 rounded bg-emerald-900/70 px-1.5 py-0.5 text-xs text-emerald-300">
-                            live
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
+                            <Dot tone="ok" />
+                            Live
                           </span>
                         ) : null}
                       </p>
-                      <p className="font-mono text-xs text-slate-500">
-                        {row.turn_count} turns · {row.asks} asks · {row.connections} connections
+                      <p className="mt-0.5 text-xs text-zinc-500">
+                        {row.turn_count} turns · {row.asks} asks
                       </p>
                     </div>
-                    <Button variant="danger" onClick={() => void remove(row.id)}>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      className="opacity-0 group-hover:opacity-100"
+                      onClick={() => void remove(row.id)}
+                    >
                       Delete
                     </Button>
                   </li>
                 ))}
               </ul>
             )}
-          </div>
+          </Card>
 
           {cursor ? (
-            <div className="mt-2">
-              <Button onClick={() => void loadSessions(cursor)}>Load older</Button>
+            <div className="mt-3 flex justify-center">
+              <Button variant="subtle" size="sm" onClick={() => void loadSessions(cursor)}>
+                Load older
+              </Button>
             </div>
           ) : null}
         </section>
 
         <section className="col-span-2 flex min-h-0 flex-col gap-4">
-          <div className="flex min-h-0 flex-1 flex-col">
-            <Field
-              label="System prompt"
-              hint="Who you are and what role you are going for. Sent with every ask; the server appends its own formatting contract after it."
-            >
-              <textarea
-                className={`${inputStyles} min-h-[220px] flex-1 resize-none font-mono text-xs leading-relaxed`}
-                value={prompt}
-                onChange={(event) => setPrompt(event.target.value)}
-                spellCheck={false}
-              />
-            </Field>
-            <button
-              type="button"
-              className="mt-1 self-start text-xs text-slate-500 underline hover:text-slate-300"
-              onClick={() => setPrompt(DEFAULT_SYSTEM_PROMPT)}
-            >
-              Reset to the default prompt
-            </button>
-          </div>
+          <Card className="flex min-h-0 flex-1 flex-col p-4">
+            <div className="mb-3 flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-[15px] font-semibold tracking-tight">System prompt</h2>
+                <p className="text-xs text-zinc-500">Who you are and the role you are going for</p>
+              </div>
+              <Button variant="subtle" size="sm" onClick={() => setPrompt(DEFAULT_SYSTEM_PROMPT)}>
+                Reset
+              </Button>
+            </div>
+            <textarea
+              className={`${inputStyles} min-h-[180px] flex-1 resize-none text-[13px] leading-relaxed`}
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              spellCheck={false}
+            />
+          </Card>
 
           {DEV ? <DevPanel settings={settings} onChange={setSettings} /> : null}
 
           {error ? <Banner kind="error">{error}</Banner> : null}
 
-          <Button variant="primary" className="py-2.5" onClick={() => void start()} disabled={starting}>
-            {starting ? 'Starting…' : 'Start session'}
-          </Button>
-          <p className="text-xs text-slate-500">
-            Starting closes this window and leaves the answer panel on top of your meeting. Press{' '}
-            <span className="font-mono text-slate-400">{settings.askShortcut}</span> to ask what to
-            say.
-          </p>
+          <div>
+            <Button variant="primary" size="lg" className="w-full" onClick={() => void start()} disabled={starting}>
+              {starting ? 'Starting…' : 'Start session'}
+            </Button>
+            <p className="mt-2 text-center text-xs text-zinc-500">
+              Press{' '}
+              <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                {settings.askShortcut}
+              </kbd>{' '}
+              during the meeting to ask what to say
+            </p>
+          </div>
         </section>
       </div>
     </div>
+  )
+}
+
+function RefreshIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M13 8a5 5 0 1 1-1.46-3.54M13 3v2.5h-2.5" />
+    </svg>
   )
 }
 
@@ -214,8 +259,8 @@ function DevPanel({
   const clear = async () => onChange(await window.ms.settings.save({ wavMic: '', wavSpeaker: '' }))
 
   return (
-    <div className="space-y-2 rounded border border-dashed border-slate-700 p-3">
-      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+    <div className="space-y-2 rounded-xl border border-dashed border-white/10 p-3">
+      <p className="text-xs font-medium text-zinc-500">
         Development: replay WAV files
       </p>
       {(
@@ -225,13 +270,13 @@ function DevPanel({
         ] as const
       ).map(([key, label]) => (
         <div key={key} className="flex items-center gap-2">
-          <Button onClick={() => void pick(key)}>{label}</Button>
-          <span className="truncate font-mono text-xs text-slate-500">
+          <Button size="sm" onClick={() => void pick(key)}>{label}</Button>
+          <span className="truncate font-mono text-xs text-zinc-500">
             {settings[key] || 'device'}
           </span>
         </div>
       ))}
-      <Button onClick={() => void clear()}>Use real devices</Button>
+      <Button size="sm" variant="subtle" onClick={() => void clear()}>Use real devices</Button>
     </div>
   )
 }
