@@ -45,6 +45,9 @@ export function Session() {
   const [captionsOpen, setCaptionsOpen] = useState(false)
   // A question typed at the bottom of the window, sent in place of "What should I say?".
   const [draft, setDraft] = useState('')
+  // The same text, for the ask key's listener, which is registered once and would otherwise
+  // only ever see the box as it was then.
+  const draftRef = useRef('')
 
   const stream = useRef<StreamSession | null>(null)
   const capture = useRef<Capture | null>(null)
@@ -156,22 +159,31 @@ export function Session() {
     }
   }, [notice])
 
-  // `question` is what the candidate typed; absent for the ask key and the Ask button.
-  const ask = useCallback((question?: string) => {
+  const editDraft = (text: string) => {
+    draftRef.current = text
+    setDraft(text)
+  }
+
+  // Every way of asking -- Send, the Ask button, the ask key -- sends what is typed in the box
+  // at the bottom, and "What should I say?" only when the box is empty.
+  const ask = useCallback(() => {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
-    const typed = question?.trim() || undefined
+    const typed = draftRef.current.trim() || undefined
     const askId = stream.current?.ask(typed)
-    if (askId) setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
-    return askId ?? null
+    if (!askId) return
+    setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
+    // Cleared only once it is sent: a refused ask (not connected, or a double press) keeps it.
+    if (typed) {
+      draftRef.current = ''
+      setDraft('')
+    }
   }, [])
 
   const sendDraft = (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft.trim()) return
-    // Kept when the ask was refused (not connected, or a double press), so nothing typed is lost.
-    if (ask(draft)) setDraft('')
+    if (draft.trim()) ask()
   }
 
   // Whether the caption window is open, so the Transcript button can show it.
@@ -182,7 +194,7 @@ export function Session() {
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
-    const offAsk = window.ms.onAsk(() => ask())
+    const offAsk = window.ms.onAsk(ask)
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
     const offShortcut = window.ms.onShortcut((payload) => {
       if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
@@ -239,7 +251,7 @@ export function Session() {
           </p>
         </div>
         <div className="flex items-center gap-1">
-          <Button variant="primary" size="sm" onClick={() => ask()} disabled={connection !== 'open'}>
+          <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
             Ask
           </Button>
           <Button
@@ -304,7 +316,8 @@ export function Session() {
                   {shortcut}
                 </kbd>
                 <p className="mt-3 text-sm text-zinc-400">
-                  Press when you are asked something. The answer appears here as it is written.
+                  Press when you are asked something, or type your own question below. The
+                  answer appears here as it is written.
                 </p>
               </div>
             ) : (
@@ -320,8 +333,8 @@ export function Session() {
         </div>
       </div>
 
-      {/* A question of your own, sent in place of "What should I say?". Hidden with the rest of
-          the window when it is collapsed. */}
+      {/* A question of your own, sent in place of "What should I say?" by Send, the Ask button
+          or the ask key. Hidden with the rest of the window when it is collapsed. */}
       <form
         ref={footer}
         onSubmit={sendDraft}
@@ -331,7 +344,7 @@ export function Session() {
       >
         <input
           value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => editDraft(event.target.value)}
           placeholder="Type a question to ask instead…"
           aria-label="Your question"
           maxLength={2000}
@@ -418,8 +431,14 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
       <p className="mb-2 text-[11px] font-medium text-zinc-500">
         {new Date(answer.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
       </p>
+      {/* What the candidate typed, above what came back for it. Absent for a plain ask. */}
       {answer.question ? (
-        <p className="mb-2 whitespace-pre-wrap text-[13px] italic text-zinc-400">“{answer.question}”</p>
+        <div className="mb-3 rounded-lg border border-accent-500/20 bg-accent-500/10 px-2.5 py-2">
+          <p className="mb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">You asked</p>
+          <p className={`whitespace-pre-wrap text-sm leading-relaxed transition-colors ${mainText}`}>
+            {answer.question}
+          </p>
+        </div>
       ) : null}
       {answer.status === 'thinking' ? <Spinner label="Thinking…" /> : null}
       {answer.blocks.map((block, index) => (
