@@ -39,7 +39,6 @@ export function Session() {
   const [notices, setNotices] = useState<Notice[]>([])
   const [fatal, setFatal] = useState<string | null>(null)
   const [shortcut, setShortcut] = useState<string>('')
-  const [shortcutFailed, setShortcutFailed] = useState(false)
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
@@ -72,6 +71,12 @@ export function Session() {
   }, [collapsed, fitting])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
+    // Warnings are kept off the session page: it is read mid-interview, and a warning there is
+    // a distraction rather than something to act on. They still reach the console.
+    if (level === 'warning') {
+      console.warn(text)
+      return
+    }
     noticeId.current += 1
     const id = noticeId.current
     setNotices((previous) => [...previous.slice(-4), { id, level, text }])
@@ -163,7 +168,10 @@ export function Session() {
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
     const offAsk = window.ms.onAsk(ask)
-    const offShortcut = window.ms.onShortcut((payload) => setShortcutFailed(!payload.registered))
+    // A shortcut another app already holds is logged rather than shown: no warnings on this page.
+    const offShortcut = window.ms.onShortcut((payload) => {
+      if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
+    })
     const onKey = (event: KeyboardEvent) => {
       if (event.key === '?' || (event.key === 'Enter' && (event.metaKey || event.ctrlKey))) {
         event.preventDefault()
@@ -186,10 +194,21 @@ export function Session() {
 
   const dragHandlers = useWindowDrag()
 
+  // Double-clicking the title bar collapses or expands the window, as a title bar does. Placed
+  // on the root rather than the header: a press captures the pointer for dragging, which can
+  // retarget the double-click, so where it landed is worked out from its position instead.
+  const toggleOnTitleBar = (event: React.MouseEvent<HTMLElement>) => {
+    const bar = header.current?.getBoundingClientRect()
+    if (!bar || event.clientY < bar.top || event.clientY > bar.bottom) return
+    const under = document.elementFromPoint(event.clientX, event.clientY)
+    if (under?.closest('button, a, input, textarea, select, kbd')) return
+    setCollapsed((previous) => !previous)
+  }
+
   const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
 
   return (
-    <div className="flex h-full flex-col" {...dragHandlers}>
+    <div className="flex h-full flex-col" {...dragHandlers} onDoubleClick={toggleOnTitleBar}>
       <header
         ref={header}
         className={`flex h-11 shrink-0 items-center justify-between gap-2 pl-3 pr-1.5 ${
@@ -252,12 +271,6 @@ export function Session() {
               <p className="truncate font-mono text-[11px] leading-snug text-zinc-500" title={status}>
                 {status}
               </p>
-            ) : null}
-            {shortcutFailed ? (
-              <Banner kind="warning">
-                {shortcut} is already taken by another app, so the global shortcut is off. The Ask
-                button still works.
-              </Banner>
             ) : null}
             {fatal ? <Banner kind="error">{fatal}</Banner> : null}
             {notices.map((item) => (

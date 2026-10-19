@@ -115,7 +115,7 @@ parked in the corner of the screen next to your meeting.
 The overlay shows the answers and nothing else. No transcript, which is the deliberate
 subtraction: the transcript is for the model, reading it costs the attention that is supposed to
 be on the other person, and it scrolls the answer you are reading aloud off the screen. Asking
-is a **global** shortcut (`Ctrl/Cmd+Shift+Space`), because during the interview the focused
+is a **global** shortcut (`Ctrl+Space`), because during the interview the focused
 window is Teams, not this app.
 
 A session needs an account, and that is new: `POST /v1/auth/signup` creates a `user` account —

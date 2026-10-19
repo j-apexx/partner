@@ -42,11 +42,14 @@ interface Persisted {
   } | null
 }
 
+/** The default an older build saved into every settings file; moved to the new one on load. */
+const OLD_ASK_SHORTCUT = 'CommandOrControl+Shift+Space'
+
 export const DEFAULT_SETTINGS: ClientSettings = {
   profileId: '',
   // Not a bare key: the window is not focused during a meeting -- the meeting app is -- so this
   // is registered globally, and a global binding has to be one nothing else wants.
-  askShortcut: 'CommandOrControl+Shift+Space',
+  askShortcut: 'Control+Space',
   captureMic: true,
   captureSpeaker: true,
   wavMic: '',
@@ -81,6 +84,9 @@ export function load(): void {
       serverUrl?: string
       systemPrompt?: string
     }
+    // The whole settings object is saved, so the old default hotkey sits in every existing
+    // file. It is not a choice anyone made, so it follows the new default.
+    if (stored.askShortcut === OLD_ASK_SHORTCUT) delete stored.askShortcut
     state = {
       settings: { ...DEFAULT_SETTINGS, ...stored },
       session: parsed.session ?? null,
