@@ -61,3 +61,10 @@ describe('answers', () => {
     expect(closingNote(clean)).toBeNull()
   })
 })
+
+describe('a typed question', () => {
+  it('is kept on the answer it opened, and absent for the ask key', () => {
+    expect(openAnswer('ask-q', 1000, 'What about BFD?').question).toBe('What about BFD?')
+    expect(openAnswer('ask-k', 1000)).not.toHaveProperty('question')
+  })
+})

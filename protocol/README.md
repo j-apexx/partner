@@ -47,6 +47,10 @@ works against every server, and the field is used as a fallback whenever the ser
 for that session. If neither end has a transcript the ask is refused, with a `no_transcript`
 warning and the usual single `answer_end`.
 
+`ask` may also carry a `question`: what the candidate typed, sent to the model in place of "What
+should I say?" (at most 2000 characters). Absent or blank means the ask key was pressed. A typed
+question is answered even when there is no transcript yet, since it says what to answer by itself.
+
 Absent `transcript_owner` means `client`, which is what an older server sends. Guessing rather
 than reading it is unsafe in both directions: from the outside, "the server kept nothing" and
 "the server kept it and will use it" look identical.

@@ -138,4 +138,6 @@ class AskRecord:
     transcript: ResolvedTranscript
     ended_at: datetime | None = None
     quick_only: bool = False
+    #: What the candidate typed in place of "What should I say?"; None for the ask key.
+    question: str | None = None
     stages: tuple[StageRecord, ...] = ()

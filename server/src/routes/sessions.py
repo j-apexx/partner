@@ -269,6 +269,7 @@ def ask_json(row: AskRow) -> dict:
     return {
         "id": str(row.id),
         "client_ask_id": row.client_ask_id,
+        "question": row.question,
         "transcript": row.transcript,
         "transcript_source": row.transcript_source,
         "transcript_turns": row.transcript_turns,

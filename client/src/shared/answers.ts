@@ -45,14 +45,16 @@ export interface Answer {
   /** From `answer_end`: `stop`, `length`, `empty`, `superseded`, `timeout`, ... */
   reason?: string
   quickOnly?: boolean
+  /** What the candidate typed in place of "What should I say?"; absent for the ask key. */
+  question?: string
 }
 
 /**
  * Opened on the keypress rather than on `answer_start`, so the press is visible immediately
  * instead of after a round trip -- the same reason `request_ask` opens it locally in the CLI.
  */
-export function openAnswer(askId: string, at: number = Date.now()): Answer {
-  return { askId, at, blocks: [], status: 'thinking' }
+export function openAnswer(askId: string, at: number = Date.now(), question?: string): Answer {
+  return { askId, at, blocks: [], status: 'thinking', ...(question ? { question } : {}) }
 }
 
 /** Append a delta in arrival order. Never a rewrite, and never a reordering of the stages. */

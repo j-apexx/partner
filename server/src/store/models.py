@@ -492,6 +492,8 @@ class Ask(Base):
     #: The client's prompt -- who the candidate is. The *composed* system prompt lives on the
     #: stage, because the two stages compose different ones from this same text.
     role_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    #: What the candidate typed in place of "What should I say?". Null for the ask key.
+    question: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: The rendered, trimmed transcript exactly as sent to the answer proper.
     #:
     #: Not redundant with the turn range, and not optional. The README justifies the old

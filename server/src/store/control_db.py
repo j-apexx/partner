@@ -642,6 +642,7 @@ def _ask_row(ask: Ask) -> AskRow:
     return AskRow(
         id=ask.id,
         client_ask_id=ask.client_ask_id,
+        question=ask.question,
         transcript=ask.transcript,
         transcript_source=ask.transcript_source,
         transcript_turns=ask.transcript_turns,

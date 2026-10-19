@@ -8,7 +8,9 @@ import httpx
 import pytest
 
 from answers import (
+    ASK_SUFFIX,
     TRANSCRIPT_OMITTED_MARKER,
+    TRANSCRIPT_PREAMBLE,
     AnswerError,
     OpenAICompatibleAnswerEngine,
     QuickVerdict,
@@ -19,6 +21,7 @@ from answers import (
     parse_sse_delta,
     recent_transcript,
     take_quick_verdict,
+    user_turn,
 )
 from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, LlmSettings
 from contracts import ANSWER_BRIEF, NOTES_HEADING, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
@@ -144,6 +147,25 @@ def test_a_blank_contract_leaves_the_role_prompt_alone(contract):
     trailing blank lines go too: the engine sends this as the system message verbatim.
     """
     assert compose_system_prompt("who I am", contract, brief="") == "who I am"
+
+
+# ---------------------------------------------------------------- the user turn
+
+
+def test_the_ask_key_ends_the_user_turn_with_the_default_question():
+    assert user_turn("They: why us?") == TRANSCRIPT_PREAMBLE + "They: why us?" + ASK_SUFFIX
+
+
+def test_a_typed_question_replaces_the_default_one():
+    turn = user_turn("They: why us?", "  How do I answer about salary?  ")
+    assert turn.endswith(
+        "They: why us?\n\nMy question, typed just now: How do I answer about salary?"
+    )
+    assert ASK_SUFFIX not in turn
+
+
+def test_a_blank_typed_question_is_the_ask_key():
+    assert user_turn("They: why us?", "  ") == user_turn("They: why us?")
 
 
 # ---------------------------------------------------------------- the verdict line

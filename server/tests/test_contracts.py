@@ -166,3 +166,12 @@ def test_the_quick_contract_forbids_promising_what_comes_next():
     edit is most likely to drop.
     """
     assert "no promise about what comes next" in QUICK_OUTPUT_CONTRACT
+
+
+@pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
+def test_both_stages_answer_a_typed_question(contract):
+    """The session window sends what the candidate typed in place of "What should I say?"."""
+    assert "What should I say?" in contract
+    from answers import TYPED_QUESTION_LABEL
+
+    assert TYPED_QUESTION_LABEL in contract.replace("\n", " ")

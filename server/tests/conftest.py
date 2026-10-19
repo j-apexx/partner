@@ -205,16 +205,19 @@ class FakeAnswerEngine:
         self.stall = stall
         self.finish_reason = finish_reason
         self.calls: list[tuple[str, str]] = []
+        #: The typed question each call carried, in step with `calls`; None for the ask key.
+        self.questions: list[str | None] = []
         #: True once a stream was entered and torn down without reaching its end, which is
         #: exactly what cancelling an abandoned stage does. The only way a test can tell that
         #: the provider's response was actually closed rather than quietly read to completion.
         self.aborted = False
 
-    def stream(self, *, system_prompt: str, transcript: str, outcome=None):
+    def stream(self, *, system_prompt: str, transcript: str, question=None, outcome=None):
         # A plain def returning an async generator, matching the Protocol. Recording here
         # rather than inside the generator means a test can assert on the prompt without
         # having to consume the stream first.
         self.calls.append((system_prompt, transcript))
+        self.questions.append(question)
 
         async def gen():
             finished = False

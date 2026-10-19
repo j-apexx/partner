@@ -123,6 +123,12 @@ finished answering. It is often not the last line: the end of it may be a captio
 written, cut off mid-word, or the last lines may be the interviewer describing their team or me
 already partway into my answer. Then answer that open question, or carry on my answer to it.
 
+Unless I typed my own. My message ends with "What should I say?", which means the above, or with
+"My question, typed just now:" and a question I typed myself mid-interview. A typed question
+overrides the transcript: answer exactly what I typed, and nothing else -- even when the
+transcript shows a different open question. It may be the interviewer's question that the
+captions missed, or something I want to say; use the transcript only as context for it.
+
 Never answer with a question. No clarifying question back, no request to repeat, no "do you
 mean", no asking what they would like to hear -- even when the question is cut off, unclear or
 not in the transcript yet. Take the most likely reading of what they are asking, from the
@@ -273,6 +279,12 @@ Which question. Answer the interviewer's most recent question or request that I 
 finished answering. It is often not the last line: the end of it may be a caption still being
 written, cut off mid-word, or the last lines may be the interviewer describing their team or me
 already partway into my answer. Then start on that open question, or carry on my answer to it.
+
+Unless I typed my own. My message ends with "What should I say?", which means the above, or with
+"My question, typed just now:" and a question I typed myself mid-interview. A typed question
+overrides the transcript: answer exactly what I typed, and nothing else -- even when the
+transcript shows a different open question. It may be the interviewer's question that the
+captions missed, or something I want to say; use the transcript only as context for it.
 
 If the question was cut off, or you cannot tell exactly what is being asked, write MORE -- you
 cannot have finished answering a question you could not read -- and still do not ask. Take the

@@ -9,8 +9,9 @@
  * When it is wanted, the Transcript button opens it in a window of its own (`Captions.tsx`).
  *
  * What is on screen, top to bottom: a header (Live, then Ask, Transcript, collapse and
- * the X that ends the session), a status line while connecting, and the answers -- newest
- * first, because the one you are reading is the one that just arrived.
+ * the X that ends the session), a status line while connecting, the answers -- newest
+ * first, because the one you are reading is the one that just arrived -- and at the bottom a
+ * field for typing a question of your own, sent in place of "What should I say?".
  *
  * Each answer is laid out as the CLI lays it out: the pre-answer labelled and dimmer, the answer
  * proper labelled below it, and a closing note when there is something to say -- a truncation,
@@ -42,11 +43,14 @@ export function Session() {
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
+  // A question typed at the bottom of the window, sent in place of "What should I say?".
+  const [draft, setDraft] = useState('')
 
   const stream = useRef<StreamSession | null>(null)
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
+  const footer = useRef<HTMLFormElement | null>(null)
   const content = useRef<HTMLDivElement | null>(null)
 
   // Only while the session is first opening -- through the first answer -- the window is as tall
@@ -62,7 +66,8 @@ export function Session() {
     if (!fitting || collapsed || !content.current) return
     const fit = () => {
       const top = header.current?.offsetHeight ?? 0
-      window.ms.window.fitHeight(top + (content.current?.offsetHeight ?? 0))
+      const bottom = footer.current?.offsetHeight ?? 0
+      window.ms.window.fitHeight(top + (content.current?.offsetHeight ?? 0) + bottom)
     }
     fit()
     const observer = new ResizeObserver(fit)
@@ -151,13 +156,23 @@ export function Session() {
     }
   }, [notice])
 
-  const ask = useCallback(() => {
+  // `question` is what the candidate typed; absent for the ask key and the Ask button.
+  const ask = useCallback((question?: string) => {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
-    const askId = stream.current?.ask()
-    if (askId) setAnswers((previous) => [openAnswer(askId), ...previous])
+    const typed = question?.trim() || undefined
+    const askId = stream.current?.ask(typed)
+    if (askId) setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
+    return askId ?? null
   }, [])
+
+  const sendDraft = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!draft.trim()) return
+    // Kept when the ask was refused (not connected, or a double press), so nothing typed is lost.
+    if (ask(draft)) setDraft('')
+  }
 
   // Whether the caption window is open, so the Transcript button can show it.
   useEffect(() => {
@@ -167,12 +182,14 @@ export function Session() {
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
-    const offAsk = window.ms.onAsk(ask)
+    const offAsk = window.ms.onAsk(() => ask())
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
     const offShortcut = window.ms.onShortcut((payload) => {
       if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
     })
     const onKey = (event: KeyboardEvent) => {
+      // Typing a question: "?" is part of it, and Enter sends it through the form instead.
+      if ((event.target as HTMLElement | null)?.closest('input, textarea')) return
       if (event.key === '?' || (event.key === 'Enter' && (event.metaKey || event.ctrlKey))) {
         event.preventDefault()
         ask()
@@ -222,7 +239,7 @@ export function Session() {
           </p>
         </div>
         <div className="flex items-center gap-1">
-          <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
+          <Button variant="primary" size="sm" onClick={() => ask()} disabled={connection !== 'open'}>
             Ask
           </Button>
           <Button
@@ -302,6 +319,28 @@ export function Session() {
           </div>
         </div>
       </div>
+
+      {/* A question of your own, sent in place of "What should I say?". Hidden with the rest of
+          the window when it is collapsed. */}
+      <form
+        ref={footer}
+        onSubmit={sendDraft}
+        className={`flex shrink-0 items-center gap-1.5 border-t border-white/[0.06] px-2.5 py-2 ${
+          collapsed ? 'hidden' : ''
+        }`}
+      >
+        <input
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder="Type a question to ask instead…"
+          aria-label="Your question"
+          maxLength={2000}
+          className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
+        />
+        <Button type="submit" variant="primary" size="sm" disabled={connection !== 'open' || !draft.trim()}>
+          Send
+        </Button>
+      </form>
     </div>
   )
 }
@@ -379,6 +418,9 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
       <p className="mb-2 text-[11px] font-medium text-zinc-500">
         {new Date(answer.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
       </p>
+      {answer.question ? (
+        <p className="mb-2 whitespace-pre-wrap text-[13px] italic text-zinc-400">“{answer.question}”</p>
+      ) : null}
       {answer.status === 'thinking' ? <Spinner label="Thinking…" /> : null}
       {answer.blocks.map((block, index) => (
         <div key={`${block.stage}-${index}`} className="mb-3 last:mb-0">

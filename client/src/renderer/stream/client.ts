@@ -212,8 +212,12 @@ export class StreamSession {
   /**
    * "What should I say?" -- returns the `ask_id` the answer will arrive under, or null when
    * there was nothing to ask about or the press was a double-tap.
+   *
+   * `question` is what the candidate typed, sent in place of "What should I say?". It needs no
+   * transcript: it says what to answer by itself.
    */
-  ask(): string | null {
+  ask(question?: string): string | null {
+    const typed = question?.trim() ?? ''
     const now = performance.now()
     if (now - this.askedAt < ASK_DEBOUNCE_MS) return null
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
@@ -221,7 +225,7 @@ export class StreamSession {
       return null
     }
     const transcript = this.transcript.render()
-    if (!transcript) {
+    if (!transcript && !typed) {
       this.events.notice('warning', 'nothing has been transcribed yet')
       return null
     }
@@ -232,6 +236,7 @@ export class StreamSession {
       type: 'ask',
       ask_id: askId,
       system_prompt: this.config.systemPrompt,
+      ...(typed ? { question: typed } : {}),
       // Omitted when the server has its own: it saves twelve kilobytes per keypress, and more
       // importantly the answer is then written from the transcript that survived the last
       // reconnect rather than from this one.

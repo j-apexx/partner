@@ -256,6 +256,8 @@ class AskRow:
     end_reason: str
     quick_only: bool
     stages: tuple[StageRow, ...]
+    #: What the candidate typed in place of "What should I say?"; None for the ask key.
+    question: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

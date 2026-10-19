@@ -74,7 +74,10 @@ class Ask(TypedDict):
     sending twelve kilobytes on every keypress.
 
     When neither end has a transcript the ask is refused, with a ``no_transcript`` warning and
-    the one ``answer_end`` every ask gets.
+    the one ``answer_end`` every ask gets -- unless the ask carries a ``question``.
+
+    ``question`` is what the candidate typed, sent to the model in place of "What should I
+    say?". Absent or blank means the ask key was pressed. At most 2000 characters.
     """
 
     type: Literal["ask"]
@@ -82,6 +85,7 @@ class Ask(TypedDict):
     ask_id: str
     system_prompt: str
     transcript: NotRequired[str]
+    question: NotRequired[str]
 
 
 class Bye(TypedDict):

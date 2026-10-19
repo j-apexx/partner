@@ -54,6 +54,7 @@ from datetime import UTC, datetime
 import numpy as np
 
 from answers import (
+    MAX_QUESTION_CHARS,
     AnswerEngine,
     AnswerError,
     compose_system_prompt,
@@ -544,6 +545,16 @@ class Session:
         # gate: without it a buggy client's empty ask would fire two provider requests at
         # nothing and show the candidate a confident hallucination mid-interview.
         fallback = transcript if isinstance(transcript, str) and transcript.strip() else None
+        # A question the candidate typed, sent in place of "What should I say?". Optional;
+        # blank means the ask key was pressed.
+        question = msg.get("question")
+        if question is not None and not isinstance(question, str):
+            self._reject(ask_id, "bad_ask", "question must be a string")
+            return
+        question = (question or "").strip() or None
+        if question is not None and len(question) > MAX_QUESTION_CHARS:
+            self._reject(ask_id, "bad_ask", f"question is longer than {MAX_QUESTION_CHARS} chars")
+            return
         # The answer configuration, as of now, for this ask and no other. Taken here rather
         # than inside `_run_ask` because the two decisions below -- is this ask too big, and is
         # there an engine at all -- are already part of answering it, and a snapshot taken
@@ -573,7 +584,8 @@ class Session:
             return
 
         self._ask = asyncio.create_task(
-            self._run_ask(ask_id, prompt, fallback, run), name=f"ask-{ask_id[:8]}"
+            self._run_ask(ask_id, prompt, fallback, run, question=question),
+            name=f"ask-{ask_id[:8]}",
         )
 
     # ------------------------------------------------------------------ outbound
@@ -1198,7 +1210,13 @@ class Session:
         return ResolvedTranscript(text="", source="empty")
 
     async def _run_ask(
-        self, ask_id: str, system_prompt: str, fallback: str | None, run: LlmRuntime
+        self,
+        ask_id: str,
+        system_prompt: str,
+        fallback: str | None,
+        run: LlmRuntime,
+        *,
+        question: str | None = None,
     ) -> None:
         """Answer one ask in one or two stages, and end it exactly once whatever happens.
 
@@ -1243,7 +1261,9 @@ class Session:
         # need. Bounded and non-raising, so a slow or dead store costs a fraction of a second
         # and falls back rather than failing the ask.
         resolved = await self._resolve_transcript(fallback)
-        if not resolved.usable:
+        # A typed question can be answered before anything is transcribed -- it says what to
+        # answer by itself. The ask key cannot: it means "answer what was just said".
+        if not resolved.usable and question is None:
             # Neither the server nor the client has anything to answer from. This is the gate
             # that replaces on_ask's old transcript check -- answering here would mean two
             # provider requests against an empty conversation.
@@ -1266,12 +1286,16 @@ class Session:
             # Spawned before anything else is built: every millisecond spent before this line
             # is one the candidate spends in silence.
             quick.task = asyncio.create_task(
-                self._run_quick(ask_id, system_prompt, transcript, quick, started, run),
+                self._run_quick(
+                    ask_id, system_prompt, transcript, quick, started, run, question=question
+                ),
                 name=f"quick-{ask_id[:8]}",
             )
             self._quick = quick.task
         primary.task = asyncio.create_task(
-            self._run_primary(ask_id, system_prompt, transcript, primary, show, run),
+            self._run_primary(
+                ask_id, system_prompt, transcript, primary, show, run, question=question
+            ),
             name=f"primary-{ask_id[:8]}",
         )
         self._primary = primary.task
@@ -1333,7 +1357,16 @@ class Session:
             # out the candidate pressed the key again because the first answer was no use.
             # Synchronous by necessity -- awaiting anything while cancelled raises again.
             self._record_ask(
-                ask_id, system_prompt, resolved, asked_at, "superseded", False, quick, primary, run
+                ask_id,
+                system_prompt,
+                resolved,
+                asked_at,
+                "superseded",
+                False,
+                quick,
+                primary,
+                run,
+                question=question,
             )
             raise
         except Exception:  # pragma: no cover - both children swallow their own failures
@@ -1363,7 +1396,16 @@ class Session:
             end["quick_only"] = True
         await self._send_async(end)
         self._record_ask(
-            ask_id, system_prompt, resolved, asked_at, reason, quick_only, quick, primary, run
+            ask_id,
+            system_prompt,
+            resolved,
+            asked_at,
+            reason,
+            quick_only,
+            quick,
+            primary,
+            run,
+            question=question,
         )
 
     def _record_ask(
@@ -1377,6 +1419,8 @@ class Session:
         quick: _QuickStage,
         primary: _PrimaryStage,
         run: LlmRuntime,
+        *,
+        question: str | None = None,
     ) -> None:
         """Hand a finished ask to persistence. Synchronous and fire-and-forget.
 
@@ -1447,6 +1491,7 @@ class Session:
                 AskRecord(
                     ask_id=ask_id,
                     role_prompt=system_prompt,
+                    question=question,
                     started_at=asked_at,
                     ended_at=datetime.now(UTC),
                     end_reason=reason,
@@ -1581,6 +1626,8 @@ class Session:
         primary: _PrimaryStage,
         show: asyncio.Event,
         run: LlmRuntime,
+        *,
+        question: str | None = None,
     ) -> None:
         """Stream the answer proper into ``primary``, and tell nobody about it.
 
@@ -1629,7 +1676,7 @@ class Session:
         try:
             async with asyncio.timeout(run.settings.answer_total_timeout_s):
                 async for piece in engine.stream(
-                    system_prompt=prompt, transcript=transcript, outcome=outcome
+                    system_prompt=prompt, transcript=transcript, question=question, outcome=outcome
                 ):
                     if primary.first_token_at is None:
                         # One branch per stage, on the first piece only. This is the number
@@ -1715,6 +1762,8 @@ class Session:
         quick: _QuickStage,
         started: asyncio.Event,
         run: LlmRuntime,
+        *,
+        question: str | None = None,
     ) -> None:
         """Stream the pre-answer: the bridge the candidate starts speaking on.
 
@@ -1798,7 +1847,7 @@ class Session:
         try:
             async with asyncio.timeout(run.settings.answer_quick_total_timeout_s):
                 async for piece in engine.stream(
-                    system_prompt=prompt, transcript=recent, outcome=outcome
+                    system_prompt=prompt, transcript=recent, question=question, outcome=outcome
                 ):
                     take(piece)
                     if "\n" in piece or time.monotonic() - last_flush >= flush_every:

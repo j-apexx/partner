@@ -287,6 +287,7 @@ class Database:
                 connection_id=connection_id,
                 client_ask_id=record.ask_id,
                 role_prompt=record.role_prompt,
+                question=record.question,
                 transcript=resolved.text,
                 transcript_source=resolved.source,
                 transcript_turns=resolved.turns,

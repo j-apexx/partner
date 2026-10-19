@@ -56,7 +56,29 @@ def _is_quota(detail: str) -> bool:
 #: and how to shape it lives in the output contract (see compose_system_prompt below).
 TRANSCRIPT_PREAMBLE = 'Interview transcript so far. "You" is me; "They" is the interviewer.\n\n'
 
+#: What the user turn ends with when the candidate pressed the ask key: answer the
+#: interviewer's open question. A question the candidate typed replaces it (see `user_turn`).
 ASK_SUFFIX = "\n\nWhat should I say?"
+
+#: Introduces a typed question in the user turn; the output contracts refer to it by these words.
+TYPED_QUESTION_LABEL = "My question, typed just now:"
+
+#: Longest question a candidate may type. Generous for a sentence or two, and small enough
+#: that it can never crowd the transcript out of the request.
+MAX_QUESTION_CHARS = 2000
+
+
+def user_turn(transcript: str, question: str | None = None) -> str:
+    """The user message: the transcript, then what is being asked of it.
+
+    Usually that is ASK_SUFFIX. A question the candidate typed goes there instead, under
+    TYPED_QUESTION_LABEL, which the output contracts name. The label is not decoration: sent bare
+    at the end of a long transcript, a typed question was answered or ignored at random --
+    measured against both stages -- because it reads like one more line of the conversation.
+    """
+    question = (question or "").strip()
+    suffix = f"\n\n{TYPED_QUESTION_LABEL} {question}" if question else ASK_SUFFIX
+    return TRANSCRIPT_PREAMBLE + transcript + suffix
 
 
 def compose_system_prompt(role_prompt: str, contract: str, *, brief: str) -> str:
@@ -238,8 +260,15 @@ class AnswerEngine(Protocol):
     #: return an iterator instead of simply being a generator.
     #: ``outcome``, when given, is filled in with the provider's ``finish_reason`` so the
     #: caller can tell a complete answer from one truncated by the token cap.
+    #: ``question`` is what the candidate typed, sent in place of "What should I say?"; None
+    #: or blank means the ask key was pressed. See `user_turn`.
     def stream(
-        self, *, system_prompt: str, transcript: str, outcome: dict | None = None
+        self,
+        *,
+        system_prompt: str,
+        transcript: str,
+        question: str | None = None,
+        outcome: dict | None = None,
     ) -> AsyncIterator[str]: ...
 
     #: Async, unlike Transcriber.shutdown and CaptionEngine.shutdown, because closing an
@@ -365,12 +394,12 @@ class OpenAICompatibleAnswerEngine:
                 )
             return self._http
 
-    def _body(self, system_prompt: str, transcript: str) -> dict:
+    def _body(self, system_prompt: str, transcript: str, question: str | None = None) -> dict:
         body = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": TRANSCRIPT_PREAMBLE + transcript + ASK_SUFFIX},
+                {"role": "user", "content": user_turn(transcript, question)},
             ],
             "stream": True,
             "temperature": self._temperature,
@@ -395,9 +424,14 @@ class OpenAICompatibleAnswerEngine:
         }
 
     async def stream(
-        self, *, system_prompt: str, transcript: str, outcome: dict | None = None
+        self,
+        *,
+        system_prompt: str,
+        transcript: str,
+        question: str | None = None,
+        outcome: dict | None = None,
     ) -> AsyncIterator[str]:
-        body = self._body(system_prompt, transcript)
+        body = self._body(system_prompt, transcript, question)
         client = await self._client()
 
         emitted = False

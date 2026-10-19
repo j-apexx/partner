@@ -1935,3 +1935,69 @@ def test_healthz_reports_the_stores_when_they_are_configured():
         assert body["database"] == "ok"
         assert body["transcript_store"] == "ok"
         assert body["recording"] == "ok"
+
+
+# ---------------------------------------------------------------- typed questions
+
+
+def ask_typed(ws, question, *, transcript="They: tell me about VPCs") -> None:
+    message = {"type": "ask", "ask_id": "a1", "system_prompt": "help me", "question": question}
+    if transcript is not None:
+        message["transcript"] = transcript
+    ws.send_json(message)
+
+
+def test_a_typed_question_reaches_both_stages():
+    """Typed in the session window, it replaces "What should I say?" for both requests."""
+    quick = FakeAnswerEngine(["bridge"])
+    primary = FakeAnswerEngine(["answer"], first_delay=0.05)
+    with make_client(answer_engine=primary, quick_answer_engine=quick) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_typed(ws, "  How would you size the spines?  ")
+            drain_staged_answer(ws)
+    assert quick.questions == primary.questions == ["How would you size the spines?"]
+
+
+def test_the_ask_key_sends_no_question():
+    engine = FakeAnswerEngine(["ok"])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_typed(ws, "   ")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.questions == [None]
+
+
+def test_a_typed_question_needs_no_transcript():
+    """It says what to answer by itself, so it works before anything has been said."""
+    engine = FakeAnswerEngine(["ok"])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_typed(ws, "What is my notice period answer?", transcript=None)
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert engine.questions == ["What is my notice period answer?"]
+
+
+@pytest.mark.parametrize("question", [7, "x" * 2001])
+def test_a_bad_typed_question_is_refused(question):
+    engine = FakeAnswerEngine(["ok"])
+    with make_client(answer_engine=engine) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_typed(ws, question)
+            assert next_of(ws, "warning")["code"] == "bad_ask"
+            assert next_of(ws, "answer_end")["reason"] == "error"
+    assert engine.calls == []
+
+
+def test_a_typed_question_is_recorded():
+    engine = FakeAnswerEngine(pieces=["the answer"])
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "a question")])
+    with make_client(answer_engine=engine, persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_typed(ws, "What about BFD timers?")
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert persistence.recorder.asks[0].question == "What about BFD timers?"
