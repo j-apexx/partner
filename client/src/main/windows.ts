@@ -27,9 +27,9 @@ import { BrowserWindow, screen, shell } from 'electron'
  */
 const here = dirname(fileURLToPath(import.meta.url))
 
-/** Where the overlay sits. Its height follows its content -- see `fitSessionHeight`. */
+/** Where the overlay sits, and its size when it opens. Longer answers scroll inside it. */
 const OVERLAY_WIDTH = 460
-const OVERLAY_START_HEIGHT = 160
+const OVERLAY_START_HEIGHT = 400
 const OVERLAY_MARGIN = 24
 /** The header alone: what is left when the overlay is collapsed. Matches `h-11` in Session.tsx. */
 const OVERLAY_HEADER_HEIGHT = 44
@@ -40,8 +40,8 @@ const OVERLAY_HEADER_HEIGHT = 44
  *
  * Only macOS also blurs what is behind the window. Windows' blur (`backgroundMaterial:
  * 'acrylic'`) was tried and dropped: Windows paints the newly exposed edge white on every
- * resize before the page redraws, and this window resizes itself each time an answer grows. A
- * plain transparent window shows nothing there instead. Linux has no blur material either, and
+ * resize before the page redraws, and this window resizes whenever it is collapsed, opened or
+ * dragged taller. A plain transparent window shows nothing there instead. Linux has no blur material either, and
  * its transparency needs a compositor.
  */
 function glass() {
@@ -60,12 +60,8 @@ let main: BrowserWindow | null = null
 let session: BrowserWindow | null = null
 let captions: BrowserWindow | null = null
 
-/**
- * The overlay's sizing state. Its height follows its content until you resize it yourself;
- * from then on your height is kept, and longer answers scroll. Collapsing shrinks it to the
- * header and remembers the height to come back to.
- */
-const overlay = { userSized: false, collapsed: false, expandedHeight: 0 }
+/** Collapsing shrinks the overlay to its header and remembers the height to come back to. */
+const overlay = { collapsed: false, expandedHeight: 0 }
 
 function load(window: BrowserWindow, route: string): void {
   // electron-vite sets this in dev; a packaged build has files on disk and no server.
@@ -154,13 +150,7 @@ export function openSession(): BrowserWindow {
   // `floating` rather than plain `true`: it has to stay above a maximised meeting window, and
   // the higher levels ("screen-saver") also sit above OS dialogs, which is not ours to do.
   session.setAlwaysOnTop(true, 'floating')
-  overlay.userSized = false
   overlay.collapsed = false
-  // `will-resize` fires only for a resize the user makes (by dragging an edge), never for our
-  // own `setBounds`. A width-only drag keeps the auto-fit: the text just reflows.
-  session.on('will-resize', (_event, next) => {
-    if (session && next.height !== session.getBounds().height) overlay.userSized = true
-  })
   session.once('ready-to-show', () => session?.show())
   session.on('closed', () => {
     session = null
@@ -169,17 +159,6 @@ export function openSession(): BrowserWindow {
   })
   load(session, '/session')
   return session
-}
-
-/**
- * Size the overlay to what it shows: the renderer measures its content and asks for that height.
- * Capped at the bottom of the screen the window is on, past which the answers scroll. The top
- * edge stays put, so the header does not move under the cursor.
- */
-export function fitSessionHeight(height: number): void {
-  const window = sessionWindow()
-  if (!window || !Number.isFinite(height) || overlay.collapsed || overlay.userSized) return
-  setSessionHeight(window, height)
 }
 
 /**
@@ -239,7 +218,7 @@ function setSessionHeight(window: BrowserWindow, height: number): void {
   const max = Math.max(OVERLAY_HEADER_HEIGHT, area.y + area.height - bounds.y - OVERLAY_MARGIN)
   const next = Math.min(max, Math.max(OVERLAY_HEADER_HEIGHT, Math.ceil(height)))
   if (next !== bounds.height) window.setBounds({ ...bounds, height: next })
-  // An answer can grow the window mid-drag; the drag must not put the old height back.
+  // A collapse mid-drag must not have the drag put the old height back.
   if (dragFrom) dragFrom.window.height = next
 }
 

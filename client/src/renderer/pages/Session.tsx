@@ -53,30 +53,10 @@ export function Session() {
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
-  const footer = useRef<HTMLFormElement | null>(null)
-  const content = useRef<HTMLDivElement | null>(null)
-
-  // Only while the session is first opening -- through the first answer -- the window is as tall
-  // as what it shows: the header plus the content's natural height. After that it keeps its
-  // height, so later answers scroll inside it instead of resizing the window under the user.
-  const [fitting, setFitting] = useState(true)
 
   useLayoutEffect(() => {
     window.ms.window.setCollapsed(collapsed)
   }, [collapsed])
-
-  useLayoutEffect(() => {
-    if (!fitting || collapsed || !content.current) return
-    const fit = () => {
-      const top = header.current?.offsetHeight ?? 0
-      const bottom = footer.current?.offsetHeight ?? 0
-      window.ms.window.fitHeight(top + (content.current?.offsetHeight ?? 0) + bottom)
-    }
-    fit()
-    const observer = new ResizeObserver(fit)
-    observer.observe(content.current)
-    return () => observer.disconnect()
-  }, [collapsed, fitting])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
     // Warnings are kept off the session page: it is read mid-interview, and a warning there is
@@ -124,9 +104,6 @@ export function Session() {
               answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer,
             ),
           )
-          // The first answer is in: one last fit to its final size (next frame, once it has
-          // rendered), then the window holds its height.
-          requestAnimationFrame(() => requestAnimationFrame(() => setFitting(false)))
         },
         transcript: (kind, source, text, start, end) =>
           window.ms.captions.push({ kind, source, text, start, end }),
@@ -292,7 +269,7 @@ export function Session() {
       {/* Kept mounted while collapsed (just hidden), so the answers and their scroll position
           are still there when it opens again. */}
       <div className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
-        <div ref={content}>
+        <div>
           <div className="space-y-2 px-3 pt-2.5">
             {/* Only while there is something to say -- connecting, reconnecting, the model
                 loading. Once connected the header's "Live" says it. */}
@@ -336,7 +313,6 @@ export function Session() {
       {/* A question of your own, sent in place of "What should I say?" by Send, the Ask button
           or the ask key. Hidden with the rest of the window when it is collapsed. */}
       <form
-        ref={footer}
         onSubmit={sendDraft}
         className={`flex shrink-0 items-center gap-1.5 border-t border-white/[0.06] px-2.5 py-2 ${
           collapsed ? 'hidden' : ''

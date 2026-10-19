@@ -31,7 +31,6 @@ import * as captions from './captions'
 import {
   broadcast,
   captionsWindow,
-  fitSessionHeight,
   setSessionCollapsed,
   sessionDragEnd,
   sessionDragMove,
@@ -139,10 +138,6 @@ function register(): void {
   handle('ms:captions:snapshot', () => captions.snapshot())
   handle('ms:captions:isOpen', () => captionsWindow() !== null)
 
-  // The overlay asks for the height its content needs (and only the overlay is resized).
-  ipcMain.on('ms:window:fitHeight', (event, height: unknown) => {
-    if (sender(event) === sessionWindow() && typeof height === 'number') fitSessionHeight(height)
-  })
   ipcMain.on('ms:window:dragStart', (event) => {
     if (sender(event) === sessionWindow()) sessionDragStart()
   })
