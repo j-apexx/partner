@@ -20,7 +20,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
   const [health, setHealth] = useState<Health | null>(null)
-  const [healthError, setHealthError] = useState<string | null>(null)
+  // Only for the status line: a failed health check gets no banner.
+  const [healthFailed, setHealthFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -30,11 +31,11 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
       (next) => {
         if (!cancelled) {
           setHealth(next)
-          setHealthError(null)
+          setHealthFailed(false)
         }
       },
-      (cause) => {
-        if (!cancelled) setHealthError(messageOf(cause))
+      () => {
+        if (!cancelled) setHealthFailed(true)
       },
     )
     return () => {
@@ -141,7 +142,6 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
           </div>
 
           {error ? <Banner kind="error">{error}</Banner> : null}
-          {healthError ? <Banner kind="warning">{healthError}</Banner> : null}
           {!signupOffered ? (
             <Banner kind="info">
               Sign-ups are closed. Ask an administrator to create an account for you.
@@ -154,12 +154,12 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
           </Button>
 
           <p className="flex items-center justify-center gap-2 text-xs text-zinc-500">
-            <Dot tone={health ? (health.status === 'ok' ? 'ok' : 'busy') : healthError ? 'off' : 'busy'} />
+            <Dot tone={health ? (health.status === 'ok' ? 'ok' : 'busy') : healthFailed ? 'off' : 'busy'} />
             {health
               ? health.status === 'ok'
                 ? 'Server ready'
                 : 'Server is loading the model'
-              : healthError
+              : healthFailed
                 ? 'Server unreachable'
                 : 'Connecting…'}
           </p>

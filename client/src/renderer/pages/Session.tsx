@@ -6,9 +6,9 @@
  * that is supposed to be on the other person, and the thing you actually need -- the answer --
  * scrolls away underneath it. It is still accumulated (see `shared/transcript.ts`), because an
  * ask against a server with no transcript store has to carry one.
- * When it is wanted, the Transcript button opens it in a window of its own (`Captions.tsx`).
+ * When it is wanted, the Caption button opens it in a window of its own (`Captions.tsx`).
  *
- * What is on screen, top to bottom: a header (Live, then Ask, Transcript, collapse and
+ * What is on screen, top to bottom: a header (Live, then Ask, Caption, collapse and
  * the X that ends the session), a status line while connecting, the answers -- newest
  * first, because the one you are reading is the one that just arrived -- and at the bottom a
  * field for typing a question of your own, sent in place of "What should I say?".
@@ -163,7 +163,7 @@ export function Session() {
     if (draft.trim()) ask()
   }
 
-  // Whether the caption window is open, so the Transcript button can show it.
+  // Whether the caption window is open, so the Caption button can show it.
   useEffect(() => {
     void window.ms.captions.isOpen().then(setCaptionsOpen, () => undefined)
     return window.ms.captions.onOpen(setCaptionsOpen)
@@ -234,11 +234,11 @@ export function Session() {
           <Button
             variant={captionsOpen ? 'ghost' : 'subtle'}
             size="sm"
-            title={captionsOpen ? 'Close the live transcript' : 'Show the live transcript'}
+            title={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
             aria-pressed={captionsOpen}
             onClick={() => window.ms.captions.toggle()}
           >
-            Transcript
+            Caption
           </Button>
           <button
             type="button"
@@ -269,7 +269,8 @@ export function Session() {
       {/* Kept mounted while collapsed (just hidden), so the answers and their scroll position
           are still there when it opens again. */}
       <div className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
-        <div>
+        {/* At least as tall as the scroll area, so the empty state can sit in its middle. */}
+        <div className="flex min-h-full flex-col">
           <div className="space-y-2 px-3 pt-2.5">
             {/* Only while there is something to say -- connecting, reconnecting, the model
                 loading. Once connected the header's "Live" says it. */}
@@ -286,9 +287,9 @@ export function Session() {
             ))}
           </div>
 
-          <div className="px-3 py-3">
+          <div className="flex flex-1 flex-col px-3 py-3">
             {answers.length === 0 ? (
-              <div className="flex flex-col items-center justify-center px-6 py-4 text-center">
+              <div className="flex flex-1 flex-col items-center justify-center px-6 py-4 text-center">
                 <kbd className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
                   {shortcut}
                 </kbd>

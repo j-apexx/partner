@@ -264,7 +264,16 @@ function WindowButton({
   )
 }
 
-/** `Error` -> something to show. Keeps the server's message when there is one. */
+/**
+ * `Error` -> something to show. Keeps the server's message when there is one.
+ *
+ * Empty -- so no banner -- when the server could not be reached at all: that is not shown
+ * anywhere in the app. Matched on the message, because an error crossing the context bridge
+ * keeps only its message, not its `code` (see `api` in `src/main/api.ts`).
+ */
 export function messageOf(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause)
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return message.startsWith(UNREACHABLE) ? '' : message
 }
+
+const UNREACHABLE = 'could not reach '

@@ -1,5 +1,5 @@
 /**
- * The live transcript, in its own window: what both sides said, as it is said.
+ * The caption window: the live transcript, what both sides said, as it is said.
  *
  * Kept out of the session window on purpose (see the note at the top of `Session.tsx`): it is
  * there when you want to check what was asked, and closed otherwise. The lines arrive from the
@@ -136,7 +136,7 @@ export function Captions() {
         className="flex h-9 shrink-0 select-none items-center justify-between border-b border-white/[0.06] pl-3"
         style={drag}
       >
-        <span className="text-[12px] font-medium text-zinc-300">Transcript</span>
+        <span className="text-[12px] font-medium text-zinc-300">Caption</span>
         <div className="flex h-full items-center" style={noDrag}>
           <span className="mr-1 w-7 text-center font-mono text-[11px] text-zinc-500">{fontSize}</span>
           <HeaderButton label="Smaller text" onClick={() => resize(-FONT_STEP)} disabled={fontSize <= FONT_MIN}>

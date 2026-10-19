@@ -240,7 +240,7 @@ export function toggleCaptions(): void {
     x: area.x + Math.round((area.width - width) / 2),
     y: area.y + area.height - CAPTIONS_HEIGHT - OVERLAY_MARGIN,
     frame: false,
-    title: 'meeting-support transcript',
+    title: 'meeting-support caption',
   })
   externalLinksOutside(captions)
   captions.setAlwaysOnTop(true, 'floating')
