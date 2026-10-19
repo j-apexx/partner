@@ -73,8 +73,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     void loadProfiles()
   }, [loadSessions, loadProfiles])
 
-  // Asked for when the editor opens rather than once at mount: the first profile may start from
-  // the prompt an older build saved, and every one after it from the default.
+  // Asked for when the editor opens, so a new profile always starts from the current default.
   const newProfile = useCallback(async () => {
     setStarter(await window.ms.profiles.starter().catch(() => ''))
     setEditing({ profile: null })

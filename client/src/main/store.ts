@@ -57,23 +57,9 @@ export const DEFAULT_SETTINGS: ClientSettings = {
 let file = ''
 let state: Persisted = { settings: { ...DEFAULT_SETTINGS }, session: null }
 let warnedAboutPlaintext = false
-/** The prompt an older build stored, if there was one. See `load`. */
-let legacy: string | null = null
-
-/** The text a new profile starts from: an older build's saved prompt until a profile exists, else the default. */
+/** The text a new profile starts from. */
 export function starterPrompt(): string {
-  return legacy ?? DEFAULT_SYSTEM_PROMPT
-}
-
-/**
- * Stop offering the old single prompt. Called once the account has a profile: the old text has
- * either become that profile or been passed over, and offering it again would seed every new
- * profile with a copy of a prompt the server has since taken over.
- */
-export function forgetLegacyPrompt(): void {
-  if (legacy === null) return
-  legacy = null
-  save()
+  return DEFAULT_SYSTEM_PROMPT
 }
 
 export function load(): void {
@@ -84,17 +70,17 @@ export function load(): void {
     // Merged over the defaults, so a settings file written by an older build is missing keys
     // rather than broken by them.
     // `serverUrl` is dropped: older builds stored one, and the server is now fixed.
-    // `systemPrompt` is moved aside: older builds kept one prompt here, which profiles have
-    // replaced. It is offered as the text of the first profile, so nobody loses theirs.
+    // `systemPrompt` is dropped too: older builds kept one prompt here, which profiles have
+    // replaced. It used to seed the first profile, but it carried the answering rules the
+    // server now owns, so a new profile starts from the default instead.
     const {
       serverUrl: _dropped,
-      systemPrompt,
+      systemPrompt: _legacyPrompt,
       ...stored
     } = (parsed.settings ?? {}) as Partial<ClientSettings> & {
       serverUrl?: string
       systemPrompt?: string
     }
-    legacy = typeof systemPrompt === 'string' && systemPrompt.trim() ? systemPrompt : null
     state = {
       settings: { ...DEFAULT_SETTINGS, ...stored },
       session: parsed.session ?? null,
@@ -109,10 +95,7 @@ export function load(): void {
 function save(): void {
   const temp = `${file}.tmp`
   mkdirSync(dirname(file), { recursive: true })
-  // The legacy prompt is written back until it is no longer needed, or a save before the
-  // first profile exists would throw it away.
-  const written = legacy ? { ...state, settings: { ...state.settings, systemPrompt: legacy } } : state
-  writeFileSync(temp, JSON.stringify(written, null, 2), { mode: 0o600 })
+  writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 })
   // Rename, so a crash mid-write cannot leave a truncated file that logs somebody out.
   renameSync(temp, file)
 }
