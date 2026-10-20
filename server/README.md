@@ -97,6 +97,7 @@ current one running and the dashboard shows why.
 | `MS_TRANSCRIPT_READ_TIMEOUT_S` | `0.5` | hard bound on resolving a transcript; falls back to the client's |
 | `MS_TRANSCRIPT_FLUSH_TURNS`| `20`    | snapshot cadence, so a `SIGKILL` costs seconds not a meeting   |
 | `MS_PERSIST_DISCARDED`     | `true`  | record echo-suppressed, filtered and dropped utterances        |
+| `MS_CLOSE_STALE_ON_STARTUP`| `true`  | at startup, end sessions a stopped or killed server left open (as of their last activity, Redis lines copied over first); turn off when several servers share one database |
 | `MS_LLM_CONFIG_RELOAD_INTERVAL_S` | `60` | how often the stored answer configuration is re-read; 0 reads it once at startup |
 | `MS_AUTH_TOKEN_TTL_S`      | `43200` | how long a login token lasts; 12 hours is a working day        |
 | `MS_DASHBOARD_DIR`         | unset   | `dashboard/dist` after `npm run build`; serves the admin console from `/` |

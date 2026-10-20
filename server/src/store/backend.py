@@ -147,9 +147,45 @@ class StorePersistence:
                 self._status["database"] = "unavailable"
                 self._control = NullControlStore(STORE_UNAVAILABLE)
 
+        await self._close_stale()
         self._queue.start()
         self._tasks.append(asyncio.create_task(self._probe_loop(), name="persist-probe"))
         self._tasks.append(asyncio.create_task(self._flush_loop(), name="persist-flush"))
+
+    async def _close_stale(self) -> None:
+        """Close what a previous process left open. See `close_stale_on_startup`.
+
+        Before this process accepts a connection, so nothing it closes can be one of its own.
+        Each meeting's transcript lines still in Redis go to Postgres first: a server stopped
+        mid-close never took its final snapshot. Bounded, and never raises -- this is tidying,
+        and must not keep a server from starting.
+        """
+        db = self._db
+        if db is None or not self._settings.close_stale_on_startup:
+            return
+        try:
+            async with asyncio.timeout(STALE_CLOSE_TIMEOUT_S):
+                open_now = await db.open_connections()
+                if not open_now:
+                    return
+                if self._store is not None:
+                    # The newest connection of each meeting owns its unflushed turns.
+                    newest: dict[uuid.UUID, uuid.UUID] = {}
+                    for meeting_id, connection_id in open_now:
+                        newest.setdefault(meeting_id, connection_id)
+                    for meeting_id, connection_id in newest.items():
+                        cursor = await self._store.flushed_through(meeting_id)
+                        pending = await self._store.read_after(meeting_id, after_turn_no=cursor)
+                        if pending:
+                            highest = await db.flush_turns(
+                                meeting_id=meeting_id, connection_id=connection_id, turns=pending
+                            )
+                            if highest:
+                                await self._store.mark_flushed(meeting_id, highest)
+                closed = await db.close_stale_connections(reason="server_restart")
+            logger.info("closed %d connection(s) a previous server process left open", closed)
+        except Exception:
+            logger.exception("could not close the connections a previous process left open")
 
     async def _check_revision(self, db: Database, engine: AsyncEngine) -> None:
         """Refuse to write against a schema the models do not match.
@@ -377,6 +413,10 @@ def _same_screen(a: str, b: str) -> bool:
         and matcher.quick_ratio() >= SAME_SCREEN_RATIO
         and matcher.ratio() >= SAME_SCREEN_RATIO
     )
+
+
+#: The startup tidy-up's whole budget. A handful of queries, normally milliseconds.
+STALE_CLOSE_TIMEOUT_S = 10.0
 
 
 class StoreRecorder:

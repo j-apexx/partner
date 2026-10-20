@@ -193,6 +193,67 @@ class Database:
                 update(Meeting).where(Meeting.id == meeting_id).values(ended_at=now)
             )
 
+    # ------------------------------------------------------------------ stale connections
+
+    async def open_connections(self) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """``(meeting_id, connection_id)`` of every connection with no end recorded, newest
+        connection of each meeting first."""
+        async with self._session() as session:
+            rows = await session.execute(
+                select(Connection.meeting_id, Connection.id)
+                .where(Connection.ended_at.is_(None))
+                .order_by(Connection.meeting_id, Connection.seq.desc())
+            )
+            return [(row[0], row[1]) for row in rows]
+
+    async def close_stale_connections(self, *, reason: str) -> int:
+        """End every connection with no end recorded, and its meeting. Returns how many.
+
+        Only for connections no process is serving -- at startup, before this one accepts any.
+        Each ends at its last sign of life rather than now: the latest of its start, its last
+        transcript turn and its last answer. A meeting's end moves forward to its latest
+        connection's, the same way `close_connection` moves it.
+        """
+        last_turn = (
+            select(func.max(TranscriptTurn.at))
+            .where(TranscriptTurn.connection_id == Connection.id)
+            .scalar_subquery()
+        )
+        last_ask = (
+            select(func.max(Ask.ended_at))
+            .where(Ask.connection_id == Connection.id)
+            .scalar_subquery()
+        )
+        async with self._session() as session, session.begin():
+            closed = (
+                await session.execute(
+                    update(Connection)
+                    .where(Connection.ended_at.is_(None))
+                    .values(
+                        ended_at=func.greatest(
+                            Connection.started_at,
+                            func.coalesce(last_turn, Connection.started_at),
+                            func.coalesce(last_ask, Connection.started_at),
+                        ),
+                        close_reason=reason,
+                    )
+                    .returning(Connection.meeting_id, Connection.ended_at)
+                )
+            ).all()
+            ends: dict[uuid.UUID, datetime] = {}
+            for meeting_id, ended_at in closed:
+                ends[meeting_id] = max(ended_at, ends.get(meeting_id, ended_at))
+            for meeting_id, ended_at in ends.items():
+                await session.execute(
+                    update(Meeting)
+                    .where(
+                        Meeting.id == meeting_id,
+                        (Meeting.ended_at.is_(None)) | (Meeting.ended_at < ended_at),
+                    )
+                    .values(ended_at=ended_at)
+                )
+        return len(closed)
+
     # ------------------------------------------------------------------ the snapshot
 
     async def flush_turns(

@@ -83,15 +83,21 @@ def _alembic(*args: str) -> subprocess.CompletedProcess:
 
 
 def settings(**overrides) -> Settings:
+    values = {
+        "redis_prefix": f"mstest{uuid.uuid4().hex[:8]}",
+        # Off unless a test is about it: every test shares this database, and a startup sweep
+        # would close another test's connection while it is still being used.
+        "close_stale_on_startup": False,
+        **overrides,
+    }
     return Settings(
         _env_file=None,
         database_url=DATABASE_URL,
         redis_url=REDIS_URL,
-        redis_prefix=f"mstest{uuid.uuid4().hex[:8]}",
         caption_engine="off",
         answer_provider="off",
         answer_quick_provider="off",
-        **overrides,
+        **values,
     )
 
 
@@ -707,6 +713,85 @@ async def test_a_screen_reading_is_stored_in_order_and_survives_a_reconnect():
         assert [turn.text for turn in shown] == ["Have a look.", "Sure."]
     finally:
         await persistence.shutdown()
+
+
+async def _connection_row(engine, sid):
+    async with engine.connect() as c:
+        return (
+            await c.execute(
+                sql(
+                    "SELECT c.ended_at, c.close_reason, m.ended_at AS meeting_ended "
+                    "FROM connections c JOIN meetings m ON m.id = c.meeting_id "
+                    "WHERE m.id = :m"
+                ),
+                {"m": meeting_id_for(sid)},
+            )
+        ).one()
+
+
+async def test_a_restart_closes_what_the_last_process_left_open():
+    """A server stopped while it was still finishing a session never recorded its end, so the
+    session showed as live for good. The next start closes it, as of its last activity, after
+    copying over the transcript lines that were still only in Redis."""
+    first = settings()
+    dead = StorePersistence(first)
+    await dead.start()
+    sid = session_id()
+    spoke = datetime(2026, 10, 20, 9, 30, tzinfo=UTC)
+    try:
+        recorder = await dead.open_session(session_id=sid, sources=[0, 1])
+        await recorder.prime()
+        await recorder.append_screen("def bfs(graph):\n    pass", at=spoke)
+        # No close: the process died here, with that line only in Redis.
+    finally:
+        await dead.shutdown()
+
+    restarted = StorePersistence(
+        settings(redis_prefix=first.redis_prefix, close_stale_on_startup=True)
+    )
+    await restarted.start()
+    engine = create_engine(first)
+    try:
+        row = await _connection_row(engine, sid)
+        assert row.close_reason == "server_restart"
+        assert row.ended_at == spoke  # its last sign of life, not the restart
+        assert row.meeting_ended == spoke
+        async with engine.connect() as c:
+            texts = (
+                (
+                    await c.execute(
+                        sql("SELECT text FROM transcript_turns WHERE meeting_id = :m"),
+                        {"m": meeting_id_for(sid)},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert texts == ["def bfs(graph):\n    pass"]
+    finally:
+        await engine.dispose()
+        await restarted.shutdown()
+
+
+async def test_the_restart_sweep_can_be_turned_off():
+    config = settings()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    sid = session_id()
+    try:
+        recorder = await persistence.open_session(session_id=sid, sources=[0])
+        await recorder.prime()
+    finally:
+        await persistence.shutdown()
+    again = StorePersistence(settings(redis_prefix=config.redis_prefix))
+    await again.start()
+    engine = create_engine(config)
+    try:
+        row = await _connection_row(engine, sid)
+        assert row.ended_at is None and row.meeting_ended is None
+    finally:
+        await engine.dispose()
+        await again.shutdown()
 
 
 async def test_a_failing_snapshot_is_reported_until_one_succeeds():

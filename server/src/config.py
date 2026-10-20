@@ -761,6 +761,13 @@ class Settings(BaseSettings):
     #: turns are lost anyway, which is the exact failure the incremental flush prevents.
     persist_close_timeout_s: float = 5.0
 
+    #: At startup, close the connections a previous process left open. A server stopped or
+    #: killed in the seconds it spends finishing a session never records its end, and the
+    #: session then shows as live for good. With this on, each one is closed as of its last
+    #: activity, with any transcript lines still in Redis copied over first. Turn it off when
+    #: several servers share one database: a connection open on another is not stale.
+    close_stale_on_startup: bool = True
+
     #: Writes queued for the background writer before the oldest is dropped. Nothing on the
     #: audio or answer path may block on a database, so every write from those paths is a
     #: put_nowait and this is the overflow bound -- the same policy, and the same reasoning, as
