@@ -23,6 +23,14 @@ import { SessionView, formatDate } from './SessionView'
 /** Development affordances are offered only where there is nothing to capture; see below. */
 const DEV = import.meta.env.DEV
 
+/**
+ * Gaps between the re-reads after a session ends. The server usually finishes it within five
+ * seconds; the tail covers a long last utterance still being transcribed.
+ */
+const SETTLE_POLL_MS = [1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000]
+/** And no longer than this: a session the server never finished (it was restarted) stays live. */
+const SETTLE_POLL_LIMIT_MS = 30_000
+
 /** What the profile editor is open on: a profile, a new one, or nothing. */
 type Editing = { profile: Profile | null } | null
 
@@ -72,6 +80,41 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     void loadSessions()
     void loadProfiles()
   }, [loadSessions, loadProfiles])
+
+  // Bumped when the session that just ended has been finished by the server, so an open
+  // `SessionView` reads it again.
+  const [revision, setRevision] = useState(0)
+
+  // Back from a session: the server is still finishing it for a few seconds -- transcribing the
+  // last words, saving the transcript, recording the end -- and the list read above caught it
+  // halfway. So read the first page again until that session shows as ended, then once more
+  // for anything open. Merged in, so pages loaded with "Load more" are kept.
+  useEffect(() => {
+    let stopped = false
+    void (async () => {
+      const sessionId = await window.ms.session.justEnded().catch(() => null)
+      if (!sessionId) return
+      const started = Date.now()
+      for (const wait of SETTLE_POLL_MS) {
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        if (stopped) return
+        const page = await window.ms.sessions.list(null).catch(() => null)
+        if (stopped) return
+        if (!page) continue
+        setSessions((previous) => {
+          const fresh = new Set(page.sessions.map((row) => row.id))
+          return [...page.sessions, ...(previous ?? []).filter((row) => !fresh.has(row.id))]
+        })
+        const row = page.sessions.find((candidate) => candidate.client_session_id === sessionId)
+        if (row && !row.live) break
+        if (Date.now() - started > SETTLE_POLL_LIMIT_MS) break
+      }
+      if (!stopped) setRevision((value) => value + 1)
+    })()
+    return () => {
+      stopped = true
+    }
+  }, [])
 
   // Asked for when the editor opens, so a new profile always starts from the current default.
   const newProfile = useCallback(async () => {
@@ -174,6 +217,7 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
             <SessionView
               key={openSession}
               id={openSession}
+              revision={revision}
               onBack={() => setOpenSession(null)}
               onDelete={(id) => void removeSession(id)}
             />

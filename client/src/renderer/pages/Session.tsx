@@ -57,6 +57,7 @@ export function Session() {
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
+  const scroller = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     void window.ms.settings.get().then((settings) => setHiddenFromSharing(settings.hideFromSharing))
@@ -69,6 +70,14 @@ export function Session() {
   useLayoutEffect(() => {
     window.ms.window.setCollapsed(collapsed)
   }, [collapsed])
+
+  // A new answer goes in at the top, so the list scrolls up to it -- smoothly, so it reads as
+  // the list moving rather than the page jumping. Keyed on the newest answer, not on every
+  // streamed word, so reading an older answer is not interrupted while this one is written.
+  const newest = answers[0]?.askId
+  useEffect(() => {
+    if (newest) scroller.current?.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [newest])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
     // Warnings are kept off the session page: it is read mid-interview, and a warning there is
@@ -266,8 +275,8 @@ export function Session() {
           <IconButton
             label={
               hiddenFromSharing
-                ? 'Session and caption windows hidden from screen sharing. Click to show them'
-                : 'Session and caption windows visible in screen sharing. Click to hide them'
+                ? 'Session and caption windows hidden from screen sharing and the taskbar. Click to show them'
+                : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them'
             }
             pressed={hiddenFromSharing}
             onClick={toggleHiddenFromSharing}
@@ -292,7 +301,7 @@ export function Session() {
 
       {/* Kept mounted while collapsed (just hidden), so the answers and their scroll position
           are still there when it opens again. */}
-      <div className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
+      <div ref={scroller} className={`min-h-0 flex-1 overflow-y-auto ${collapsed ? 'hidden' : ''}`}>
         {/* At least as tall as the scroll area, so the empty state can sit in its middle. */}
         <div className="flex min-h-full flex-col">
           <div className="space-y-2 px-3 pt-2.5">
@@ -361,7 +370,8 @@ export function Session() {
 
 /**
  * One toolbar button: an icon, with its name as the tooltip and the accessible label. `pressed`
- * marks a switch that is on; `primary` is the one action the window is for.
+ * marks a switch that is on; `primary` is the one action the window is for, marked by its
+ * colour alone.
  */
 function IconButton({
   label,
@@ -382,7 +392,7 @@ function IconButton({
 }) {
   const colours =
     tone === 'primary'
-      ? 'bg-accent-500 text-white hover:bg-accent-400'
+      ? 'text-accent-400 hover:bg-white/[0.08] hover:text-accent-300'
       : tone === 'danger'
         ? 'text-zinc-500 hover:bg-red-500 hover:text-white'
         : pressed

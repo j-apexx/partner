@@ -46,6 +46,13 @@ import {
 
 /** What `startSession` minted, or null between sessions. */
 let current: { sessionId: string; systemPrompt: string; profileId: string | null } | null = null
+/**
+ * The session that has just ended, for the main window it hands over to. The server takes a few
+ * seconds after that to finish it -- the last audio transcribed, the transcript saved, the end
+ * recorded -- so a list read the moment the window opens is out of date, and the window keeps
+ * re-reading until it is not. Read once.
+ */
+let justEnded: string | null = null
 
 // ---------------------------------------------------------------- IPC plumbing
 //
@@ -214,9 +221,16 @@ function register(): void {
   })
 
   handle('ms:session:end', () => {
+    justEnded = current?.sessionId ?? null
     current = null
     globalShortcut.unregisterAll()
     toMain()
+  })
+
+  handle('ms:session:justEnded', () => {
+    const sessionId = justEnded
+    justEnded = null
+    return sessionId
   })
 
   handle('ms:session:config', (): SessionConfig => {

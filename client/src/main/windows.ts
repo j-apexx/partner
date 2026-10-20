@@ -96,7 +96,7 @@ let captureHolds = 0
 /**
  * The toolbar's switch: keep the session and caption windows out of every capture -- the
  * meeting app's screen share and recordings included -- not just out of this app's own
- * screenshots. Those two only: the main window is not touched by it.
+ * screenshots, and off the Windows taskbar. Those two only: the main window is not touched by it.
  */
 let hideFromSharing = false
 
@@ -152,6 +152,10 @@ function applyCaptureState(window?: BrowserWindow): void {
     if (!each || each.isDestroyed()) continue
     const followsSwitch = each === session || each === captions
     each.setContentProtection(captureHolds > 0 || (followsSwitch && hideFromSharing))
+    // The switch also takes them off the taskbar, where their icon would give the app away to
+    // anyone watching a full-screen share. Not for a screenshot: that is a fraction of a second,
+    // and the taskbar redrawing would be seen. Windows only -- macOS has no per-window Dock icon.
+    if (followsSwitch && process.platform === 'win32') each.setSkipTaskbar(hideFromSharing)
   }
 }
 

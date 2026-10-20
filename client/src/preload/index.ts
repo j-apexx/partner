@@ -115,6 +115,8 @@ const bridge = {
     start: (options: StartSessionOptions) => invoke<void>('ms:session:start', options),
     end: () => invoke<void>('ms:session:end'),
     config: () => invoke<SessionConfig>('ms:session:config'),
+    /** The `session_id` of the session that just ended, once, so the main window can wait for it. */
+    justEnded: () => invoke<string | null>('ms:session:justEnded'),
   },
 
   /** The live transcript, shown in its own window. */

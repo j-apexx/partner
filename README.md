@@ -396,8 +396,8 @@ screenshots at all. On Windows 10 2004+ and macOS the client's own windows are l
 screenshot, so the overlay never covers the screen it is about. They are hidden from capture
 only for the instant the screenshot is taken. The rest of the time a screen share or recording
 shows them like any other window, unless you turn on the monitor button in the session
-toolbar. That keeps the session and caption windows out of screen shares and recordings until
-you turn it off again; the main window is always shown. The setting is remembered for the next
+toolbar. That keeps the session and caption windows out of screen shares and recordings, and on
+Windows off the taskbar, until you turn it off again; the main window is always shown. The setting is remembered for the next
 session.
 
 ### Configuring it

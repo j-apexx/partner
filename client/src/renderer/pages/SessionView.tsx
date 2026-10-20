@@ -23,10 +23,13 @@ export function SessionView({
   id,
   onBack,
   onDelete,
+  revision = 0,
 }: {
   id: string
   onBack: () => void
   onDelete: (id: string) => void
+  /** Changes when this session may have changed on the server, to read it again. */
+  revision?: number
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -44,7 +47,7 @@ export function SessionView({
 
   useEffect(() => {
     void load()
-  }, [load])
+  }, [load, revision])
 
   // Back on Escape, the way the editor closes.
   useEffect(() => {
@@ -144,7 +147,7 @@ export function SessionView({
         ) : tab === 'profile' ? (
           <ProfileTab profile={detail.session.profile} />
         ) : (
-          <TranscriptTab id={id} live={detail.session.live} />
+          <TranscriptTab id={id} live={detail.session.live} revision={revision} />
         )}
       </Card>
     </div>
@@ -193,7 +196,7 @@ function blocksOf(turns: TranscriptTurn[]): Block[] {
   return blocks
 }
 
-function TranscriptTab({ id, live }: { id: string; live: boolean }) {
+function TranscriptTab({ id, live, revision }: { id: string; live: boolean; revision: number }) {
   const [turns, setTurns] = useState<TranscriptTurn[] | null>(null)
   const [next, setNext] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -215,7 +218,7 @@ function TranscriptTab({ id, live }: { id: string; live: boolean }) {
 
   useEffect(() => {
     void load(null)
-  }, [load])
+  }, [load, revision])
 
   if (error) {
     return (
