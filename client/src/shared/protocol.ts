@@ -86,11 +86,27 @@ export interface Ask {
   system_prompt: string
   /** Only sent when the server does not own the transcript; see `Ready.transcript_owner`. */
   transcript?: string
+  /** What the candidate typed, in place of "What should I say?". */
+  question?: string
+  /** A `screen` message with a screenshot for this ask follows. See `Ready.screen`. */
+  screen?: boolean
+}
+
+/**
+ * The screenshot for an ask that said one was coming. Sent after the ask, so taking it never
+ * delays the pre-answer. No `image` means none could be taken, and the server stops waiting.
+ */
+export interface Screen {
+  type: 'screen'
+  ask_id: string
+  /** A base64 JPEG or PNG data URL. */
+  image?: string
 }
 
 export type ClientMessage =
   | Hello
   | Ask
+  | Screen
   | { type: 'flush'; source?: number | null }
   | { type: 'source_restart'; source: number; reason?: string }
   | { type: 'bye' }
@@ -109,6 +125,8 @@ export interface Ready {
   captions?: string | null
   answers?: string | null
   answers_quick?: string | null
+  /** The screen-analysis engine, or null: then no screenshot is sent with an ask. */
+  screen?: string | null
   transcript_owner?: 'server' | 'client'
 }
 

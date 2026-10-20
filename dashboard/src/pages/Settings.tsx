@@ -111,10 +111,11 @@ function Engines({ snapshot }: { snapshot: ConfigSnapshot }) {
 function groupOf(name: string): string {
   if (name.startsWith('answer_quick_')) return 'Pre-answer stage'
   if (name.startsWith('answer_')) return 'Answer stage'
+  if (name.startsWith('screen_')) return 'Screen analysis'
   return 'Shared'
 }
 
-const GROUP_ORDER = ['Answer stage', 'Pre-answer stage', 'Shared']
+const GROUP_ORDER = ['Answer stage', 'Pre-answer stage', 'Screen analysis', 'Shared']
 
 function SettingsForm({ snapshot }: { snapshot: ConfigSnapshot }) {
   const patch = usePatchConfig()

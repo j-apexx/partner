@@ -24,6 +24,8 @@ import {
   encodeAudioFrame,
   parseServerMessage,
   type AnswerStage,
+  type Ask,
+  type Screen,
   type ServerMessage,
   type Source,
 } from '@shared/protocol'
@@ -55,6 +57,14 @@ export interface StreamEvents {
   transcript(kind: 'final' | 'partial', source: number, text: string, start: number, end: number): void
 }
 
+export interface StreamOptions {
+  /**
+   * Takes the screenshot an ask is sent with, as a data URL, or null when it cannot. Without it
+   * no screenshot is ever sent.
+   */
+  captureScreen?: () => Promise<string | null>
+}
+
 interface QueuedFrame {
   source: number
   index: number
@@ -68,6 +78,8 @@ export class StreamSession {
   private sampleIndex = new Map<number, number>()
   private transcript = new TranscriptBuffer()
   private serverOwnsTranscript = false
+  /** Whether the server reads a screenshot with each ask (`ready.screen`). */
+  private serverReadsScreen = false
   private askId: string | null = null
   private askedAt = 0
   private closing = false
@@ -77,6 +89,7 @@ export class StreamSession {
   constructor(
     private readonly config: SessionConfig,
     private readonly events: StreamEvents,
+    private readonly options: StreamOptions = {},
   ) {}
 
   // ---------------------------------------------------------------- connection
@@ -232,7 +245,8 @@ export class StreamSession {
     this.askedAt = now
     const askId = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
     this.askId = askId
-    this.sendJson({
+    const capture = this.serverReadsScreen ? this.options.captureScreen : undefined
+    const message: Ask = {
       type: 'ask',
       ask_id: askId,
       system_prompt: this.config.systemPrompt,
@@ -241,8 +255,27 @@ export class StreamSession {
       // importantly the answer is then written from the transcript that survived the last
       // reconnect rather than from this one.
       ...(this.serverOwnsTranscript ? {} : { transcript }),
-    })
+      ...(capture ? { screen: true } : {}),
+    }
+    this.sendJson(message)
+    if (capture) this.sendScreen(askId, capture)
     return askId
+  }
+
+  /**
+   * Take the screenshot and send it after the ask. Never awaited by `ask`: the ask is already on
+   * the wire, so the pre-answer starts while this is being taken and uploaded, and only the full
+   * answer waits for it on the server.
+   */
+  private sendScreen(askId: string, capture: () => Promise<string | null>): void {
+    capture()
+      .catch(() => null)
+      .then((image) => {
+        // A newer ask, or one that has already ended, has no use for it.
+        if (this.askId !== askId) return
+        const message: Screen = { type: 'screen', ask_id: askId, ...(image ? { image } : {}) }
+        this.sendJson(message)
+      })
   }
 
   /** Flush the in-flight utterance, say goodbye, and let the server close the socket. */
@@ -281,6 +314,7 @@ export class StreamSession {
     switch (message.type) {
       case 'ready': {
         this.serverOwnsTranscript = message.transcript_owner === 'server'
+        this.serverReadsScreen = Boolean(message.screen)
         // Cleared rather than set: the session window's header already says "Live".
         this.events.status('')
         // The server's setup is for debugging, not for the session window.
@@ -290,6 +324,7 @@ export class StreamSession {
             `, captions=${message.captions ?? 'off'}` +
             `, answers=${message.answers ?? 'off'}` +
             `, quick=${message.answers_quick ?? 'off'}` +
+            `, screen=${message.screen ?? 'off'}` +
             `, transcript=${this.serverOwnsTranscript ? 'server' : 'client'}`,
         )
         if (!message.answers) {

@@ -327,3 +327,79 @@ async def test_key_health_and_counts_come_off_the_snapshot():
     # Fingerprints, never the keys themselves.
     assert "k1" not in str(run.key_health())
     await h.shutdown()
+
+
+# ---------------------------------------------------------------- the screen engine
+
+
+def build_screen(settings: LlmSettings, pools) -> FakeEngine | None:
+    if settings.screen_provider == "off" or not settings.provider_api_keys(
+        settings.screen_provider
+    ):
+        return None
+    return FakeEngine(settings, pools, "screen")
+
+
+def screen_holder(**overrides) -> LlmRuntimeHolder:
+    from answers import build_key_pools
+
+    settings = LlmSettings(
+        **{
+            "answer_provider": "groq",
+            "answer_quick_provider": "off",
+            "screen_provider": "groq",
+            "groq_api_keys": ["k1"],
+            "answer_total_timeout_s": 0.01,
+            "screen_wait_s": 0.0,
+            "screen_timeout_s": 0.01,
+            **overrides,
+        },
+    )
+    pools = build_key_pools(settings)
+    return LlmRuntimeHolder(
+        initial=LlmRuntime(
+            settings=settings,
+            answer_engine=build_answer(settings, pools),
+            quick_answer_engine=None,
+            screen_engine=build_screen(settings, pools),
+            pools=pools,
+        ),
+        baseline=settings,
+        build_answer=build_answer,
+        build_quick=build_quick,
+        build_screen=build_screen,
+        retire_grace_s=0.0,
+    )
+
+
+async def test_a_screen_setting_rebuilds_only_the_screen_engine():
+    h = screen_holder()
+    before = h.current()
+    after = await h.apply({"screen_model": "vision/model"}, reason="test")
+
+    assert after.screen_engine is not before.screen_engine
+    assert after.screen_engine.model == "vision/model"
+    assert after.answer_engine is before.answer_engine
+    await asyncio.sleep(0.05)
+    assert before.screen_engine.closed is True
+    await h.shutdown()
+
+
+async def test_an_answer_setting_leaves_the_screen_engine_alone():
+    h = screen_holder()
+    before = h.current()
+    after = await h.apply({"answer_model": "new/model"}, reason="test")
+    assert after.screen_engine is before.screen_engine
+    # Read per ask, so nothing to rebuild either.
+    after = await h.apply({"answer_model": "new/model", "screen_wait_s": 1.0}, reason="test")
+    assert after.screen_engine is before.screen_engine
+    await h.shutdown()
+
+
+async def test_turning_screen_analysis_off_drops_the_engine_and_shutdown_closes_it():
+    h = screen_holder()
+    engine = h.current().screen_engine
+    after = await h.apply({"screen_provider": "off"}, reason="test")
+    assert after.screen_engine is None
+    await h.shutdown()
+    assert engine.closed is True

@@ -43,12 +43,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from answers import AnswerEngine, build_key_pools
+from answers import AnswerEngine, ScreenEngine, build_key_pools
 from config import LlmSettings
 from keypool import KeyHealth, KeyPool
 from llm_config import (
     ENGINE_FIELDS_PRIMARY,
     ENGINE_FIELDS_QUICK,
+    ENGINE_FIELDS_SCREEN,
     LLM_OVERRIDABLE,
     describe,
     effective,
@@ -66,6 +67,7 @@ AnswerEngineBuilder = Callable[[LlmSettings, Mapping[str, KeyPool]], AnswerEngin
 QuickEngineBuilder = Callable[
     [LlmSettings, Mapping[str, KeyPool], AnswerEngine | None], AnswerEngine | None
 ]
+ScreenEngineBuilder = Callable[[LlmSettings, Mapping[str, KeyPool]], ScreenEngine | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +79,9 @@ class LlmRuntime:
     settings: LlmSettings
     answer_engine: AnswerEngine | None
     quick_answer_engine: AnswerEngine | None
+    #: Reads the screenshot an ask may come with. None when screen analysis is off, which
+    #: costs the answer its screen text and nothing else.
+    screen_engine: ScreenEngine | None = None
     #: Per provider, shared with every other snapshot that has the same keys. Mutable by
     #: design: see the module docstring.
     pools: Mapping[str, KeyPool] = field(default_factory=dict)
@@ -114,6 +119,8 @@ class LlmRuntimeHolder:
         baseline: LlmSettings | None = None,
         build_answer: AnswerEngineBuilder | None = None,
         build_quick: QuickEngineBuilder | None = None,
+        #: Optional on its own: without it the screen engine is whatever `initial` had.
+        build_screen: ScreenEngineBuilder | None = None,
         retire_grace_s: float = RETIRE_GRACE_S,
     ) -> None:
         self._current = initial
@@ -124,13 +131,14 @@ class LlmRuntimeHolder:
         )
         self._build_answer = build_answer
         self._build_quick = build_quick
+        self._build_screen = build_screen
         self._retire_grace_s = retire_grace_s
         #: Serialises `apply`, so two admins writing at once cannot interleave a half-built
         #: snapshot, and so a rebuild is never attempted twice over the same pools.
         self._lock = asyncio.Lock()
         #: Engines waiting to be closed, held here so `shutdown` can close them even if their
         #: timer has not fired. Task -> engine, cleared as each completes.
-        self._retiring: dict[asyncio.Task, AnswerEngine] = {}
+        self._retiring: dict[asyncio.Task, AnswerEngine | ScreenEngine] = {}
 
     @classmethod
     def fixed(
@@ -138,6 +146,7 @@ class LlmRuntimeHolder:
         settings: LlmSettings,
         answer_engine: AnswerEngine | None = None,
         quick_answer_engine: AnswerEngine | None = None,
+        screen_engine: ScreenEngine | None = None,
     ) -> LlmRuntimeHolder:
         """A holder around engines nobody can rebuild.
 
@@ -151,6 +160,7 @@ class LlmRuntimeHolder:
                 settings=settings,
                 answer_engine=answer_engine,
                 quick_answer_engine=quick_answer_engine,
+                screen_engine=screen_engine,
             ),
             baseline=settings,
         )
@@ -190,10 +200,12 @@ class LlmRuntimeHolder:
 
             pools = build_key_pools(settings, previous=previous.pools)
             answer_engine, quick_engine, retired = self._rebuild(previous, settings, pools, changed)
+            screen_engine = self._rebuild_screen(previous, settings, pools, changed, retired)
             self._current = LlmRuntime(
                 settings=settings,
                 answer_engine=answer_engine,
                 quick_answer_engine=quick_engine,
+                screen_engine=screen_engine,
                 pools=pools,
                 overrides=dict(overrides),
                 revision=previous.revision + 1,
@@ -205,13 +217,15 @@ class LlmRuntimeHolder:
             rebuilt = (
                 answer_engine is not previous.answer_engine
                 or quick_engine is not previous.quick_answer_engine
+                or screen_engine is not previous.screen_engine
             )
             logger.info(
-                "LLM config applied (%s): overrides %s; answers=%s, pre-answer=%s%s",
+                "LLM config applied (%s): overrides %s; answers=%s, pre-answer=%s, screen=%s%s",
                 reason,
                 describe(overrides),
                 _described(answer_engine),
                 _described(quick_engine),
+                _described(screen_engine),
                 "" if rebuilt else " (settings only, no engine rebuilt)",
             )
             return self._current
@@ -222,10 +236,12 @@ class LlmRuntimeHolder:
         settings: LlmSettings,
         pools: Mapping[str, KeyPool],
         changed: frozenset[str],
-    ) -> tuple[AnswerEngine | None, AnswerEngine | None, list[tuple[AnswerEngine, float]]]:
+    ) -> tuple[
+        AnswerEngine | None, AnswerEngine | None, list[tuple[AnswerEngine | ScreenEngine, float]]
+    ]:
         """The new engine pair, and the engines it displaces with how long each is kept alive."""
         assert self._build_answer is not None and self._build_quick is not None
-        retired: list[tuple[AnswerEngine, float]] = []
+        retired: list[tuple[AnswerEngine | ScreenEngine, float]] = []
 
         # A pool is replaced when its provider's keys or cooldowns changed. The engine holds
         # the pool object, so it has to be rebuilt with it -- two pools for one provider would
@@ -259,7 +275,28 @@ class LlmRuntimeHolder:
             quick_engine = previous.quick_answer_engine
         return answer_engine, quick_engine, retired
 
-    def _retire(self, engine: AnswerEngine, after: float) -> None:
+    def _rebuild_screen(
+        self,
+        previous: LlmRuntime,
+        settings: LlmSettings,
+        pools: Mapping[str, KeyPool],
+        changed: frozenset[str],
+        retired: list[tuple[AnswerEngine | ScreenEngine, float]],
+    ) -> ScreenEngine | None:
+        """The screen engine for the new snapshot, retiring the old one when it is replaced."""
+        if self._build_screen is None:
+            return previous.screen_engine
+        pool_changed = _pool_changed(
+            previous, pools, previous.settings.screen_provider, settings.screen_provider
+        )
+        if not (changed & ENGINE_FIELDS_SCREEN or pool_changed):
+            return previous.screen_engine
+        if previous.screen_engine is not None:
+            after = previous.settings.screen_wait_s + previous.settings.screen_timeout_s
+            retired.append((previous.screen_engine, after))
+        return self._build_screen(settings, pools)
+
+    def _retire(self, engine: AnswerEngine | ScreenEngine, after: float) -> None:
         task = asyncio.create_task(
             self._close_later(engine, after + self._retire_grace_s), name="retire-answer-engine"
         )
@@ -268,7 +305,7 @@ class LlmRuntimeHolder:
         # that raises is an unhandled exception in the event loop.
         task.add_done_callback(lambda done: self._retiring.pop(done, None))
 
-    async def _close_later(self, engine: AnswerEngine, delay: float) -> None:
+    async def _close_later(self, engine: AnswerEngine | ScreenEngine, delay: float) -> None:
         await asyncio.sleep(delay)
         with contextlib.suppress(Exception):
             await engine.shutdown()
@@ -290,7 +327,7 @@ class LlmRuntimeHolder:
                 await task
         self._retiring.clear()
         run = self._current
-        for engine in (*retired, run.quick_answer_engine, run.answer_engine):
+        for engine in (*retired, run.screen_engine, run.quick_answer_engine, run.answer_engine):
             if engine is not None:
                 with contextlib.suppress(Exception):
                     await engine.shutdown()
@@ -321,5 +358,5 @@ def _pool_changed(
     return pools.get(after_provider) is not previous.pools.get(before_provider)
 
 
-def _described(engine: AnswerEngine | None) -> str:
+def _described(engine: AnswerEngine | ScreenEngine | None) -> str:
     return engine.description if engine is not None else "off"

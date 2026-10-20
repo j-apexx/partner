@@ -57,8 +57,10 @@ from answers import (
     MAX_QUESTION_CHARS,
     AnswerEngine,
     AnswerError,
+    ScreenEngine,
     compose_system_prompt,
     recent_transcript,
+    screen_text,
     take_quick_verdict,
 )
 from captions import CaptionEngine, CaptionStream
@@ -82,6 +84,23 @@ _WATCHDOG_INTERVAL = 0.5
 #: how much audio. See `Session._watch_for_echo`.
 _ECHO_WATCH_EVERY = SAMPLE_RATE // 2
 _ECHO_WATCH_WINDOW = 3 * SAMPLE_RATE
+
+#: The screenshot formats an ask may come with, as data-URL prefixes.
+_SCREEN_IMAGE_PREFIXES = ("data:image/jpeg;base64,", "data:image/png;base64,")
+#: Longest screenshot accepted, in data-URL characters: about 6 MB of image. The client sends a
+#: JPEG of a few hundred kilobytes; this only stops something absurd reaching a provider.
+MAX_SCREEN_IMAGE_CHARS = 8_000_000
+
+
+def screen_image_problem(image: object) -> str | None:
+    """Why ``image`` cannot be sent to the vision model, or None when it can."""
+    if not isinstance(image, str):
+        return "image must be a string"
+    if not image.startswith(_SCREEN_IMAGE_PREFIXES):
+        return "image must be a base64 JPEG or PNG data URL"
+    if len(image) > MAX_SCREEN_IMAGE_CHARS:
+        return f"image is larger than {MAX_SCREEN_IMAGE_CHARS} characters"
+    return None
 
 
 def _filter_detail(result) -> dict:
@@ -210,6 +229,35 @@ class _PrimaryStage:
     error_code: str | None = None
 
 
+@dataclass(slots=True)
+class _ScreenStage:
+    """The screen analysis behind one answer proper, kept for the record.
+
+    Not a task of its own: it runs at the head of `_run_primary`, which is the only thing that
+    waits for it, so the pre-answer cannot be held up by it however slow it is.
+    """
+
+    #: Resolved by `on_screen` with the screenshot, or None when the client could not take one.
+    #: None here means no screenshot was announced, so there is nothing to wait for.
+    image: asyncio.Future | None = None
+    #: How it ended: `stop` (read, and used), `nothing` (read, and nothing on screen was about
+    #: the interview), `no_image`, `timeout`, `error`, or `superseded`.
+    reason: str | None = None
+    text: list[str] = field(default_factory=list)
+    produced: int = 0
+    #: Transcript characters sent along with the image (`screen_context_chars`).
+    context_chars: int | None = None
+    #: Whether the analysis made it into the answer's prompt.
+    used: bool = False
+    started_at: datetime | None = None
+    first_token_at: datetime | None = None
+    ended_at: datetime | None = None
+    model: str | None = None
+    key_fingerprint: str | None = None
+    finish_reason: str | None = None
+    error_code: str | None = None
+
+
 @dataclass
 class SourceState:
     source: int
@@ -262,6 +310,7 @@ class Session:
         caption_engine: CaptionEngine | None = None,
         answer_engine: AnswerEngine | None = None,
         quick_answer_engine: AnswerEngine | None = None,
+        screen_engine: ScreenEngine | None = None,
         #: Where the *answer* configuration comes from, as of each ask. The engines and the
         #: `answer_*` settings can be changed while this session is connected (see
         #: `runtime.py`), so they are read through here per ask rather than captured now.
@@ -280,7 +329,9 @@ class Session:
         #: `LlmSettings()` -- the defaults -- rather than anything from `settings`: the answer
         #: configuration does not come from the environment (see config.py). A caller that
         #: needs it set passes a holder; `routes/stream.py` always does.
-        self._llm = llm or LlmRuntimeHolder.fixed(LlmSettings(), answer_engine, quick_answer_engine)
+        self._llm = llm or LlmRuntimeHolder.fixed(
+            LlmSettings(), answer_engine, quick_answer_engine, screen_engine
+        )
         self.out: asyncio.Queue[dict] = asyncio.Queue(maxsize=OUT_QUEUE_SIZE)
         self.language = settings.resolved_language()
         #: Where finals, asks and answers are recorded, and where a reconnect's transcript
@@ -326,6 +377,10 @@ class Session:
         #: pool the moment the session returns.
         self._quick: asyncio.Task | None = None
         self._primary: asyncio.Task | None = None
+        #: The ask waiting for its screenshot, and the future `on_screen` resolves. One at a
+        #: time, like the ask itself: a screenshot for any other ask_id is a late one for an ask
+        #: that has been superseded, and is dropped.
+        self._screen: tuple[str, asyncio.Future] | None = None
 
     def _make_source(self, source: int) -> SourceState:
         s = self.settings
@@ -401,6 +456,7 @@ class Session:
         # All three tasks, and awaited rather than just cancelled: an unawaited stage task is
         # still inside `httpx`'s streaming response, and the lifespan closes that pool next.
         # The orchestrator first, so it stops trying to send.
+        self._release_screen()
         for name in ("_ask", "_quick", "_primary"):
             task = getattr(self, name)
             if task is not None:
@@ -572,6 +628,7 @@ class Session:
         for task in (self._ask, self._quick, self._primary):
             if task is not None and not task.done():
                 task.cancel()
+        self._release_screen()
 
         if run.answer_engine is None:
             self._reject(
@@ -583,10 +640,57 @@ class Session:
             )
             return
 
+        # A screenshot follows this ask when the client said so, as its own message: the client
+        # sends the ask first so that taking and uploading the screenshot never delays the
+        # pre-answer. Only the answer proper waits for it (see `_analyse_screen`).
+        screen = _ScreenStage()
+        if msg.get("screen") is True and run.screen_engine is not None:
+            screen.image = asyncio.get_running_loop().create_future()
+            self._screen = (ask_id, screen.image)
+
         self._ask = asyncio.create_task(
-            self._run_ask(ask_id, prompt, fallback, run, question=question),
+            self._run_ask(ask_id, prompt, fallback, run, question=question, screen=screen),
             name=f"ask-{ask_id[:8]}",
         )
+
+    def on_screen(self, msg: dict) -> None:
+        """The screenshot an ask said was coming. Synchronous: it only hands the image over.
+
+        A message without an image means the client could not take one, and lets the answer
+        proper stop waiting rather than sit out `screen_wait_s`. A bad image is treated the same
+        way, and logged rather than shown: the answer is still coming, without the screen.
+        """
+        ask_id = msg.get("ask_id")
+        pending = self._screen
+        if pending is None or pending[0] != ask_id:
+            # A late screenshot for a superseded ask, or one nobody asked for.
+            return
+        future = pending[1]
+        self._screen = None
+        if future.done():
+            return
+        image = msg.get("image")
+        if image is None:
+            future.set_result(None)
+            return
+        problem = screen_image_problem(image)
+        if problem is not None:
+            logger.warning(
+                "session %s: ignoring the screenshot for ask %s: %s",
+                self.session_id,
+                ask_id,
+                problem,
+            )
+            future.set_result(None)
+            return
+        future.set_result(image)
+
+    def _release_screen(self) -> None:
+        """Stop waiting for a screenshot. Resolved with None rather than cancelled, so a stage
+        still awaiting it moves on instead of being interrupted by somebody else's cancel."""
+        pending, self._screen = self._screen, None
+        if pending is not None and not pending[1].done():
+            pending[1].set_result(None)
 
     # ------------------------------------------------------------------ outbound
 
@@ -1217,6 +1321,7 @@ class Session:
         run: LlmRuntime,
         *,
         question: str | None = None,
+        screen: _ScreenStage | None = None,
     ) -> None:
         """Answer one ask in one or two stages, and end it exactly once whatever happens.
 
@@ -1256,6 +1361,7 @@ class Session:
         """
         engine = run.answer_engine
         assert engine is not None  # on_ask refuses the ask when there is no engine
+        screen = screen if screen is not None else _ScreenStage()
 
         # First, and before any request is built: the transcript is the one input both stages
         # need. Bounded and non-raising, so a slow or dead store costs a fraction of a second
@@ -1294,7 +1400,14 @@ class Session:
             self._quick = quick.task
         primary.task = asyncio.create_task(
             self._run_primary(
-                ask_id, system_prompt, transcript, primary, show, run, question=question
+                ask_id,
+                system_prompt,
+                transcript,
+                primary,
+                show,
+                run,
+                question=question,
+                screen=screen,
             ),
             name=f"primary-{ask_id[:8]}",
         )
@@ -1367,6 +1480,7 @@ class Session:
                 primary,
                 run,
                 question=question,
+                screen=screen,
             )
             raise
         except Exception:  # pragma: no cover - both children swallow their own failures
@@ -1406,6 +1520,7 @@ class Session:
             primary,
             run,
             question=question,
+            screen=screen,
         )
 
     def _record_ask(
@@ -1421,6 +1536,7 @@ class Session:
         run: LlmRuntime,
         *,
         question: str | None = None,
+        screen: _ScreenStage | None = None,
     ) -> None:
         """Hand a finished ask to persistence. Synchronous and fire-and-forget.
 
@@ -1481,6 +1597,29 @@ class Session:
                     first_token_at=primary.first_token_at,
                     ended_at=primary.ended_at,
                     error_code=primary.error_code,
+                )
+            )
+        if screen is not None and screen.image is not None:
+            # Only when a screenshot was announced. The image itself is never kept: what it
+            # contributed is the text below, and a desktop screenshot is far more than this
+            # record has any business holding.
+            stages.append(
+                StageRecord(
+                    stage="screen",
+                    system_prompt=run.settings.screen_prompt,
+                    started_at=screen.started_at or asked_at,
+                    shown=screen.used,
+                    model=screen.model,
+                    provider=run.settings.screen_provider,
+                    text="".join(screen.text),
+                    produced_chars=screen.produced,
+                    context_chars=screen.context_chars,
+                    finish_reason=screen.finish_reason,
+                    key_fingerprint=screen.key_fingerprint,
+                    reason=screen.reason or "superseded",
+                    first_token_at=screen.first_token_at,
+                    ended_at=screen.ended_at,
+                    error_code=screen.error_code,
                 )
             )
         # One of this method's two callers is the `CancelledError` handler in `_run_ask`, and
@@ -1628,6 +1767,7 @@ class Session:
         run: LlmRuntime,
         *,
         question: str | None = None,
+        screen: _ScreenStage | None = None,
     ) -> None:
         """Stream the answer proper into ``primary``, and tell nobody about it.
 
@@ -1671,12 +1811,20 @@ class Session:
             system_prompt, run.settings.answer_output_contract, brief=run.settings.answer_brief
         )
         recording = self._recorder.enabled
-        primary.started_at = datetime.now(UTC)
         primary.model = getattr(engine, "model", None) or engine.description
         try:
+            # First, and only here: the screenshot, read into text. The pre-answer is already
+            # streaming by now and never waits for this; the time it takes comes out of the
+            # hold behind the pre-answer before it costs the candidate anything.
+            seen = await self._analyse_screen(ask_id, screen, transcript, run)
+            primary.started_at = datetime.now(UTC)
             async with asyncio.timeout(run.settings.answer_total_timeout_s):
                 async for piece in engine.stream(
-                    system_prompt=prompt, transcript=transcript, question=question, outcome=outcome
+                    system_prompt=prompt,
+                    transcript=transcript,
+                    question=question,
+                    screen=seen,
+                    outcome=outcome,
                 ):
                     if primary.first_token_at is None:
                         # One branch per stage, on the first piece only. This is the number
@@ -1753,6 +1901,115 @@ class Session:
             # Every path, cancellation included: the record wants to know when this stage
             # stopped even when the orchestrator threw its output away.
             primary.ended_at = datetime.now(UTC)
+
+    async def _analyse_screen(
+        self,
+        ask_id: str,
+        screen: _ScreenStage | None,
+        transcript: str,
+        run: LlmRuntime,
+    ) -> str | None:
+        """What is on the candidate's screen, as text for the answer proper -- or None.
+
+        **Cannot raise, except to be cancelled.** Like the pre-answer, this is a bonus: no
+        screenshot, a slow or failing vision model and a screen with nothing about the
+        interview on it all mean the answer is written from the transcript alone, which is how
+        it was written before screenshots existed. So every failure is logged and recorded on
+        ``screen``, and none reaches the candidate.
+
+        Two waits, each bounded: for the screenshot to arrive (``screen_wait_s``; the client
+        sends it just after the ask) and for the vision model to read it (``screen_timeout_s``).
+        """
+        engine = run.screen_engine
+        if screen is None or screen.image is None or engine is None:
+            return None
+        settings = run.settings
+        try:
+            try:
+                async with asyncio.timeout(settings.screen_wait_s):
+                    image = await screen.image
+            except TimeoutError:
+                image = None
+                logger.warning(
+                    "session %s: no screenshot for ask %s within %.1fs; answering without it",
+                    self.session_id,
+                    ask_id,
+                    settings.screen_wait_s,
+                )
+            if image is None:
+                screen.reason = "no_image"
+                return None
+
+            context = None
+            if settings.screen_context_chars > 0 and transcript.strip():
+                context = recent_transcript(transcript, max_chars=settings.screen_context_chars)
+                screen.context_chars = len(context)
+            outcome: dict = {}
+            screen.model = getattr(engine, "model", None) or engine.description
+            screen.started_at = datetime.now(UTC)
+            try:
+                async with asyncio.timeout(settings.screen_timeout_s):
+                    async for piece in engine.read_image(
+                        system_prompt=settings.screen_prompt,
+                        image=image,
+                        context=context,
+                        outcome=outcome,
+                    ):
+                        if screen.first_token_at is None:
+                            screen.first_token_at = datetime.now(UTC)
+                        screen.produced += len(piece)
+                        screen.text.append(piece)
+                screen.reason = "stop"
+            except TimeoutError:
+                # Keep what arrived: the start of a problem statement still beats none of it.
+                screen.reason = "timeout"
+                logger.warning(
+                    "session %s: screen analysis for ask %s timed out after %.1fs",
+                    self.session_id,
+                    ask_id,
+                    settings.screen_timeout_s,
+                )
+            finally:
+                screen.finish_reason = outcome.get("finish_reason")
+                screen.key_fingerprint = outcome.get("key_fingerprint")
+        except asyncio.CancelledError:
+            screen.reason = "superseded"
+            raise
+        except AnswerError as exc:
+            screen.reason = "error"
+            screen.error_code = exc.code
+            logger.warning(
+                "session %s: screen analysis for ask %s failed (%s): %s",
+                self.session_id,
+                ask_id,
+                exc.code,
+                exc,
+            )
+            return None
+        except Exception:
+            screen.reason = "error"
+            screen.error_code = "screen_failed"
+            logger.exception(
+                "session %s: screen analysis for ask %s failed", self.session_id, ask_id
+            )
+            return None
+        finally:
+            screen.ended_at = datetime.now(UTC)
+
+        text = screen_text("".join(screen.text))
+        if text is None:
+            if screen.reason == "stop":
+                screen.reason = "nothing"
+            return None
+        screen.used = True
+        logger.info(
+            "session %s: screen for ask %s read in %.1fs (%d chars)",
+            self.session_id,
+            ask_id,
+            (screen.ended_at - screen.started_at).total_seconds() if screen.started_at else 0.0,
+            len(text),
+        )
+        return text
 
     async def _run_quick(
         self,

@@ -90,24 +90,29 @@ export function Session() {
       if (cancelled) return
       setShortcut(config.askShortcut)
 
-      const session = new StreamSession(config, {
-        status: setStatus,
-        notice,
-        connection: setConnection,
-        delta: (askId, stage, text) =>
-          setAnswers((previous) =>
-            previous.map((answer) => (answer.askId === askId ? appendDelta(answer, stage, text) : answer)),
-          ),
-        end: (askId, reason, quickOnly) => {
-          setAnswers((previous) =>
-            previous.map((answer) =>
-              answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer,
+      const session = new StreamSession(
+        config,
+        {
+          status: setStatus,
+          notice,
+          connection: setConnection,
+          delta: (askId, stage, text) =>
+            setAnswers((previous) =>
+              previous.map((answer) => (answer.askId === askId ? appendDelta(answer, stage, text) : answer)),
             ),
-          )
+          end: (askId, reason, quickOnly) => {
+            setAnswers((previous) =>
+              previous.map((answer) =>
+                answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer,
+              ),
+            )
+          },
+          transcript: (kind, source, text, start, end) =>
+            window.ms.captions.push({ kind, source, text, start, end }),
         },
-        transcript: (kind, source, text, start, end) =>
-          window.ms.captions.push({ kind, source, text, start, end }),
-      })
+        // Every ask (the hotkey, Ask, or a typed question) sends the screen with it.
+        { captureScreen: () => window.ms.screen.capture() },
+      )
       stream.current = session
       session.start()
 

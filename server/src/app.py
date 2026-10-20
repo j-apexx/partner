@@ -9,7 +9,12 @@ from collections.abc import AsyncIterator, Mapping
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
-from answers import build_answer_engine, build_key_pools, build_quick_answer_engine
+from answers import (
+    build_answer_engine,
+    build_key_pools,
+    build_quick_answer_engine,
+    build_screen_engine,
+)
 from auth import LoginThrottle
 from captions import build_engine
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
@@ -48,6 +53,7 @@ def create_app(
     caption_engine: object | None = None,
     answer_engine: object | None = None,
     quick_answer_engine: object | None = None,
+    screen_engine: object | None = None,
     persistence: object | None = None,
 ) -> FastAPI:
     """Build the app.
@@ -129,7 +135,9 @@ def create_app(
     # The answer configuration, which comes from the database rather than the environment and
     # can change while the server is up. Everything downstream reads it through the holder;
     # `app.state.settings` is the environment and holds none of these settings at all.
-    app.state.llm = _build_llm_runtime(llm_config, answer_engine, quick_answer_engine)
+    app.state.llm = _build_llm_runtime(
+        llm_config, answer_engine, quick_answer_engine, screen_engine
+    )
     app.state.persistence = persistence or _build_persistence(settings)
     #: Replaced in the lifespan by whatever the persistence layer opened. Until then -- and for
     #: good on a server with no database -- the admin API answers 503 and says why.
@@ -268,7 +276,10 @@ def _build_caption_engine(settings: Settings):
 
 
 def _build_llm_runtime(
-    settings: LlmSettings, answer_engine: object | None, quick_answer_engine: object | None
+    settings: LlmSettings,
+    answer_engine: object | None,
+    quick_answer_engine: object | None,
+    screen_engine: object | None = None,
 ) -> LlmRuntimeHolder:
     """The holder the whole server reads its answer configuration through.
 
@@ -280,8 +291,8 @@ def _build_llm_runtime(
     and a server whose Postgres is unreachable is a server with no answer configuration, which
     is a state it has to be able to start in and report rather than refuse.
     """
-    if answer_engine is not None or quick_answer_engine is not None:
-        return LlmRuntimeHolder.fixed(settings, answer_engine, quick_answer_engine)
+    if answer_engine is not None or quick_answer_engine is not None or screen_engine is not None:
+        return LlmRuntimeHolder.fixed(settings, answer_engine, quick_answer_engine, screen_engine)
     # One pool per provider, built here and handed to both stages, because sharing is the
     # point: two engines on the same provider must agree about which keys are cooling.
     pools = build_key_pools(settings)
@@ -291,11 +302,13 @@ def _build_llm_runtime(
             settings=settings,
             answer_engine=primary,
             quick_answer_engine=_build_quick_answer_engine(settings, pools, primary),
+            screen_engine=_build_screen_engine(settings, pools),
             pools=pools,
         ),
         baseline=settings,
         build_answer=_build_answer_engine,
         build_quick=_build_quick_answer_engine,
+        build_screen=_build_screen_engine,
     )
 
 
@@ -334,6 +347,16 @@ def _build_quick_answer_engine(
         return build_quick_answer_engine(settings, pools=pools)
     except Exception:
         logger.exception("could not build the pre-answer engine; answers stay single-stage")
+        return None
+
+
+def _build_screen_engine(settings: LlmSettings, pools: Mapping[str, KeyPool]):
+    """The screen-analysis engine, degrading rather than failing: without it an answer is
+    written from the transcript alone, exactly as before screenshots existed."""
+    try:
+        return build_screen_engine(settings, pools=pools)
+    except Exception:
+        logger.exception("could not build the screen engine; answers ignore the screen")
         return None
 
 

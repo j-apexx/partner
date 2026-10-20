@@ -129,6 +129,11 @@ const bridge = {
       on('ms:event:captionsOpen', (payload) => listener(Boolean(payload))),
   },
 
+  /** The screen under the cursor, for the ask it is sent with. Null when it cannot be taken. */
+  screen: {
+    capture: () => invoke<string | null>('ms:screen:capture'),
+  },
+
   dev: {
     readWav: (path: string) => invoke<ArrayBuffer>('ms:dev:readWav', path),
     pickWav: () => invoke<string | null>('ms:dev:pickWav'),

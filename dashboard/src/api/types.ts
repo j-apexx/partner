@@ -94,9 +94,12 @@ export interface Connection {
   close_reason: string | null
 }
 
-/** `routes/sessions.py:stage_json`. The pre-answer bridge, or the answer proper. */
+/**
+ * `routes/sessions.py:stage_json`. The pre-answer bridge, the answer proper, or the screen
+ * analysis the answer proper waited for.
+ */
 export interface Stage {
-  stage: 'quick' | 'primary'
+  stage: 'quick' | 'primary' | 'screen'
   provider: string | null
   model: string | null
   key_fingerprint: string | null
@@ -108,7 +111,10 @@ export interface Stage {
   /** Quick only: true for COMPLETE, false for MORE, null when the bridge never said. */
   verdict: boolean | null
   clean: boolean | null
-  /** False for a primary abandoned because the bridge turned out to be the whole answer. */
+  /**
+   * False for a primary abandoned because the bridge turned out to be the whole answer, and for
+   * a screen analysis that did not make it into the answer's prompt.
+   */
   shown: boolean
   started_at: string
   first_token_at: string | null

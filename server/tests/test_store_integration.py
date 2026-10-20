@@ -1399,6 +1399,18 @@ async def test_a_meeting_reads_back_with_its_connections_asks_and_turns():
                         text="answer",
                         produced_chars=6,
                     ),
+                    # Recorded last, read back between the two: the answer proper waited for it.
+                    StageRecord(
+                        stage="screen",
+                        system_prompt="copy the screen",
+                        started_at=now,
+                        shown=True,
+                        provider="gemini",
+                        model="vision",
+                        text="def f(): pass",
+                        produced_chars=13,
+                        reason="stop",
+                    ),
                 ),
             )
         )
@@ -1412,7 +1424,9 @@ async def test_a_meeting_reads_back_with_its_connections_asks_and_turns():
         assert detail.connections[0].seq == 1
         assert detail.connections[0].close_reason == "bye"
         # Quick first: the order they appeared on screen, not the order they finished.
-        assert [stage.stage for stage in detail.asks[0].stages] == ["quick", "primary"]
+        assert [stage.stage for stage in detail.asks[0].stages] == ["quick", "screen", "primary"]
+        screen = detail.asks[0].stages[1]
+        assert (screen.text, screen.reason, screen.provider) == ("def f(): pass", "stop", "gemini")
 
         turns = await control.list_turns(meeting_id, limit=10)
         assert [turn.turn_no for turn in turns] == [1, 2]

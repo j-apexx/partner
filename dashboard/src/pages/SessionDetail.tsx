@@ -172,7 +172,7 @@ export default function SessionDetailPage() {
           onClose={() => setDeleting(false)}
         >
           <p>
-            The transcript, every ask and both answer stages of each will be deleted. This cannot
+            The transcript, every ask and all the stages of each will be deleted. This cannot
             be undone.
           </p>
         </Confirm>
@@ -235,6 +235,7 @@ function ConnectionRow({ connection }: { connection: Connection }) {
 function AskCard({ ask }: { ask: Ask }) {
   const quick = ask.stages.find((stage) => stage.stage === 'quick')
   const primary = ask.stages.find((stage) => stage.stage === 'primary')
+  const screen = ask.stages.find((stage) => stage.stage === 'screen')
   return (
     <article className="panel space-y-4 p-5">
       <header className="flex flex-wrap items-center gap-3 text-sm">
@@ -262,12 +263,23 @@ function AskCard({ ask }: { ask: Ask }) {
         </pre>
       </details>
 
+      {screen ? <StageCard title="Screen" stage={screen} /> : null}
+
       <div className="grid gap-4 lg:grid-cols-2">
         <StageCard title="Pre-answer" stage={quick} />
         <StageCard title="Answer" stage={primary} />
       </div>
     </article>
   )
+}
+
+/** Why a screen analysis did not reach the answer, in words. */
+const SCREEN_REASONS: Record<string, string> = {
+  nothing: 'nothing about the interview on screen',
+  no_image: 'no screenshot arrived',
+  timeout: 'timed out',
+  error: 'failed',
+  superseded: 'the ask ended first',
 }
 
 function StageCard({ title, stage }: { title: string; stage: Stage | undefined }) {
@@ -283,7 +295,11 @@ function StageCard({ title, stage }: { title: string; stage: Stage | undefined }
     <div className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/60 p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <span className="font-semibold uppercase tracking-wide text-zinc-300">{title}</span>
-        {stage.shown ? null : (
+        {stage.shown ? null : stage.stage === 'screen' ? (
+          <Badge tone="warn" title="the answer was written without what was on screen">
+            not used{stage.reason ? `: ${SCREEN_REASONS[stage.reason] ?? stage.reason}` : ''}
+          </Badge>
+        ) : (
           <Badge tone="warn" title="generated and billed for, but never shown — the pre-answer finished the job">
             discarded
           </Badge>

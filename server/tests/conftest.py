@@ -207,17 +207,22 @@ class FakeAnswerEngine:
         self.calls: list[tuple[str, str]] = []
         #: The typed question each call carried, in step with `calls`; None for the ask key.
         self.questions: list[str | None] = []
+        #: The screen analysis each call carried, in step with `calls`; None when there was none.
+        self.screens: list[str | None] = []
         #: True once a stream was entered and torn down without reaching its end, which is
         #: exactly what cancelling an abandoned stage does. The only way a test can tell that
         #: the provider's response was actually closed rather than quietly read to completion.
         self.aborted = False
 
-    def stream(self, *, system_prompt: str, transcript: str, question=None, outcome=None):
+    def stream(
+        self, *, system_prompt: str, transcript: str, question=None, screen=None, outcome=None
+    ):
         # A plain def returning an async generator, matching the Protocol. Recording here
         # rather than inside the generator means a test can assert on the prompt without
         # having to consume the stream first.
         self.calls.append((system_prompt, transcript))
         self.questions.append(question)
+        self.screens.append(screen)
 
         async def gen():
             finished = False
@@ -241,6 +246,43 @@ class FakeAnswerEngine:
                 # Cancelling a task suspended at the `yield` throws CancelledError in here, so
                 # this is where an abandoned stream becomes observable.
                 self.aborted = not finished
+
+        return gen()
+
+    async def shutdown(self) -> None:
+        return None
+
+
+class FakeScreenEngine:
+    """Reads a screenshot into scripted text. Records the image and context it was handed."""
+
+    description = "fake screen"
+
+    def __init__(self, pieces=None, *, error=None, delay=0.0, stall=False) -> None:
+        if pieces is None:
+            pieces = ["Problem: reverse a linked list.\n", "def reverse(head): ..."]
+        self.pieces = pieces
+        self.error = error
+        #: Before the first piece: how long the vision model takes to start.
+        self.delay = delay
+        self.stall = stall
+        #: (system_prompt, image, context) per call.
+        self.calls: list[tuple[str, str, str | None]] = []
+
+    def read_image(self, *, system_prompt: str, image: str, context=None, outcome=None):
+        self.calls.append((system_prompt, image, context))
+
+        async def gen():
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.error is not None:
+                raise self.error
+            for piece in self.pieces:
+                yield piece
+            if self.stall:
+                await asyncio.sleep(3600)
+            if outcome is not None:
+                outcome["finish_reason"] = "stop"
 
         return gen()
 

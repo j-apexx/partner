@@ -54,9 +54,9 @@ EDITABLE_FIELDS: tuple[str, ...] = tuple(
 #: two possible origins, the stored row and the default in `LlmSettings`.
 Source = Literal["db", "default"]
 
-#: The two fields where a blank string has to mean "no cap" rather than a validation error,
+#: The fields where a blank string has to mean "no cap" rather than a validation error,
 #: through the API exactly as through a `.env` file.
-_NO_CAP_FIELDS = ("answer_max_tokens", "answer_quick_max_tokens")
+_NO_CAP_FIELDS = ("answer_max_tokens", "answer_quick_max_tokens", "screen_max_tokens")
 
 
 def _blank_is_no_cap(cls: type, value: object) -> object:
@@ -122,6 +122,19 @@ ENGINE_FIELDS_QUICK: frozenset[str] = frozenset(
         "answer_quick_stall_timeout_s",
         "answer_quick_retries",
         "answer_quick_key_attempts",
+        *PROVIDER_KEY_FIELDS,
+    }
+)
+#: The screen-analysis engine's. Its prompt, wait, timeout and context size are read per ask.
+ENGINE_FIELDS_SCREEN: frozenset[str] = frozenset(
+    {
+        "screen_provider",
+        "screen_model",
+        "screen_base_url",
+        "screen_max_tokens",
+        "screen_reasoning_effort",
+        "screen_timeout_s",
+        "screen_key_attempts",
         *PROVIDER_KEY_FIELDS,
     }
 )

@@ -166,6 +166,13 @@ async def stream(ws: WebSocket) -> None:
             "answers_quick": (
                 run.quick_answer_engine.description if run.quick_answer_engine is not None else None
             ),
+            # Whether to send a screenshot with each ask. None tells the client not to capture
+            # at all, which is also the answer when there is no answer engine to use one.
+            "screen": (
+                run.screen_engine.description
+                if run.screen_engine is not None and run.answer_engine is not None
+                else None
+            ),
             # Which end is the authority on the transcript for this connection. A capability
             # flag rather than something the client can infer: from the outside, "the server
             # kept nothing" and "the server kept it and will use it" look identical, and
@@ -353,6 +360,10 @@ async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
             # loop. Validation lives in on_ask, which is the single place that guarantees
             # every ask ends with an answer_end.
             session.on_ask(msg)
+        case "screen":
+            # The screenshot for an ask that said one was coming. Sync, like the ask: it only
+            # hands the image to the task already waiting for it.
+            session.on_screen(msg)
         case "hello":
             # Re-hello on a live socket: still nothing to do, but no longer a pure no-op
             # decision. The session_id now selects which meeting's transcript this connection

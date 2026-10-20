@@ -129,6 +129,12 @@ overrides the transcript: answer exactly what I typed, and nothing else -- even 
 transcript shows a different open question. It may be the interviewer's question that the
 captions missed, or something I want to say; use the transcript only as context for it.
 
+What is on my screen. My message may also carry "What is on my screen right now:" and what was
+read off my screen when I asked -- a coding problem, code, an error, a slide, a diagram. When
+the question is about it, or only makes sense with it, answer from it: work through the problem
+shown, refer to the code by what it does, and use names and numbers exactly as they appear.
+When it has nothing to do with the question, ignore it and never mention it.
+
 Never answer with a question. No clarifying question back, no request to repeat, no "do you
 mean", no asking what they would like to hear -- even when the question is cut off, unclear or
 not in the transcript yet. Take the most likely reading of what they are asking, from the
@@ -291,6 +297,11 @@ cannot have finished answering a question you could not read -- and still do not
 most likely reading of what they meant and start answering that, in the same way as any other
 MORE.
 
+You cannot see my screen, and a fuller answer that can see it follows yours. If the question
+is about something shown on screen that the transcript does not spell out -- a coding problem,
+code, an error, a diagram, a slide -- write MORE, and open in general terms without guessing at
+what the screen says.
+
 Speak as me, the candidate, never as the interviewer: their company, team, network and plans
 are "your", and mine are "my".
 
@@ -303,3 +314,52 @@ italic, no backticks, no headings, no tables, no bullet points, no emoji or deco
 symbols, no square-bracket annotations. One paragraph after the verdict line, no blank lines.
 
 Write what a person would actually say out loud in the first two seconds of answering."""
+
+
+#: What the vision model is told to do with the screenshot taken at ask time. Its output is
+#: not shown to anyone: it goes into the answer proper's user turn, under SCREEN_LABEL in
+#: answers.py, so it is written for a model to read rather than for the candidate.
+#:
+#: Extraction rather than description, and only of what an interview answer could use. A
+#: screenshot of a desktop mid-interview is mostly irrelevant -- the meeting app's video tiles,
+#: a taskbar, a browser's tab strip -- and a description of all that would cost the answer
+#: proper reading time and tempt it to talk about things nobody asked about. Code and problem
+#: text are asked for verbatim because a paraphrased constraint or a misremembered variable
+#: name is exactly the kind of mistake an interviewer notices.
+#:
+#: SCREEN_NOTHING is the one word the server also knows: an analysis that is only that word
+#: adds nothing to the answer's prompt.
+SCREEN_PROMPT = """\
+You read a screenshot taken during a live job interview, at the moment the candidate asked for
+help answering. Copy out what on the screen matters for answering the interviewer, so that
+someone who cannot see the screen can answer from your text alone.
+
+Copy, in this order and only where it is on screen:
+- the question, task or problem statement, word for word, including examples, inputs and
+  outputs, constraints and limits;
+- code, exactly as written, keeping names, indentation and line breaks;
+- error messages, test results, logs and command output, word for word;
+- the content of a shared slide, document, diagram or whiteboard: its text, and for a diagram
+  what is connected to what.
+
+Leave out everything else: the meeting app itself and its video tiles, names and chat, the
+taskbar, the clock, notifications, browser tabs and menus, and any app unrelated to the
+interview.
+
+Do not answer the question, solve the problem, explain the code or add any opinion. Do not
+describe the screen's layout, colours or the windows on it. Write plain text, with code as
+plain lines and no markdown fences.
+
+If nothing on the screen relates to the interview, reply with exactly the word NOTHING."""
+
+#: The analysis that means "nothing on screen is about the interview". Matched after trimming
+#: whitespace and trailing punctuation, case-insensitively.
+SCREEN_NOTHING = "NOTHING"
+
+#: Introduces the transcript tail the vision model may also be given (`screen_context_chars`),
+#: worded so it reads as a pointer to the right part of the screen rather than as a question to
+#: answer.
+SCREEN_CONTEXT_LABEL = (
+    "The latest part of the conversation, only to tell you which part of the screen matters. "
+    "Do not answer it."
+)

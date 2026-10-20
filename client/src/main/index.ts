@@ -28,6 +28,7 @@ import type {
 import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
 import * as captions from './captions'
+import { captureScreen } from './screenshot'
 import {
   broadcast,
   captionsWindow,
@@ -233,6 +234,13 @@ function register(): void {
       wavMicDelayS: settings.wavMicDelayS,
     }
   })
+
+  // ---------------------------------------------------------------- the ask's screenshot
+  //
+  // Null rather than an error when it cannot be taken: the ask still goes ahead, and the
+  // server is told there is no screenshot so it stops waiting for one.
+
+  handle('ms:screen:capture', () => captureScreen().catch(() => null))
 
   // ---------------------------------------------------------------- dev: WAV replay
   //

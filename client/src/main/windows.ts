@@ -91,6 +91,17 @@ function common() {
   }
 }
 
+/**
+ * Leave this window out of every screen capture: screen shares, recordings, and the screenshot
+ * each ask sends (see `screenshot.ts`), which should show the interview rather than this app.
+ *
+ * Windows 10 2004 and later leave the area empty, so whatever is underneath is captured instead;
+ * macOS does the same. Other platforms ignore it, and the window is captured as usual.
+ */
+function hideFromCapture(window: BrowserWindow): void {
+  window.setContentProtection(true)
+}
+
 /** A link to the dashboard or the docs opens in the real browser, never in here. */
 function externalLinksOutside(window: BrowserWindow): void {
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -115,6 +126,7 @@ export function openMain(): BrowserWindow {
     title: 'meeting-support',
   })
   externalLinksOutside(main)
+  hideFromCapture(main)
   main.once('ready-to-show', () => main?.show())
   main.on('closed', () => {
     main = null
@@ -147,6 +159,7 @@ export function openSession(): BrowserWindow {
     title: 'meeting-support session',
   })
   externalLinksOutside(session)
+  hideFromCapture(session)
   // `floating` rather than plain `true`: it has to stay above a maximised meeting window, and
   // the higher levels ("screen-saver") also sit above OS dialogs, which is not ours to do.
   session.setAlwaysOnTop(true, 'floating')
@@ -243,6 +256,7 @@ export function toggleCaptions(): void {
     title: 'meeting-support caption',
   })
   externalLinksOutside(captions)
+  hideFromCapture(captions)
   captions.setAlwaysOnTop(true, 'floating')
   captions.once('ready-to-show', () => captions?.show())
   captions.on('closed', () => {

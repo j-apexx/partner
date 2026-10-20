@@ -90,7 +90,7 @@ class DiscardRecord:
 
 @dataclass(frozen=True, slots=True)
 class StageRecord:
-    """One of an ask's two stages, as it finished.
+    """One of an ask's stages, as it finished.
 
     Several of these fields exist nowhere else in the system: the quick stage's ``verdict``,
     ``clean`` and ``received_chars`` are computed, acted on and dropped, surviving only in a log
@@ -98,7 +98,9 @@ class StageRecord:
     generated, billed for, and never seen.
     """
 
-    stage: Literal["quick", "primary"]
+    #: `screen` is the screen analysis behind the answer proper: what the vision model read
+    #: off the screenshot. Its `shown` says whether that text made it into the answer's prompt.
+    stage: Literal["quick", "primary", "screen"]
     system_prompt: str
     started_at: datetime
     shown: bool

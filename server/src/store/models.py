@@ -573,7 +573,7 @@ class AnswerStage(Base):
     ask_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("asks.id", ondelete="CASCADE"), nullable=False
     )
-    #: quick | primary
+    #: quick | primary | screen
     stage: Mapped[str] = mapped_column(Text, nullable=False)
     provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -615,10 +615,13 @@ class AnswerStage(Base):
     __table_args__ = (
         # The real invariant: at most one of each stage per ask.
         UniqueConstraint("ask_id", "stage"),
-        CheckConstraint("stage IN ('quick', 'primary')", name="stage"),
+        # `screen` is the screen analysis the answer proper waited for (see
+        # Session._analyse_screen). It shares `context_chars` with the pre-answer: both may be
+        # sent less transcript than the answer proper.
+        CheckConstraint("stage IN ('quick', 'primary', 'screen')", name="stage"),
         CheckConstraint(
             "stage = 'quick' OR (verdict IS NULL AND clean IS NULL "
-            "AND received_chars IS NULL AND context_chars IS NULL)",
+            "AND received_chars IS NULL AND (context_chars IS NULL OR stage = 'screen'))",
             name="quick_only_columns",
         ),
     )

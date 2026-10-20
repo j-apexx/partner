@@ -657,8 +657,13 @@ def _ask_row(ask: Ask) -> AskRow:
     )
 
 
+#: The order the stages ran in: the pre-answer, the screen analysis the answer proper waited
+#: for, then the answer proper.
+_STAGE_ORDER = {"quick": 0, "screen": 1, "primary": 2}
+
+
 def _stage_order(stage: AnswerStage) -> tuple[int, str]:
-    return (0 if stage.stage == "quick" else 1, stage.stage)
+    return (_STAGE_ORDER.get(stage.stage, 3), stage.stage)
 
 
 def _stage_row(stage: AnswerStage) -> StageRow:

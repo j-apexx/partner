@@ -9,22 +9,38 @@ import pytest
 
 from answers import (
     ASK_SUFFIX,
+    SCREEN_LABEL,
     TRANSCRIPT_OMITTED_MARKER,
     TRANSCRIPT_PREAMBLE,
+    TYPED_QUESTION_LABEL,
     AnswerError,
     OpenAICompatibleAnswerEngine,
     QuickVerdict,
     build_answer_engine,
     build_key_pools,
     build_quick_answer_engine,
+    build_screen_engine,
     compose_system_prompt,
     parse_sse_delta,
     recent_transcript,
+    screen_text,
     take_quick_verdict,
     user_turn,
 )
-from config import ANSWER_PROVIDERS, ANSWER_QUICK_DEFAULT_MODELS, LlmSettings
-from contracts import ANSWER_BRIEF, NOTES_HEADING, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+from config import (
+    ANSWER_PROVIDERS,
+    ANSWER_QUICK_DEFAULT_MODELS,
+    SCREEN_DEFAULT_MODELS,
+    LlmSettings,
+)
+from contracts import (
+    ANSWER_BRIEF,
+    NOTES_HEADING,
+    OUTPUT_CONTRACT,
+    QUICK_OUTPUT_CONTRACT,
+    SCREEN_CONTEXT_LABEL,
+    SCREEN_PROMPT,
+)
 from keypool import KeyPool, fingerprint
 
 
@@ -930,3 +946,116 @@ async def test_a_blank_quick_reasoning_effort_drops_the_parameter():
     await collect(eng)
     await eng.shutdown()
     assert "reasoning_effort" not in seen["body"]
+
+
+# ---------------------------------------------------------------- screen analysis
+
+IMAGE = "data:image/jpeg;base64,/9j/AAAA"
+
+
+def test_screen_text_sits_between_the_transcript_and_the_question():
+    """The question stays the last thing the model reads, whichever kind it is."""
+    turn = user_turn("They: solve this", screen="Reverse a linked list.")
+    assert turn == (
+        TRANSCRIPT_PREAMBLE
+        + "They: solve this"
+        + f"\n\n{SCREEN_LABEL}\nReverse a linked list."
+        + ASK_SUFFIX
+    )
+    typed = user_turn("They: solve this", "In O(1) space?", screen="Reverse a linked list.")
+    assert typed.endswith(
+        f"{SCREEN_LABEL}\nReverse a linked list.\n\n{TYPED_QUESTION_LABEL} In O(1) space?"
+    )
+
+
+def test_no_screen_text_leaves_the_user_turn_unchanged():
+    assert user_turn("They: why us?", screen=None) == user_turn("They: why us?")
+    assert user_turn("They: why us?", screen="   ") == user_turn("They: why us?")
+
+
+@pytest.mark.parametrize("analysis", ["NOTHING", "  nothing.\n", "**NOTHING**", ""])
+def test_nothing_on_screen_adds_nothing(analysis):
+    assert screen_text(analysis) is None
+
+
+def test_a_real_analysis_is_kept_trimmed():
+    assert screen_text("  def f(): pass\n") == "def f(): pass"
+    # Only the bare word means nothing: a problem that mentions it is still a problem.
+    assert screen_text("Return NOTHING if empty") == "Return NOTHING if empty"
+
+
+async def test_the_screenshot_is_sent_as_an_image_part():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("Reverse a list"), "data: [DONE]"])
+
+    eng = build_screen_engine(
+        settings(screen_provider="gemini", gemini_api_keys=["k"]),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    text = "".join(
+        [piece async for piece in eng.read_image(system_prompt=SCREEN_PROMPT, image=IMAGE)]
+    )
+    await eng.shutdown()
+    assert text == "Reverse a list"
+    body = seen["body"]
+    assert body["model"] == SCREEN_DEFAULT_MODELS["gemini"]
+    assert body["messages"][0] == {"role": "system", "content": SCREEN_PROMPT}
+    content = body["messages"][1]["content"]
+    assert content[1] == {"type": "image_url", "image_url": {"url": IMAGE}}
+    # No transcript unless one was given.
+    assert SCREEN_CONTEXT_LABEL not in content[0]["text"]
+    assert body["temperature"] == 0.0
+    assert body["max_completion_tokens"] == 2048
+
+
+async def test_the_transcript_tail_goes_with_the_screenshot_when_given():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = build_screen_engine(
+        settings(screen_provider="gemini", gemini_api_keys=["k"]),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    async for _ in eng.read_image(
+        system_prompt=SCREEN_PROMPT, image=IMAGE, context="They: look at part two"
+    ):
+        pass
+    await eng.shutdown()
+    text = seen["body"]["messages"][1]["content"][0]["text"]
+    assert text.startswith(SCREEN_CONTEXT_LABEL)
+    assert "They: look at part two" in text
+
+
+def test_the_screen_engine_defaults_to_gemini_flash():
+    assert LlmSettings().screen_provider == "gemini"
+    eng = build_screen_engine(settings(gemini_api_keys=["k"]))
+    assert eng is not None
+    assert eng.description == "gemini:gemini-3.8-flash"
+
+
+def test_the_screen_engine_is_off_without_a_key_or_when_turned_off():
+    assert build_screen_engine(settings()) is None
+    assert build_screen_engine(settings(screen_provider="off", gemini_api_keys=["k"])) is None
+
+
+def test_the_screen_model_can_be_overridden():
+    eng = build_screen_engine(
+        settings(screen_provider="groq", groq_api_keys=["k"], screen_model="x/vision")
+    )
+    assert eng is not None
+    assert eng.model == "x/vision"
+
+
+def test_only_the_answer_contract_mentions_the_screen_label():
+    """The answer proper is told what the screen section is; the pre-answer that the screen is
+    not something it can see."""
+    assert SCREEN_LABEL in OUTPUT_CONTRACT
+    assert "cannot see my screen" in QUICK_OUTPUT_CONTRACT

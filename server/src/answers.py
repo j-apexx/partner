@@ -31,7 +31,7 @@ from typing import Protocol
 
 import httpx
 
-from contracts import NOTES_HEADING
+from contracts import NOTES_HEADING, SCREEN_CONTEXT_LABEL, SCREEN_NOTHING
 from keypool import KeyPool, Lease, is_key_fault, parse_retry_after
 from transcript import OMISSION_MARKER
 
@@ -68,17 +68,57 @@ TYPED_QUESTION_LABEL = "My question, typed just now:"
 MAX_QUESTION_CHARS = 2000
 
 
-def user_turn(transcript: str, question: str | None = None) -> str:
-    """The user message: the transcript, then what is being asked of it.
+#: Introduces what the vision model read off the candidate's screen, in the answer proper's
+#: user turn only. The output contract refers to it by these words.
+SCREEN_LABEL = "What is on my screen right now:"
 
-    Usually that is ASK_SUFFIX. A question the candidate typed goes there instead, under
-    TYPED_QUESTION_LABEL, which the output contracts name. The label is not decoration: sent bare
-    at the end of a long transcript, a typed question was answered or ignored at random --
-    measured against both stages -- because it reads like one more line of the conversation.
+#: Longest screen analysis the answer proper is given. A cap on the vision model's output
+#: already bounds it; this is the backstop, so a runaway reply cannot crowd out the transcript.
+MAX_SCREEN_CHARS = 12000
+
+
+def user_turn(transcript: str, question: str | None = None, screen: str | None = None) -> str:
+    """The user message: the transcript, what is on screen, then what is being asked of it.
+
+    Usually the last part is ASK_SUFFIX. A question the candidate typed goes there instead,
+    under TYPED_QUESTION_LABEL, which the output contracts name. The label is not decoration:
+    sent bare at the end of a long transcript, a typed question was answered or ignored at
+    random -- measured against both stages -- because it reads like one more line of the
+    conversation.
+
+    ``screen`` is the screen analysis, given to the answer proper only. It goes between the
+    transcript and the question so the question stays the last thing the model reads.
     """
     question = (question or "").strip()
     suffix = f"\n\n{TYPED_QUESTION_LABEL} {question}" if question else ASK_SUFFIX
-    return TRANSCRIPT_PREAMBLE + transcript + suffix
+    screen = (screen or "").strip()
+    middle = f"\n\n{SCREEN_LABEL}\n{screen[:MAX_SCREEN_CHARS]}" if screen else ""
+    return TRANSCRIPT_PREAMBLE + transcript + middle + suffix
+
+
+def screen_user_content(image: str, context: str | None = None) -> list[dict]:
+    """The vision request's user message: an optional transcript tail, then the screenshot.
+
+    ``image`` is a data URL. The transcript tail, when there is one, is labelled as a pointer to
+    the right part of the screen (SCREEN_CONTEXT_LABEL) so the vision model does not take it as
+    a question to answer.
+    """
+    context = (context or "").strip()
+    text = (
+        f"{SCREEN_CONTEXT_LABEL}\n\n{context}\n\nThe screenshot:" if context else "The screenshot:"
+    )
+    return [
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": image}},
+    ]
+
+
+def screen_text(analysis: str) -> str | None:
+    """What of a screen analysis goes into the answer's prompt: None for NOTHING or blank."""
+    text = analysis.strip()
+    if not text or text.strip(" .!\"'*`").upper() == SCREEN_NOTHING:
+        return None
+    return text
 
 
 def compose_system_prompt(role_prompt: str, contract: str, *, brief: str) -> str:
@@ -261,18 +301,38 @@ class AnswerEngine(Protocol):
     #: ``outcome``, when given, is filled in with the provider's ``finish_reason`` so the
     #: caller can tell a complete answer from one truncated by the token cap.
     #: ``question`` is what the candidate typed, sent in place of "What should I say?"; None
-    #: or blank means the ask key was pressed. See `user_turn`.
+    #: or blank means the ask key was pressed. ``screen`` is what was read off the candidate's
+    #: screen, for the answer proper only. See `user_turn`.
     def stream(
         self,
         *,
         system_prompt: str,
         transcript: str,
         question: str | None = None,
+        screen: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]: ...
 
     #: Async, unlike Transcriber.shutdown and CaptionEngine.shutdown, because closing an
     #: httpx.AsyncClient is. The lifespan hook that calls it is already a coroutine.
+    async def shutdown(self) -> None: ...
+
+
+class ScreenEngine(Protocol):
+    """Reads a screenshot into text. The same engine class as the answers, asked differently."""
+
+    @property
+    def description(self) -> str: ...
+
+    def read_image(
+        self,
+        *,
+        system_prompt: str,
+        image: str,
+        context: str | None = None,
+        outcome: dict | None = None,
+    ) -> AsyncIterator[str]: ...
+
     async def shutdown(self) -> None: ...
 
 
@@ -394,12 +454,12 @@ class OpenAICompatibleAnswerEngine:
                 )
             return self._http
 
-    def _body(self, system_prompt: str, transcript: str, question: str | None = None) -> dict:
+    def _body(self, system_prompt: str, user_content: str | list[dict]) -> dict:
         body = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_turn(transcript, question)},
+                {"role": "user", "content": user_content},
             ],
             "stream": True,
             "temperature": self._temperature,
@@ -423,15 +483,31 @@ class OpenAICompatibleAnswerEngine:
             "Accept": "text/event-stream",
         }
 
-    async def stream(
+    def stream(
         self,
         *,
         system_prompt: str,
         transcript: str,
         question: str | None = None,
+        screen: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]:
-        body = self._body(system_prompt, transcript, question)
+        body = self._body(system_prompt, user_turn(transcript, question, screen))
+        return self._stream_body(body, outcome)
+
+    def read_image(
+        self,
+        *,
+        system_prompt: str,
+        image: str,
+        context: str | None = None,
+        outcome: dict | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream what the model reads off one screenshot (a data URL). See ScreenEngine."""
+        body = self._body(system_prompt, screen_user_content(image, context))
+        return self._stream_body(body, outcome)
+
+    async def _stream_body(self, body: dict, outcome: dict | None) -> AsyncIterator[str]:
         client = await self._client()
 
         emitted = False
@@ -722,6 +798,35 @@ def build_quick_answer_engine(
     )
 
 
+def build_screen_engine(
+    settings,
+    *,
+    pools: Mapping[str, KeyPool] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> OpenAICompatibleAnswerEngine | None:
+    """The screen-analysis engine named by ``screen_provider``, or None when it is off.
+
+    A third sibling of the two answer factories, sharing their key pools: a Gemini key that is
+    rate limited for screen analysis is rate limited for an answer too. No retries -- the
+    answer proper is waiting on this, and a second attempt would rarely beat the timeout.
+    """
+    engine = _build_engine(
+        transport=transport,
+        setting_prefix="screen",
+        provider=settings.screen_provider,
+        config=settings.screen_provider_config(),
+        pools=pools if pools is not None else build_key_pools(settings),
+        temperature=0.0,
+        max_tokens=settings.screen_max_tokens,
+        connect_timeout_s=3.0,
+        stall_timeout_s=settings.screen_timeout_s,
+        retries=0,
+        key_attempts=settings.screen_key_attempts,
+        reasoning_effort=settings.screen_reasoning_effort,
+    )
+    return engine
+
+
 def _build_engine(
     *,
     setting_prefix: str,
@@ -738,7 +843,7 @@ def _build_engine(
     #: Only a test passes this, the same way OpenAICompatibleAnswerEngine takes one: it is
     #: how a factory test can assert on the request a setting actually produces.
     transport: httpx.AsyncBaseTransport | None = None,
-) -> AnswerEngine | None:
+) -> OpenAICompatibleAnswerEngine | None:
     """Both stages' factory.
 
     Degrades rather than failing, like the caption engine: a server with no API key is still

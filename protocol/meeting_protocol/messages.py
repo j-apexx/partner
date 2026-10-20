@@ -78,6 +78,9 @@ class Ask(TypedDict):
 
     ``question`` is what the candidate typed, sent to the model in place of "What should I
     say?". Absent or blank means the ask key was pressed. At most 2000 characters.
+
+    ``screen: true`` says a ``screen`` message with a screenshot for this ask follows. Only
+    worth sending when ``Ready.screen`` is set.
     """
 
     type: Literal["ask"]
@@ -86,6 +89,24 @@ class Ask(TypedDict):
     system_prompt: str
     transcript: NotRequired[str]
     question: NotRequired[str]
+    screen: NotRequired[bool]
+
+
+class Screen(TypedDict):
+    """The screenshot for an ask that said one was coming (``Ask.screen``).
+
+    Its own message, sent after the ask rather than inside it, so taking and uploading the
+    screenshot never delays the pre-answer: only the answer proper waits for it, and only for
+    ``screen_wait_s``. A vision model reads it into text -- the problem statement, code, errors,
+    a slide -- and the answer proper is written from that and the transcript together.
+
+    ``image`` is a base64 JPEG or PNG data URL. Absent means the client could not take one, and
+    lets the answer proper stop waiting. A screenshot for any ask but the latest is ignored.
+    """
+
+    type: Literal["screen"]
+    ask_id: str
+    image: NotRequired[str]
 
 
 class Bye(TypedDict):
@@ -119,6 +140,9 @@ class Ready(TypedDict):
     #: which costs the bridge but not the answer -- and is worth knowing at connect time for
     #: the same reason as `answers`.
     answers_quick: NotRequired[str | None]
+    #: The screen-analysis engine, or None when screenshots are not used: the client should
+    #: then not take any. See ``Screen``.
+    screen: NotRequired[str | None]
     #: Which end is the authority on the transcript for this connection.
     #:
     #: ``server`` means the server is accumulating it against this hello's ``session_id``, so
@@ -262,7 +286,7 @@ class Error(TypedDict):
     message: str
 
 
-ClientMessage = Hello | Flush | SourceRestart | Ask | Bye
+ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | Bye
 ServerMessage = (
     Loading | Ready | Transcript | AnswerStart | AnswerDelta | AnswerEnd | Warning_ | Error
 )

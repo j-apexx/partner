@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from contracts import ANSWER_BRIEF, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+from contracts import ANSWER_BRIEF, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT, SCREEN_PROMPT
 
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
 #: dialect, so one engine drives them and the choice is a config string.
@@ -42,6 +42,18 @@ ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
 #: fastest thing that writes a usable sentence, and the next account over may have a faster.
 ANSWER_QUICK_DEFAULT_MODELS: dict[str, str] = {
     "groq": "openai/gpt-oss-20b",
+}
+
+#: Default model for *screen analysis*, per provider. Every entry has to read images, which
+#: none of the answer defaults above need to. Flash rather than Flash-Lite for Gemini, because
+#: reading code and small text off a screenshot is where the fast vision models differ most,
+#: and Flash reads them best. A named version, so it has to be moved on when Google retires it:
+#: a retired id shows up as `answer_bad_request` on the screen stage, and `screen_model` on the
+#: settings page overrides this without a deployment.
+SCREEN_DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.8-flash",
+    "groq": "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openrouter": "google/gemini-2.5-flash",
 }
 
 
@@ -301,6 +313,43 @@ class LlmSettings(BaseModel):
     #: over-claims regardless.
     answer_quick_can_finish: bool = True
 
+    # ------------------------------------------------------------------ screen analysis
+    # Every ask from the desktop client comes with a screenshot. A vision model reads it into
+    # text -- the problem statement, code, errors, a slide -- and the answer proper is written
+    # from that text and the transcript together. The pre-answer never sees it and never waits
+    # for it: only the answer proper does, and its text is held behind the pre-answer anyway,
+    # so the wait mostly costs nothing the candidate can see (see Session._analyse_screen).
+    #
+    # Two steps rather than an image sent to the answer model, because the answer models that
+    # reason best do not read images. Anything going wrong here -- no key, a slow model, a
+    # rejected image -- costs the screen text and nothing else: the answer goes ahead from the
+    # transcript alone.
+    #: `off` stops the client sending screenshots at all (it is told so in `ready`).
+    screen_provider: Literal["groq", "openrouter", "gemini", "off"] = "gemini"
+    #: Empty means SCREEN_DEFAULT_MODELS above. Must be a model that accepts images.
+    screen_model: str = ""
+    screen_base_url: str = ""
+    #: What the vision model is told to copy off the screen. Default: SCREEN_PROMPT in
+    #: contracts.py. A reply of exactly NOTHING adds nothing to the answer's prompt.
+    screen_prompt: str = Field(default=SCREEN_PROMPT, json_schema_extra={"multiline": True})
+    #: How long the answer proper waits for the screenshot to arrive after the ask. The client
+    #: sends the ask first and the screenshot a moment later, so the pre-answer never waits for
+    #: the capture or the upload.
+    screen_wait_s: float = 3.0
+    #: The limit on the analysis itself, once the screenshot is in.
+    screen_timeout_s: float = 8.0
+    #: A cap, because the output is read by the next model rather than a person and a page of
+    #: code is the most it should ever need. Shared with hidden reasoning on a thinking model.
+    screen_max_tokens: int | None = 2048
+    #: "low" keeps a thinking model like Flash from spending seconds before it starts copying.
+    #: Blank it for a model that rejects the parameter.
+    screen_reasoning_effort: str = "low"
+    #: Characters of the latest transcript the vision model is also given, from the end, whole
+    #: turns at a time -- only to point it at the part of a busy screen the question is about.
+    #: 0 sends the screenshot alone. ~600 covers the last couple of turns.
+    screen_context_chars: int = 0
+    screen_key_attempts: int = 2
+
     # --- key rotation ----------------------------------------------------------------
     # Each provider takes *several* keys (below), and one ask may try more than one of them.
     # See keypool.py for the mechanism; these are its bounds.
@@ -341,7 +390,9 @@ class LlmSettings(BaseModel):
     #: clamped to that limit regardless, as a backstop.
     ask_context_chars: int = 12000
 
-    @field_validator("answer_max_tokens", "answer_quick_max_tokens", mode="before")
+    @field_validator(
+        "answer_max_tokens", "answer_quick_max_tokens", "screen_max_tokens", mode="before"
+    )
     @classmethod
     def _blank_is_no_cap(cls, value: object) -> object:
         # An empty string has to mean "no cap", the way blanking `answer_reasoning_effort`
@@ -391,6 +442,15 @@ class LlmSettings(BaseModel):
             base_url=self.answer_quick_base_url,
             model=self.answer_quick_model,
             default_model=ANSWER_QUICK_DEFAULT_MODELS.get(self.answer_quick_provider, ""),
+        )
+
+    def screen_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """The same, for screen analysis."""
+        return self._provider_config(
+            self.screen_provider,
+            base_url=self.screen_base_url,
+            model=self.screen_model,
+            default_model=SCREEN_DEFAULT_MODELS.get(self.screen_provider, ""),
         )
 
     def answers_enabled(self) -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -14,6 +15,7 @@ from conftest import (
     FakeCaptionEngine,
     FakeControlStore,
     FakePersistence,
+    FakeScreenEngine,
     FakeTranscriber,
     HangingRecorder,
     clicks,
@@ -52,6 +54,7 @@ TEST_SETTINGS = dict(
     # this line the whole suite would quietly start calling Groq on a machine with a key.
     answer_provider="off",
     answer_quick_provider="off",
+    screen_provider="off",
     # Send every delta straight through, so assertions do not depend on wall-clock timing.
     answer_delta_flush_ms=0,
 )
@@ -74,6 +77,7 @@ def make_client(
     caption_engine=None,
     answer_engine=None,
     quick_answer_engine=None,
+    screen_engine=None,
     persistence=None,
     **overrides,
 ) -> TestClient:
@@ -88,6 +92,7 @@ def make_client(
         caption_engine=caption_engine,
         answer_engine=answer_engine,
         quick_answer_engine=quick_answer_engine,
+        screen_engine=screen_engine,
         # Left as None by almost every test in this file, which is the point: with no store
         # configured the server must behave exactly as it did before persistence existed, and
         # every assertion here is the regression gate for that.
@@ -2001,3 +2006,250 @@ def test_a_typed_question_is_recorded():
             ask_typed(ws, "What about BFD timers?")
             assert next_of(ws, "answer_end")["reason"] == "stop"
     assert persistence.recorder.asks[0].question == "What about BFD timers?"
+
+
+# ---------------------------------------------------------------- screenshots
+
+SHOT = "data:image/jpeg;base64,/9j/AAAA"
+
+
+def ask_with_screen(ws, *, ask_id="a1", transcript="They: solve the problem on screen") -> None:
+    ws.send_json(
+        {
+            "type": "ask",
+            "ask_id": ask_id,
+            "system_prompt": "help me",
+            "transcript": transcript,
+            "screen": True,
+        }
+    )
+
+
+def send_screen(ws, *, ask_id="a1", image: object | None = SHOT) -> None:
+    message: dict = {"type": "screen", "ask_id": ask_id}
+    if image is not None:
+        message["image"] = image
+    ws.send_json(message)
+
+
+def test_ready_advertises_the_screen_engine_only_with_an_answer_engine():
+    with make_client(answer_engine=FakeAnswerEngine(), screen_engine=FakeScreenEngine()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["screen"] == "fake screen"
+    with make_client(answer_engine=FakeAnswerEngine()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["screen"] is None
+    with make_client(screen_engine=FakeScreenEngine()) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            assert hello(ws)["screen"] is None
+
+
+def test_the_screen_reaches_the_full_answer_and_not_the_pre_answer():
+    quick = FakeAnswerEngine(["bridge"])
+    primary = FakeAnswerEngine(["answer"], first_delay=0.05)
+    screen = FakeScreenEngine(["Reverse a linked list."])
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, screen_engine=screen
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            deltas, reason = drain_staged_answer(ws)
+    assert reason == "stop"
+    assert staged_text(deltas, "quick") == "bridge"
+    assert staged_text(deltas, "primary") == "answer"
+    assert screen.calls[0][1] == SHOT
+    # No transcript with the image unless screen_context_chars asks for it.
+    assert screen.calls[0][2] is None
+    assert primary.screens == ["Reverse a linked list."]
+    assert quick.screens == [None]
+
+
+def test_a_slow_screen_analysis_does_not_delay_the_pre_answer():
+    """The rule this feature was built around: only the full answer waits for the screen."""
+    quick = FakeAnswerEngine(["bridge"])
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(["code on screen"], delay=0.6)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, screen_engine=screen
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            asked = time.monotonic()
+            ask_with_screen(ws)
+            send_screen(ws)
+            first = next_of(ws, "answer_delta")
+            first_after = time.monotonic() - asked
+            deltas, reason = drain_staged_answer(ws)
+    assert first["stage"] == "quick"
+    assert first_after < 0.4
+    assert reason == "stop"
+    assert primary.screens == ["code on screen"]
+
+
+def test_a_screenshot_that_never_comes_does_not_stop_the_answer():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine()
+    with make_client(answer_engine=primary, screen_engine=screen, screen_wait_s=0.1) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            text, reason = drain_answer(ws)
+    assert (text, reason) == ("answer", "stop")
+    assert screen.calls == []
+    assert primary.screens == [None]
+
+
+def test_a_screen_message_without_an_image_ends_the_wait_at_once():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine()
+    with make_client(answer_engine=primary, screen_engine=screen, screen_wait_s=30) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            asked = time.monotonic()
+            ask_with_screen(ws)
+            send_screen(ws, image=None)
+            text, reason = drain_answer(ws)
+            assert time.monotonic() - asked < 5
+    assert (text, reason) == ("answer", "stop")
+    assert screen.calls == []
+
+
+@pytest.mark.parametrize(
+    "image", [7, "data:text/plain;base64,aGk=", "data:image/jpeg;base64," + "A" * 8_000_000]
+)
+def test_a_bad_screenshot_is_ignored_and_the_answer_goes_ahead(image):
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine()
+    with make_client(answer_engine=primary, screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws, image=image)
+            text, reason = drain_answer(ws)
+    assert (text, reason) == ("answer", "stop")
+    assert screen.calls == []
+
+
+def test_a_screenshot_for_a_superseded_ask_is_ignored():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(["the second screen"])
+    with make_client(answer_engine=primary, screen_engine=screen, screen_wait_s=5) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, ask_id="first")
+            ask_with_screen(ws, ask_id="second")
+            send_screen(ws, ask_id="first", image="data:image/jpeg;base64,b2xk")
+            send_screen(ws, ask_id="second")
+            text, reason = drain_answer(ws, ask_id="second")
+    assert (text, reason) == ("answer", "stop")
+    assert [call[1] for call in screen.calls] == [SHOT]
+    assert primary.screens[-1] == "the second screen"
+
+
+def test_a_screen_with_nothing_about_the_interview_adds_nothing():
+    primary = FakeAnswerEngine(["answer"])
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "a question")])
+    with make_client(
+        answer_engine=primary,
+        screen_engine=FakeScreenEngine(["NOTHING"]),
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert primary.screens == [None]
+    record = next(s for s in persistence.recorder.asks[0].stages if s.stage == "screen")
+    assert (record.reason, record.shown) == ("nothing", False)
+
+
+def test_a_failing_screen_analysis_is_silent_and_the_answer_goes_ahead():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(error=AnswerError("answer_rate_limited", "slow down"))
+    with make_client(answer_engine=primary, screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            seen = collect_until_end(ws)
+    assert not [m for m in seen if m["type"] in ("error", "warning")]
+    assert seen[-1]["reason"] == "stop"
+    assert primary.screens == [None]
+
+
+def test_a_stalled_screen_analysis_is_cut_off_and_keeps_what_it_read():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(["Problem: two sum."], stall=True)
+    with make_client(answer_engine=primary, screen_engine=screen, screen_timeout_s=0.1) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert drain_answer(ws) == ("answer", "stop")
+    assert primary.screens == ["Problem: two sum."]
+
+
+def test_the_transcript_tail_goes_to_the_screen_model_when_asked_for():
+    screen = FakeScreenEngine(["ok"])
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=screen,
+        screen_context_chars=600,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, transcript="They: look at part two")
+            send_screen(ws)
+            drain_answer(ws)
+    assert screen.calls[0][2] == "They: look at part two"
+
+
+def test_an_ask_without_a_screen_flag_never_waits_for_one():
+    """The CLI client, and a desktop client told screenshots are off."""
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine()
+    with make_client(answer_engine=primary, screen_engine=screen, screen_wait_s=30) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            asked = time.monotonic()
+            ask(ws)
+            assert drain_answer(ws) == ("answer", "stop")
+            assert time.monotonic() - asked < 5
+    assert screen.calls == []
+
+
+def test_the_screen_analysis_is_recorded_without_the_image():
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "a question")])
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=FakeScreenEngine(["def f(): pass"]),
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    stages = persistence.recorder.asks[0].stages
+    record = next(s for s in stages if s.stage == "screen")
+    assert record.text == "def f(): pass"
+    assert (record.reason, record.shown) == ("stop", True)
+    assert record.first_token_at is not None
+    assert all(SHOT not in (s.text + s.system_prompt) for s in stages)
+
+
+def test_an_ask_without_a_screenshot_records_no_screen_stage():
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "a question")])
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=FakeScreenEngine(),
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            assert next_of(ws, "answer_end")["reason"] == "stop"
+    assert [s.stage for s in persistence.recorder.asks[0].stages] == ["primary"]

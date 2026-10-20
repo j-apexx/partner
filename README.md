@@ -360,6 +360,27 @@ stops talking (VAD hangover, then whisper), and you press the key well inside th
 at ask time the question usually exists *only* as a live caption. Without it you would get a
 good answer to the previous question.
 
+### What is on screen
+
+The desktop client also sends a **screenshot** with every ask: the hotkey, the Ask button, or a
+typed question. A vision model (`screen_provider` / `screen_model`, Gemini Flash by default)
+copies out what on screen matters for the interview: the problem statement, code, error
+messages, a shared slide or diagram. The full answer is then written from that text and the
+transcript together. Everything else on the screen is ignored, and the image itself is never
+stored. The copied text is recorded with the ask and shown on the session page.
+
+The pre-answer never sees the screenshot and never waits for it. The ask goes out first and the
+screenshot follows as its own message, so only the full answer waits for it. That wait is mostly
+hidden, because the full answer is held behind the pre-answer anyway. If no screenshot arrives
+within `screen_wait_s`, or the vision model fails or takes longer than `screen_timeout_s`, the
+full answer goes ahead from the transcript alone. `screen_context_chars` also sends the vision
+model the last few turns, to point it at the right part of a busy screen. It is off by default.
+
+This needs a Gemini key (`POST /v1/config/llm/keys/gemini`), or `screen_provider` pointed at
+another provider with a vision model. `screen_provider: "off"` stops the client taking
+screenshots at all. The client's own windows are excluded from screen capture on Windows 10
+2004+ and macOS, so they appear in neither the screenshot nor the meeting app's screen share.
+
 ### Configuring it
 
 The key lives on the server, not in the client — and in the server's **database**, not in a

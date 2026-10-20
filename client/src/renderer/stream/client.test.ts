@@ -1,0 +1,125 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { SessionConfig } from '@shared/types'
+
+import { StreamSession, type StreamEvents } from './client'
+
+/** Just enough of a browser WebSocket to see what the session sends, and in what order. */
+class FakeSocket {
+  static readonly OPEN = 1
+  static last: FakeSocket | null = null
+  readyState = 0
+  bufferedAmount = 0
+  sent: unknown[] = []
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: ((event: { code: number; reason: string }) => void) | null = null
+
+  constructor(readonly url: string) {
+    FakeSocket.last = this
+  }
+
+  send(data: unknown): void {
+    this.sent.push(typeof data === 'string' ? JSON.parse(data) : data)
+  }
+
+  close(): void {}
+
+  open(): void {
+    this.readyState = FakeSocket.OPEN
+    this.onopen?.()
+  }
+
+  receive(message: object): void {
+    this.onmessage?.({ data: JSON.stringify(message) })
+  }
+
+  /** The JSON messages of one type, in the order they were sent. */
+  messages(type: string): Record<string, unknown>[] {
+    return this.sent.filter(
+      (message): message is Record<string, unknown> =>
+        typeof message === 'object' && message !== null && (message as { type?: unknown }).type === type,
+    )
+  }
+}
+
+const config: SessionConfig = {
+  streamUrl: 'ws://test/v1/stream',
+  token: null,
+  sessionId: 'session',
+  systemPrompt: 'notes',
+  profileId: null,
+  askShortcut: 'Control+Space',
+  language: 'en',
+  captureMic: true,
+  captureSpeaker: false,
+  wavMic: '',
+  wavSpeaker: '',
+  wavMicDelayS: 0,
+}
+
+const events: StreamEvents = {
+  status: () => undefined,
+  notice: () => undefined,
+  connection: () => undefined,
+  delta: () => undefined,
+  end: () => undefined,
+  transcript: () => undefined,
+}
+
+function connect(captureScreen?: () => Promise<string | null>, screen: string | null = 'gemini') {
+  const session = new StreamSession(config, events, { captureScreen })
+  session.start()
+  const socket = FakeSocket.last!
+  socket.open()
+  socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq', screen })
+  return { session, socket }
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+describe('the screenshot sent with an ask', () => {
+  beforeEach(() => {
+    vi.stubGlobal('WebSocket', FakeSocket)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('goes out after the ask, which is never held back for it', async () => {
+    let finish: (image: string | null) => void = () => undefined
+    const capture = () => new Promise<string | null>((resolve) => (finish = resolve))
+    const { session, socket } = connect(capture)
+
+    const askId = session.ask('What is the complexity?')
+    // On the wire already, before the screenshot exists.
+    expect(socket.messages('ask')).toEqual([
+      { type: 'ask', ask_id: askId, system_prompt: 'notes', question: 'What is the complexity?', screen: true },
+    ])
+    expect(socket.messages('screen')).toEqual([])
+
+    finish('data:image/jpeg;base64,AAAA')
+    await flush()
+    expect(socket.messages('screen')).toEqual([
+      { type: 'screen', ask_id: askId, image: 'data:image/jpeg;base64,AAAA' },
+    ])
+  })
+
+  it('says so when none could be taken, so the server stops waiting', async () => {
+    const { session, socket } = connect(() => Promise.reject(new Error('no screen')))
+    const askId = session.ask('typed')
+    await flush()
+    expect(socket.messages('screen')).toEqual([{ type: 'screen', ask_id: askId }])
+  })
+
+  it('is not taken when the server does not read screens', async () => {
+    const capture = vi.fn(async () => 'data:image/jpeg;base64,AAAA')
+    const { session, socket } = connect(capture, null)
+    session.ask('typed')
+    await flush()
+    expect(capture).not.toHaveBeenCalled()
+    expect(socket.messages('ask')[0]).not.toHaveProperty('screen')
+    expect(socket.messages('screen')).toEqual([])
+  })
+})
