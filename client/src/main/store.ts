@@ -55,6 +55,7 @@ export const DEFAULT_SETTINGS: ClientSettings = {
   wavMic: '',
   wavSpeaker: '',
   wavMicDelayS: 2,
+  hideFromSharing: false,
 }
 
 let file = ''

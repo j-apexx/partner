@@ -109,6 +109,13 @@ header breaks two test suites rather than one client at runtime.
 `floating` level, parked top-right, dragged by its header. A normal window would sit behind
 Teams the moment you clicked back into it, which is every moment that matters.
 
+Its toolbar is icon buttons, each named in its tooltip:
+- **Ask**, the spark.
+- **Captions**, the CC box.
+- **Hide from screen sharing**, the monitor. It hides this window and the caption window, never
+  the main one. It is struck through while on, and remembered between sessions.
+- **Collapse** to the header, and **End session**.
+
 ## Audio
 
 ```

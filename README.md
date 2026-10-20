@@ -392,8 +392,13 @@ said, not the screen.
 
 This needs a Gemini key (`POST /v1/config/llm/keys/gemini`), or `screen_provider` pointed at
 another provider with a vision model. `screen_provider: "off"` stops the client taking
-screenshots at all. The client's own windows are excluded from screen capture on Windows 10
-2004+ and macOS, so they appear in neither the screenshot nor the meeting app's screen share.
+screenshots at all. On Windows 10 2004+ and macOS the client's own windows are left out of the
+screenshot, so the overlay never covers the screen it is about. They are hidden from capture
+only for the instant the screenshot is taken. The rest of the time a screen share or recording
+shows them like any other window, unless you turn on the monitor button in the session
+toolbar. That keeps the session and caption windows out of screen shares and recordings until
+you turn it off again; the main window is always shown. The setting is remembered for the next
+session.
 
 ### Configuring it
 

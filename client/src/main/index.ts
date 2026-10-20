@@ -32,6 +32,7 @@ import { captureScreen } from './screenshot'
 import {
   broadcast,
   captionsWindow,
+  setHiddenFromSharing,
   setSessionCollapsed,
   sessionDragEnd,
   sessionDragMove,
@@ -146,6 +147,13 @@ function register(): void {
     if (sender(event) === sessionWindow()) sessionDragMove()
   })
   ipcMain.on('ms:window:dragEnd', () => sessionDragEnd())
+  // The session toolbar's switch. Remembered, so it is still on in the next session.
+  handle('ms:window:setHiddenFromSharing', (hidden: boolean) => {
+    const value = Boolean(hidden)
+    store.updateSettings({ hideFromSharing: value })
+    setHiddenFromSharing(value)
+    return value
+  })
   ipcMain.on('ms:window:setCollapsed', (event, collapsed: unknown) => {
     if (sender(event) === sessionWindow()) setSessionCollapsed(Boolean(collapsed))
   })
@@ -337,6 +345,7 @@ function serveLoopbackAudio(): void {
 
 app.whenReady().then(() => {
   store.load()
+  setHiddenFromSharing(store.settings().hideFromSharing)
   setBearer(store.session()?.token ?? null)
   // Any 401 ends the session: the server revokes tokens on logout, on a password change, on a
   // demotion and when an account is deleted, so the request that discovers it has to act.

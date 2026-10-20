@@ -44,6 +44,9 @@ export function Session() {
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
+  // Whether this window and the caption window are kept out of the meeting's screen share.
+  // Remembered across sessions; read from the settings on open.
+  const [hiddenFromSharing, setHiddenFromSharing] = useState(false)
   // A question typed at the bottom of the window, sent in place of "What should I say?".
   const [draft, setDraft] = useState('')
   // The same text, for the ask key's listener, which is registered once and would otherwise
@@ -54,6 +57,14 @@ export function Session() {
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    void window.ms.settings.get().then((settings) => setHiddenFromSharing(settings.hideFromSharing))
+  }, [])
+
+  const toggleHiddenFromSharing = () => {
+    void window.ms.window.setHiddenFromSharing(!hiddenFromSharing).then(setHiddenFromSharing)
+  }
 
   useLayoutEffect(() => {
     window.ms.window.setCollapsed(collapsed)
@@ -233,42 +244,49 @@ export function Session() {
             {connection === 'open' ? 'Live' : connection === 'connecting' ? 'Connecting' : 'Offline'}
           </p>
         </div>
-        <div className="flex items-center gap-1">
-          <Button variant="primary" size="sm" onClick={ask} disabled={connection !== 'open'}>
-            Ask
-          </Button>
-          <Button
-            variant={captionsOpen ? 'ghost' : 'subtle'}
-            size="sm"
-            title={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
-            aria-pressed={captionsOpen}
+        <div className="flex items-center gap-0.5">
+          <IconButton
+            label={shortcut ? `Ask (${shortcut})` : 'Ask'}
+            tone="primary"
+            onClick={ask}
+            disabled={connection !== 'open'}
+          >
+            {/* A spark: answer now. */}
+            <path d="M8 1.75l1.55 4.2 4.2 1.55-4.2 1.55L8 13.25l-1.55-4.2-4.2-1.55 4.2-1.55z" />
+          </IconButton>
+          <IconButton
+            label={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
+            pressed={captionsOpen}
             onClick={() => window.ms.captions.toggle()}
           >
-            Caption
-          </Button>
-          <button
-            type="button"
-            title={collapsed ? 'Expand' : 'Collapse'}
-            aria-label={collapsed ? 'Expand' : 'Collapse'}
-            aria-expanded={!collapsed}
+            {/* Closed captions: "CC" in a box. */}
+            <rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1.75" />
+            <path d="M7 6.4a1.7 1.7 0 1 0 0 3.2M11.5 6.4a1.7 1.7 0 1 0 0 3.2" />
+          </IconButton>
+          <IconButton
+            label={
+              hiddenFromSharing
+                ? 'Session and caption windows hidden from screen sharing. Click to show them'
+                : 'Session and caption windows visible in screen sharing. Click to hide them'
+            }
+            pressed={hiddenFromSharing}
+            onClick={toggleHiddenFromSharing}
+          >
+            {/* A monitor, struck through while the windows are kept off it. */}
+            <rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.5" />
+            <path d="M5.5 13.75h5M8 11v2.75" />
+            {hiddenFromSharing ? <path d="M2 1.5l12 12" /> : null}
+          </IconButton>
+          <IconButton
+            label={collapsed ? 'Expand' : 'Collapse'}
+            expanded={!collapsed}
             onClick={() => setCollapsed((previous) => !previous)}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
           >
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-              {collapsed ? <path d="M3 8h10M8 3v10" /> : <path d="M3 8h10" />}
-            </svg>
-          </button>
-          <button
-            type="button"
-            title="End session"
-            aria-label="End session"
-            onClick={() => void end()}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-red-500 hover:text-white"
-          >
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-              <path d="M4 4l8 8M12 4l-8 8" />
-            </svg>
-          </button>
+            {collapsed ? <path d="M3 8h10M8 3v10" /> : <path d="M3 8h10" />}
+          </IconButton>
+          <IconButton label="End session" tone="danger" onClick={() => void end()}>
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </IconButton>
         </div>
       </header>
 
@@ -338,6 +356,63 @@ export function Session() {
         </Button>
       </form>
     </div>
+  )
+}
+
+/**
+ * One toolbar button: an icon, with its name as the tooltip and the accessible label. `pressed`
+ * marks a switch that is on; `primary` is the one action the window is for.
+ */
+function IconButton({
+  label,
+  onClick,
+  children,
+  tone = 'default',
+  pressed,
+  expanded,
+  disabled = false,
+}: {
+  label: string
+  onClick: () => void
+  children: React.ReactNode
+  tone?: 'default' | 'primary' | 'danger'
+  pressed?: boolean
+  expanded?: boolean
+  disabled?: boolean
+}) {
+  const colours =
+    tone === 'primary'
+      ? 'bg-accent-500 text-white hover:bg-accent-400'
+      : tone === 'danger'
+        ? 'text-zinc-500 hover:bg-red-500 hover:text-white'
+        : pressed
+          ? 'bg-accent-500/20 text-accent-300 hover:bg-accent-500/30'
+          : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100'
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      aria-pressed={pressed}
+      aria-expanded={expanded}
+      disabled={disabled}
+      onClick={onClick}
+      className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40 ${colours}`}
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        {children}
+      </svg>
+    </button>
   )
 }
 

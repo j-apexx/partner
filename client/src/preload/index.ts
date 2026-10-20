@@ -67,6 +67,8 @@ const bridge = {
     minimize: () => ipcRenderer.send('ms:window:minimize'),
     toggleMaximize: () => ipcRenderer.send('ms:window:toggleMaximize'),
     close: () => ipcRenderer.send('ms:window:close'),
+    /** Keep the session and caption windows out of screen sharing and recordings, or not. Remembered. */
+    setHiddenFromSharing: (hidden: boolean) => invoke<boolean>('ms:window:setHiddenFromSharing', hidden),
     /** The overlay only: shrink to the header, or open back up. */
     setCollapsed: (collapsed: boolean) => ipcRenderer.send('ms:window:setCollapsed', collapsed),
     /** The overlay only: move the window with the cursor, from a press anywhere on the page. */

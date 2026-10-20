@@ -95,6 +95,8 @@ export interface ClientSettings {
   wavSpeaker: string
   /** Dev only: delay the mic replay, so two test streams interleave rather than overlap. */
   wavMicDelayS: number
+  /** Keep the session and caption windows out of screen sharing and recordings (the session toolbar's switch). */
+  hideFromSharing: boolean
 }
 
 /** What the overlay needs to open its socket. Fetched once, by the session window. */

@@ -3,14 +3,17 @@
  * shared slide, an error message.
  *
  * Taken of the display under the cursor. With the hotkey that is the screen being looked at,
- * which is where the interview is. This app's own windows are excluded from capture (see
- * `hideFromCapture` in `windows.ts`), so the overlay never covers what it is asking about.
+ * which is where the interview is. This app's own windows are left out of it, for the moment it
+ * is taken only (see `hiddenFromCapture` in `windows.ts`), so the overlay never covers what it is
+ * asking about.
  *
  * Scaled so its long edge is at most 1920 pixels, which keeps code legible to the vision model,
  * and sent as a JPEG, a few hundred kilobytes, over the same socket as the audio.
  */
 
 import { desktopCapturer, screen } from 'electron'
+
+import { hiddenFromCapture } from './windows'
 
 const MAX_EDGE = 1920
 const JPEG_QUALITY = 80
@@ -22,11 +25,13 @@ export async function captureScreen(): Promise<string | null> {
   const width = Math.round(display.size.width * scale)
   const height = Math.round(display.size.height * scale)
   const shrink = Math.min(1, MAX_EDGE / Math.max(width, height))
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width: Math.round(width * shrink), height: Math.round(height * shrink) },
-    fetchWindowIcons: false,
-  })
+  const sources = await hiddenFromCapture(() =>
+    desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: Math.round(width * shrink), height: Math.round(height * shrink) },
+      fetchWindowIcons: false,
+    }),
+  )
   // `display_id` can be empty on Linux, where the first screen is the best guess there is.
   const source = sources.find((candidate) => candidate.display_id === String(display.id)) ?? sources[0]
   if (!source || source.thumbnail.isEmpty()) return null

@@ -91,15 +91,68 @@ function common() {
   }
 }
 
+/** How many screenshots are being taken right now; the windows stay hidden until the last ends. */
+let captureHolds = 0
 /**
- * Leave this window out of every screen capture: screen shares, recordings, and the screenshot
- * each ask sends (see `screenshot.ts`), which should show the interview rather than this app.
+ * The toolbar's switch: keep the session and caption windows out of every capture -- the
+ * meeting app's screen share and recordings included -- not just out of this app's own
+ * screenshots. Those two only: the main window is not touched by it.
+ */
+let hideFromSharing = false
+
+/** Whether the windows are hidden from screen sharing. */
+export function hiddenFromSharing(): boolean {
+  return hideFromSharing
+}
+
+/** Hide the session and caption windows from screen sharing and recordings, or show them again. */
+export function setHiddenFromSharing(hidden: boolean): void {
+  hideFromSharing = hidden
+  applyCaptureState()
+}
+
+/**
+ * Leave this app's windows out of screen capture while `take` runs, and only then: the
+ * screenshot each ask sends (see `screenshot.ts`) should show the interview rather than the
+ * overlay sitting on top of it. The rest of the time the windows are captured like any other,
+ * screen shares and recordings included.
  *
  * Windows 10 2004 and later leave the area empty, so whatever is underneath is captured instead;
- * macOS does the same. Other platforms ignore it, and the window is captured as usual.
+ * macOS does the same. Other platforms ignore it, and the windows are in the screenshot.
+ *
+ * The exclusion applies from the next frame the desktop composes, not the instant it is set, so
+ * there is a short wait before `take`. Nothing waits on the screenshot but the full answer, which
+ * waits seconds for it anyway. A meeting app sharing the screen at that moment loses the windows
+ * for the same fraction of a second.
  */
-function hideFromCapture(window: BrowserWindow): void {
-  window.setContentProtection(true)
+export async function hiddenFromCapture<T>(take: () => Promise<T>): Promise<T> {
+  // Already hidden by a screenshot still being taken means nothing to wait for. The switch alone
+  // does not count: it leaves the main window captured.
+  const alreadyHidden = captureHolds > 0
+  captureHolds += 1
+  applyCaptureState()
+  try {
+    if (!alreadyHidden) await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MS))
+    return await take()
+  } finally {
+    captureHolds -= 1
+    applyCaptureState()
+  }
+}
+
+/** A few frames at 60Hz: enough for the compositor to have drawn one without the windows. */
+const CAPTURE_SETTLE_MS = 80
+
+/**
+ * Every window is hidden from capture while a screenshot is being taken. The session and caption
+ * windows also while the switch is on; the main window never for the switch.
+ */
+function applyCaptureState(window?: BrowserWindow): void {
+  for (const each of window ? [window] : [main, session, captions]) {
+    if (!each || each.isDestroyed()) continue
+    const followsSwitch = each === session || each === captions
+    each.setContentProtection(captureHolds > 0 || (followsSwitch && hideFromSharing))
+  }
 }
 
 /** A link to the dashboard or the docs opens in the real browser, never in here. */
@@ -126,7 +179,7 @@ export function openMain(): BrowserWindow {
     title: 'meeting-support',
   })
   externalLinksOutside(main)
-  hideFromCapture(main)
+  applyCaptureState(main)
   main.once('ready-to-show', () => main?.show())
   main.on('closed', () => {
     main = null
@@ -159,7 +212,7 @@ export function openSession(): BrowserWindow {
     title: 'meeting-support session',
   })
   externalLinksOutside(session)
-  hideFromCapture(session)
+  applyCaptureState(session)
   // `floating` rather than plain `true`: it has to stay above a maximised meeting window, and
   // the higher levels ("screen-saver") also sit above OS dialogs, which is not ours to do.
   session.setAlwaysOnTop(true, 'floating')
@@ -256,7 +309,7 @@ export function toggleCaptions(): void {
     title: 'meeting-support caption',
   })
   externalLinksOutside(captions)
-  hideFromCapture(captions)
+  applyCaptureState(captions)
   captions.setAlwaysOnTop(true, 'floating')
   captions.once('ready-to-show', () => captions?.show())
   captions.on('closed', () => {
