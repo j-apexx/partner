@@ -41,6 +41,19 @@ from meeting_protocol import SOURCE_LABELS
 OMISSION_MARKER = "[earlier conversation omitted]"
 
 
+#: The source of a screen turn: what was read off the candidate's screen when they asked,
+#: stored in the transcript at that point so later answers can see it (see
+#: `StoreRecorder.append_screen`). Server-only and never an audio source, so it is not in the
+#: protocol's SOURCE_LABELS, which the wire validates audio frames against.
+SOURCE_SCREEN = 2
+
+#: Rendered around a screen turn. A screen turn is many lines (code, a problem statement)
+#: where every other turn is one, so it is fenced: the model can tell where it ends, and
+#: `recent_transcript` keeps or drops it whole instead of cutting it in half.
+SCREEN_TURN_START = "[My screen at this point:]"
+SCREEN_TURN_END = "[End of screen]"
+
+
 def label(source: int) -> str:
     """``"You"`` / ``"They"``, or ``srcN`` for a source this build does not know.
 
@@ -49,7 +62,18 @@ def label(source: int) -> str:
     rather than raise -- a session can carry a source the server was never told about, since
     `Session.on_audio` creates state for one on demand.
     """
+    if source == SOURCE_SCREEN:
+        return "Screen"
     return SOURCE_LABELS.get(source, f"src{source}")
+
+
+def render_screen_turn(text: str) -> list[str]:
+    """A screen turn's lines: the fence, the text with blank lines dropped, the fence."""
+    body = [line.rstrip() for line in text.strip().splitlines() if line.strip()]
+    # A line that is the end fence would end the block early; the vision model has no reason
+    # to write one, but this is the one string that must not appear inside.
+    body = [line for line in body if line.strip() != SCREEN_TURN_END]
+    return [SCREEN_TURN_START, *body, SCREEN_TURN_END]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +110,11 @@ def render_transcript(
     recent thing said and the least certain. The caller decides which are still live (the
     client's rule is a TTL of 8s on arrival) and in what order; they are emitted as given.
 
+    A screen turn (``SOURCE_SCREEN``) is rendered where it was stored, between the spoken turns
+    around it, as a fenced block of lines rather than one labelled line -- see
+    `render_screen_turn`. It also ends the paragraph before it, so the same speaker on either
+    side of a screen reading stays two paragraphs.
+
     ``omitted`` puts the omission marker on the first line, for a transcript whose oldest turns
     were dropped before it got here. Exactly one marker is ever emitted, and only at the top --
     `recent_transcript` relies on that when it trims further.
@@ -100,11 +129,20 @@ def render_transcript(
             # `add_final`; the server has no equivalent gate, so it happens here instead --
             # otherwise a blank line would merge two different speakers into one paragraph.
             continue
-        if merged and merged[-1].source == turn.source:
+        if (
+            merged
+            and merged[-1].source == turn.source
+            # Two readings of the screen are two moments, never one paragraph.
+            and turn.source != SOURCE_SCREEN
+        ):
             merged[-1] = Turn(turn.source, f"{merged[-1].text} {text}", turn.turn_no)
         else:
             merged.append(Turn(turn.source, text, turn.turn_no))
-    lines.extend(f"{label(turn.source)}: {turn.text}" for turn in merged)
+    for turn in merged:
+        if turn.source == SOURCE_SCREEN:
+            lines.extend(render_screen_turn(turn.text))
+        else:
+            lines.append(f"{label(turn.source)}: {turn.text}")
 
     for turn in partials:
         text = turn.text.strip()

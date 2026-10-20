@@ -278,3 +278,78 @@ async def test_captions_whose_final_never_comes_are_settled():
     assert resolved.text == "They (still speaking): a question"
     rec.note_partial(1, "", 4.0)  # cleared off the screen
     assert (await rec.resolve_transcript("They: fallback")).source == "client"
+
+
+# ---------------------------------------------------------------- screen readings
+
+
+class _ListStore:
+    """Just enough of `TranscriptStore` to hand out turn numbers."""
+
+    def __init__(self) -> None:
+        self.rows: list = []
+
+    async def append(
+        self, meeting_id, *, connection_id, source, text, start, end, seq, reason, at=None
+    ):
+        from store.records import TurnRecord
+
+        record = TurnRecord(
+            turn_no=len(self.rows) + 1,
+            source=source,
+            text=text,
+            start=start,
+            end=end,
+            seq=seq,
+            reason=reason,
+            at=at or datetime.now(UTC),
+        )
+        self.rows.append(record)
+        return record
+
+
+def _screen_recorder():
+    rec = _caption_recorder()
+    rec._store = _ListStore()
+    return rec
+
+
+async def test_a_screen_reading_lands_in_the_transcript_where_it_was_taken():
+    from transcript import SCREEN_TURN_END, SCREEN_TURN_START, SOURCE_SCREEN
+
+    rec = _screen_recorder()
+    await rec.append_final(
+        source=1, text="Have a look.", start=0.0, end=1.0, seq=0, reason="silence"
+    )
+    taken = datetime(2026, 10, 20, 9, 0, tzinfo=UTC)
+    assert await rec.append_screen("def bfs(graph):\n    pass", at=taken)
+    await rec.append_final(source=0, text="Sure.", start=0.0, end=1.0, seq=0, reason="silence")
+
+    row = rec._store.rows[1]
+    assert (row.source, row.reason, row.at, row.turn_no) == (SOURCE_SCREEN, "screen", taken, 2)
+    resolved = await rec.resolve_transcript(None)
+    assert resolved.text.split("\n") == [
+        "They: Have a look.",
+        SCREEN_TURN_START,
+        "def bfs(graph):",
+        "    pass",
+        SCREEN_TURN_END,
+        "You: Sure.",
+    ]
+
+
+async def test_the_same_screen_read_again_is_kept_once():
+    rec = _screen_recorder()
+    now = datetime.now(UTC)
+    problem = "Two sum. Given nums and target, return the indices of the two numbers. " * 3
+    assert await rec.append_screen(problem, at=now)
+    # A vision model reads one screen slightly differently each time.
+    assert not await rec.append_screen(problem.replace("indices", "indexes", 1), at=now)
+    assert await rec.append_screen("def two_sum(nums, target):\n    seen = {}", at=now)
+    assert len(rec._store.rows) == 2
+
+
+async def test_a_screen_reading_needs_a_live_transcript_store():
+    rec = _caption_recorder()  # Postgres alone: the client owns the transcript
+    assert not await rec.append_screen("code", at=datetime.now(UTC))
+    assert not await NULL_RECORDER.append_screen("code", at=datetime.now(UTC))

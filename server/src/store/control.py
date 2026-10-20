@@ -479,6 +479,9 @@ class ControlStore(Protocol):
     ) -> list[TurnRow]:
         """Stored finals in ``turn_no`` order -- the only ordering there is; see ``models.py``.
 
+        Spoken turns only: the screen readings stored alongside them (``SOURCE_SCREEN``) are
+        for the answer models and are left out.
+
         Only finals are stored, so a transcript read back here is missing whatever was still
         being spoken. The caption that mattered at ask time is in ``Ask.transcript`` instead.
 

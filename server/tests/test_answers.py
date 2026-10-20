@@ -184,6 +184,12 @@ def test_a_blank_typed_question_is_the_ask_key():
     assert user_turn("They: why us?", "  ") == user_turn("They: why us?")
 
 
+def test_a_note_follows_the_question_and_ends_the_user_turn():
+    turn = user_turn("They: why us?", "explain the code", note="(a reminder)")
+    assert turn.endswith(f"{TYPED_QUESTION_LABEL} explain the code\n\n(a reminder)")
+    assert user_turn("They: why us?", note="  ") == user_turn("They: why us?")
+
+
 # ---------------------------------------------------------------- the verdict line
 
 
@@ -1057,8 +1063,47 @@ def test_the_screen_model_can_be_overridden():
 def test_only_the_answer_contract_mentions_the_screen_label():
     """The answer proper is told what the screen section is; the pre-answer that the screen is
     not something it can see."""
-    assert SCREEN_LABEL in OUTPUT_CONTRACT
-    assert "cannot see my screen" in QUICK_OUTPUT_CONTRACT
+    full, quick = " ".join(OUTPUT_CONTRACT.split()), " ".join(QUICK_OUTPUT_CONTRACT.split())
+    assert SCREEN_LABEL in full
+    assert "cannot see my screen as it is now" in quick
     # Neither stage may tell the candidate to say they cannot see their own screen.
-    assert "never say that you cannot" in OUTPUT_CONTRACT
-    assert "Never say that you cannot see the screen" in QUICK_OUTPUT_CONTRACT
+    assert "never say that you cannot" in full
+    assert "Never say that you cannot see the screen" in quick
+
+
+def test_every_stage_is_told_what_a_screen_reading_in_the_transcript_is():
+    from transcript import SCREEN_TURN_END, SCREEN_TURN_START
+
+    for text in (ANSWER_BRIEF, QUICK_OUTPUT_CONTRACT):
+        flat = " ".join(text.split())
+        assert f'"{SCREEN_TURN_START}"' in flat and f'"{SCREEN_TURN_END}"' in flat
+    assert "the screen right now wins" in " ".join(OUTPUT_CONTRACT.split())
+
+
+# ---------------------------------------------------------------- screen readings in the tail
+
+
+def _screen(*lines: str) -> str:
+    from transcript import SCREEN_TURN_END, SCREEN_TURN_START
+
+    return "\n".join([SCREEN_TURN_START, *lines, SCREEN_TURN_END])
+
+
+def test_the_tail_keeps_a_screen_reading_whole_or_not_at_all():
+    block = _screen("def bfs(graph):", "    pass")
+    transcript = "\n".join(["They: " + "x" * 200, block, "They: implement it"])
+    # Room for the block and the question, not the long line before them.
+    tail = recent_transcript(transcript, max_chars=len(block) + 60)
+    assert tail.endswith(block + "\nThey: implement it")
+    # Room for the question and part of the block: the block goes, never half of it.
+    tail = recent_transcript(transcript, max_chars=len(block) + 10)
+    assert "def bfs" not in tail
+    assert tail.endswith("They: implement it")
+
+
+def test_a_last_screen_reading_too_big_for_the_tail_is_skipped_not_cut():
+    block = _screen("x" * 500)
+    transcript = "\n".join(["They: the question", block])
+    tail = recent_transcript(transcript, max_chars=120)
+    assert "x" * 10 not in tail
+    assert tail.endswith("They: the question")

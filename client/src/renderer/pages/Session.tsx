@@ -25,6 +25,7 @@ import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
 import { StreamSession, type ConnectionState } from '../stream/client'
+import { Markdown } from '../Markdown'
 import { Banner, Button, Dot, Spinner, messageOf } from '../ui'
 
 interface Notice {
@@ -433,15 +434,14 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
           </p>
           {/* The pre-answer dimmer than the answer proper: it is scaffolding, true enough to
               say while waiting and abandoned once the real answer lands below it. Dim marks it
-              as the thing to read *first* rather than the thing to read. `whitespace-pre-wrap`
-              because the server's contract is one speakable sentence per line. */}
-          <p
-            className={`whitespace-pre-wrap leading-relaxed ${
+              as the thing to read *first* rather than the thing to read. Markdown, so an
+              answer that writes code shows it as a code block. */}
+          <Markdown
+            text={block.text}
+            className={`break-words leading-relaxed ${
               block.stage === 'quick' ? `text-[13px] ${quickText}` : `text-[14px] ${mainText}`
             } transition-colors`}
-          >
-            {block.text}
-          </p>
+          />
         </div>
       ))}
       {waitingForPrimary ? (

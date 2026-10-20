@@ -33,6 +33,7 @@ import asyncio
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import Protocol
 
 from store.control import NULL_CONTROL, ControlStore, ProfileSnapshot
@@ -66,6 +67,12 @@ class SessionRecorder(Protocol):
         self, *, source: int, text: str, start: float, end: float, seq: int, reason: str
     ) -> None:
         """Record one final utterance and give it its ``turn_no``."""
+
+    async def append_screen(self, text: str, *, at: datetime) -> bool:
+        """Record what was read off the screen as a transcript turn, taken at ``at``.
+
+        Returns whether it was stored: not when there is no live transcript store, and not
+        when it says nearly the same as the last screen turn."""
 
     def note_partial(self, source: int, text: str, start: float | None = None) -> None:
         """Remember the in-flight caption for one segment of a source. Synchronous.
@@ -176,6 +183,9 @@ class NullRecorder:
         self, *, source: int, text: str, start: float, end: float, seq: int, reason: str
     ) -> None:
         return None
+
+    async def append_screen(self, text: str, *, at: datetime) -> bool:
+        return False
 
     def note_partial(self, source: int, text: str, start: float | None = None) -> None:
         return None

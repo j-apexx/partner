@@ -325,8 +325,11 @@ screen you can ignore. `answer_quick_can_finish: false` always runs both stages,
 `answer_quick_provider: "off"` turns the whole pre-answer off and gives you one answer, as
 before — both through the config API below.
 
-Plain speakable sentences, one per line — no markdown, tables or emoji, because you are
-reading this out loud with somebody waiting. That is enforced server-side; see below.
+Plain speakable sentences, one per line — no headings, tables or emoji, because you are
+reading this out loud with somebody waiting. The desktop app renders markdown, so a name may
+come in backticks and a key word in bold, and when you are asked to write or fix code the full
+answer gives the code itself in a fenced block, with a Copy button on it. The pre-answer stays
+plain. That is set by the output contracts server-side; see below.
 
 What it sends, each time you press the key — two requests, in parallel:
 
@@ -375,6 +378,17 @@ hidden, because the full answer is held behind the pre-answer anyway. If no scre
 within `screen_wait_s`, or the vision model fails or takes longer than `screen_timeout_s`, the
 full answer goes ahead from the transcript alone. `screen_context_chars` also sends the vision
 model the last few turns, to point it at the right part of a busy screen. It is off by default.
+
+Each complete reading is also kept **in the transcript**, at the point in the conversation where
+it was taken, between `[My screen at this point:]` and `[End of screen]`. Every later answer
+then has the screen's history alongside what was said: the problem as first shown, and code you
+have since changed. That includes the pre-answer, which can build on the latest reading but
+still never sees the screen as it is right now. A reading that says nearly the same as the one
+before it is kept once, and one cut off by `screen_timeout_s` is not kept at all. The readings
+are stored with the transcript (Redis, then Postgres), so they survive a reconnect. They are for
+the answer models only: the session's transcript in the app and on the dashboard shows what was
+said, not the screen.
+`screen_in_transcript: false` turns this off. It needs the live transcript store (`MS_REDIS_URL`).
 
 This needs a Gemini key (`POST /v1/config/llm/keys/gemini`), or `screen_provider` pointed at
 another provider with a vision model. `screen_provider: "off"` stops the client taking

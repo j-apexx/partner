@@ -33,7 +33,7 @@ import httpx
 
 from contracts import NOTES_HEADING, SCREEN_CONTEXT_LABEL, SCREEN_NOTHING
 from keypool import KeyPool, Lease, is_key_fault, parse_retry_after
-from transcript import OMISSION_MARKER
+from transcript import OMISSION_MARKER, SCREEN_TURN_END, SCREEN_TURN_START
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,12 @@ SCREEN_LABEL = "What is on my screen right now:"
 MAX_SCREEN_CHARS = 12000
 
 
-def user_turn(transcript: str, question: str | None = None, screen: str | None = None) -> str:
+def user_turn(
+    transcript: str,
+    question: str | None = None,
+    screen: str | None = None,
+    note: str | None = None,
+) -> str:
     """The user message: the transcript, what is on screen, then what is being asked of it.
 
     Usually the last part is ASK_SUFFIX. A question the candidate typed goes there instead,
@@ -88,12 +93,17 @@ def user_turn(transcript: str, question: str | None = None, screen: str | None =
 
     ``screen`` is the screen analysis, given to the answer proper only. It goes between the
     transcript and the question so the question stays the last thing the model reads.
+
+    ``note`` is a reminder that follows the question, for the pre-answer only (see
+    QUICK_SCREEN_NOTE): next to the question is the one place the small model reliably obeys.
     """
     question = (question or "").strip()
     suffix = f"\n\n{TYPED_QUESTION_LABEL} {question}" if question else ASK_SUFFIX
     screen = (screen or "").strip()
     middle = f"\n\n{SCREEN_LABEL}\n{screen[:MAX_SCREEN_CHARS]}" if screen else ""
-    return TRANSCRIPT_PREAMBLE + transcript + middle + suffix
+    note = (note or "").strip()
+    after = f"\n\n{note}" if note else ""
+    return TRANSCRIPT_PREAMBLE + transcript + middle + suffix + after
 
 
 def screen_user_content(image: str, context: str | None = None) -> list[dict]:
@@ -187,33 +197,57 @@ def recent_transcript(transcript: str, *, max_chars: int) -> str:
 
     The rendered transcript is one line per merged turn with the live "(still speaking)"
     question last, so keeping whole lines from the end is both faithful to that structure and
-    keeps the part that matters. ``max_chars`` of 0 or less means no trim.
+    keeps the part that matters. A screen reading is the exception, a fenced block of lines,
+    and is kept or dropped whole. ``max_chars`` of 0 or less means no trim.
     """
     if max_chars <= 0 or len(transcript) <= max_chars:
         # Byte-identical, and in particular unmarked: a transcript that fits was not trimmed,
         # whatever the client may already have done to it before sending it.
         return transcript
 
-    lines = transcript.split("\n")
     kept: list[str] = []
     budget = max_chars - len(TRANSCRIPT_OMITTED_MARKER) - 1
-    for line in reversed(lines):
-        if line == TRANSCRIPT_OMITTED_MARKER:
+    for unit in reversed(_transcript_units(transcript.split("\n"))):
+        if unit == [TRANSCRIPT_OMITTED_MARKER]:
             # The client's own marker. Dropped here and re-added below, so there is never more
             # than one and it never ends up in the middle.
             continue
-        cost = len(line) + 1
+        cost = sum(len(line) + 1 for line in unit)
         if kept and cost > budget:
             break
         if not kept and cost > budget:
+            if unit[0] == SCREEN_TURN_START:
+                # A screen reading cut in half is worse than none, and the lines before it
+                # still hold the question.
+                continue
             # One turn longer than the whole budget -- consecutive turns get merged into a
             # single paragraph, so this is reachable. Keep its tail: that is where the question
             # is, and half a question beats none.
-            kept.append(line[-budget:] if budget > 0 else "")
+            kept.append(unit[0][-budget:] if budget > 0 else "")
             break
         budget -= cost
-        kept.append(line)
+        kept.extend(reversed(unit))
     return "\n".join([TRANSCRIPT_OMITTED_MARKER, *reversed(kept)])
+
+
+def _transcript_units(lines: list[str]) -> list[list[str]]:
+    """A rendered transcript's lines grouped into turns: one line each, except that a screen
+    reading is its fenced block, start to end. An unclosed fence runs to the end."""
+    units: list[list[str]] = []
+    block: list[str] | None = None
+    for line in lines:
+        if block is not None:
+            block.append(line)
+            if line == SCREEN_TURN_END:
+                units.append(block)
+                block = None
+        elif line == SCREEN_TURN_START:
+            block = [line]
+        else:
+            units.append([line])
+    if block is not None:
+        units.append(block)
+    return units
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +336,8 @@ class AnswerEngine(Protocol):
     #: caller can tell a complete answer from one truncated by the token cap.
     #: ``question`` is what the candidate typed, sent in place of "What should I say?"; None
     #: or blank means the ask key was pressed. ``screen`` is what was read off the candidate's
-    #: screen, for the answer proper only. See `user_turn`.
+    #: screen, for the answer proper only. ``note`` follows the question, for the pre-answer
+    #: only. See `user_turn`.
     def stream(
         self,
         *,
@@ -310,6 +345,7 @@ class AnswerEngine(Protocol):
         transcript: str,
         question: str | None = None,
         screen: str | None = None,
+        note: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]: ...
 
@@ -490,9 +526,10 @@ class OpenAICompatibleAnswerEngine:
         transcript: str,
         question: str | None = None,
         screen: str | None = None,
+        note: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]:
-        body = self._body(system_prompt, user_turn(transcript, question, screen))
+        body = self._body(system_prompt, user_turn(transcript, question, screen, note))
         return self._stream_body(body, outcome)
 
     def read_image(

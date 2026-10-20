@@ -656,6 +656,59 @@ async def test_the_close_snapshot_lands_in_postgres():
         await persistence.shutdown()
 
 
+async def test_a_screen_reading_is_stored_in_order_and_survives_a_reconnect():
+    from transcript import SCREEN_TURN_START, SOURCE_SCREEN
+
+    config = settings()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    sid = session_id()
+    taken = datetime(2026, 10, 20, 9, 0, 0, tzinfo=UTC)
+    try:
+        recorder = await persistence.open_session(session_id=sid, sources=[0, 1])
+        await recorder.prime()
+        await recorder.append_final(
+            source=1, text="Have a look.", start=0.0, end=1.0, seq=0, reason="silence"
+        )
+        assert await recorder.append_screen("def bfs(graph):\n    pass", at=taken)
+        await recorder.append_final(
+            source=0, text="Sure.", start=0.0, end=1.0, seq=0, reason="silence"
+        )
+        await recorder.close("bye")
+
+        # A new connection of the same meeting reads it back from Redis, in its place.
+        again = await persistence.open_session(session_id=sid, sources=[0, 1])
+        await again.prime()
+        text = (await again.resolve_transcript(None)).text
+        assert text.index("Have a look.") < text.index(SCREEN_TURN_START) < text.index("Sure.")
+        await again.close("bye")
+
+        engine = create_engine(config)
+        async with engine.connect() as c:
+            rows = (
+                await c.execute(
+                    sql(
+                        "SELECT turn_no, source, text, reason, at FROM transcript_turns "
+                        "WHERE meeting_id = :m ORDER BY turn_no"
+                    ),
+                    {"m": meeting_id_for(sid)},
+                )
+            ).all()
+        await engine.dispose()
+        assert [(r.source, r.text) for r in rows] == [
+            (1, "Have a look."),
+            (SOURCE_SCREEN, "def bfs(graph):\n    pass"),
+            (0, "Sure."),
+        ]
+        assert rows[1].reason == "screen"
+        assert rows[1].at == taken
+        # Kept for the models, not shown: the session pages read the spoken turns only.
+        shown = await persistence.control.list_turns(meeting_id_for(sid), limit=10)
+        assert [turn.text for turn in shown] == ["Have a look.", "Sure."]
+    finally:
+        await persistence.shutdown()
+
+
 async def test_a_failing_snapshot_is_reported_until_one_succeeds():
     """A store can be reachable and still refuse every write; /healthz has to say so.
 

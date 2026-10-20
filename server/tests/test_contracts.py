@@ -26,12 +26,21 @@ from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
 
 
 @pytest.mark.parametrize(
-    "banned",
-    ["markdown", "tables", "emoji", "backticks", "first person"],
+    "named",
+    ["markdown", "tables", "emoji", "backticks", "headings", "first person"],
 )
-def test_the_contract_names_what_it_forbids(banned):
+def test_the_contract_names_its_formatting_rules(named):
     """A vague contract is a contract a model talks itself out of."""
-    assert banned in OUTPUT_CONTRACT
+    assert named in OUTPUT_CONTRACT
+
+
+def test_the_full_answer_writes_code_when_code_is_asked_for():
+    """Asked to implement, it used to describe the code in prose -- the contract banned
+    backticks outright, so there was nowhere to put it. The session page renders markdown, so
+    code now comes as a fenced block, and only when code was asked for."""
+    assert "fenced markdown block tagged with its language" in OUTPUT_CONTRACT
+    assert "only when code is asked for" in OUTPUT_CONTRACT
+    assert "no headings, no tables, no emoji" in OUTPUT_CONTRACT
 
 
 @pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])

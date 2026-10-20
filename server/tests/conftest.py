@@ -29,7 +29,7 @@ from store.control import (
 )
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript
 from transcriber import TranscriptResult, TranscriptSegment
-from transcript import Turn, render_transcript
+from transcript import SOURCE_SCREEN, Turn, render_transcript
 
 
 def speech(ms: float, f0: float = 140.0, amplitude: int = 12000, seed: int = 0) -> bytes:
@@ -209,13 +209,22 @@ class FakeAnswerEngine:
         self.questions: list[str | None] = []
         #: The screen analysis each call carried, in step with `calls`; None when there was none.
         self.screens: list[str | None] = []
+        #: The note after the question each call carried (the pre-answer's screen reminder).
+        self.notes: list[str | None] = []
         #: True once a stream was entered and torn down without reaching its end, which is
         #: exactly what cancelling an abandoned stage does. The only way a test can tell that
         #: the provider's response was actually closed rather than quietly read to completion.
         self.aborted = False
 
     def stream(
-        self, *, system_prompt: str, transcript: str, question=None, screen=None, outcome=None
+        self,
+        *,
+        system_prompt: str,
+        transcript: str,
+        question=None,
+        screen=None,
+        note=None,
+        outcome=None,
     ):
         # A plain def returning an async generator, matching the Protocol. Recording here
         # rather than inside the generator means a test can assert on the prompt without
@@ -223,6 +232,7 @@ class FakeAnswerEngine:
         self.calls.append((system_prompt, transcript))
         self.questions.append(question)
         self.screens.append(screen)
+        self.notes.append(note)
 
         async def gen():
             finished = False
@@ -331,6 +341,8 @@ class FakeRecorder:
         self._partials: dict[int, str] = {}
         self.primed = False
         self.appended: list[tuple[int, str]] = []
+        #: Screen readings stored into the transcript, with when they were taken.
+        self.screens: list[tuple[str, object]] = []
         self.discarded: list[DiscardRecord] = []
         self.asks: list[AskRecord] = []
         self.closed: str | None = None
@@ -358,6 +370,11 @@ class FakeRecorder:
         self._partials.pop(source, None)
         self._turns.append(Turn(source=source, text=text, turn_no=len(self._turns) + 1))
         self.appended.append((source, text))
+
+    async def append_screen(self, text, *, at) -> bool:
+        self._turns.append(Turn(source=SOURCE_SCREEN, text=text, turn_no=len(self._turns) + 1))
+        self.screens.append((text, at))
+        return True
 
     def note_partial(self, source: int, text: str, start: float | None = None) -> None:
         if text.strip():
@@ -774,7 +791,10 @@ class FakeControlStore:
     async def list_turns(self, meeting_id, *, limit, after_turn_no=None, owner_id=None):
         if owner_id is not None and not self._owns(meeting_id, owner_id):
             return []
-        turns = sorted(self.turns.get(meeting_id, ()), key=lambda turn: turn.turn_no)
+        turns = sorted(
+            (turn for turn in self.turns.get(meeting_id, ()) if turn.source != SOURCE_SCREEN),
+            key=lambda turn: turn.turn_no,
+        )
         if after_turn_no is not None:
             turns = [turn for turn in turns if turn.turn_no > after_turn_no]
         return turns[:limit]
@@ -853,6 +873,9 @@ class BoomRecorder(FakeRecorder):
         raise RuntimeError("boom")
 
     async def append_final(self, **kwargs) -> None:
+        raise RuntimeError("boom")
+
+    async def append_screen(self, text, *, at) -> bool:
         raise RuntimeError("boom")
 
     def note_partial(self, source: int, text: str, start: float | None = None) -> None:

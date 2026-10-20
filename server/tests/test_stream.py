@@ -29,6 +29,7 @@ from answers import AnswerError
 from app import create_app
 from auth import hash_token
 from config import LlmSettings, Settings
+from contracts import QUICK_SCREEN_NOTE
 from meeting_protocol import (
     SOURCE_MIC,
     SOURCE_SPEAKER,
@@ -2064,6 +2065,23 @@ def test_the_screen_reaches_the_full_answer_and_not_the_pre_answer():
     assert screen.calls[0][2] is None
     assert primary.screens == ["Reverse a linked list."]
     assert quick.screens == [None]
+    # The pre-answer cannot see the screen, so it is told not to guess at it -- and the
+    # answer proper, which can, is not.
+    assert quick.notes == [QUICK_SCREEN_NOTE]
+    assert primary.notes == [None]
+
+
+def test_an_ask_without_a_screenshot_sends_the_pre_answer_no_screen_note():
+    quick = FakeAnswerEngine(["MORE\nbridge"])
+    primary = FakeAnswerEngine(["answer"], first_delay=0.05)
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, screen_engine=FakeScreenEngine()
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            drain_staged_answer(ws)
+    assert quick.notes == [None]
 
 
 def test_a_slow_screen_analysis_does_not_delay_the_pre_answer():
@@ -2253,3 +2271,85 @@ def test_an_ask_without_a_screenshot_records_no_screen_stage():
             ask(ws)
             assert next_of(ws, "answer_end")["reason"] == "stop"
     assert [s.stage for s in persistence.recorder.asks[0].stages] == ["primary"]
+
+
+# ---------------------------------------------------------------- screen readings in the transcript
+
+
+def test_a_screen_reading_goes_into_the_transcript_for_the_next_asks():
+    from transcript import SCREEN_TURN_START
+
+    quick = FakeAnswerEngine(["MORE\nbridge"])
+    primary = FakeAnswerEngine(["answer"], first_delay=0.05)
+    screen = FakeScreenEngine(["def bfs(graph):\n    pass"])
+    persistence = FakePersistence(turns=[(SOURCE_SPEAKER, "Have a look at the problem.")])
+    with make_client(
+        answer_engine=primary,
+        quick_answer_engine=quick,
+        screen_engine=screen,
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            drain_staged_answer(ws)
+            ask(ws, ask_id="a2")
+            drain_staged_answer(ws, ask_id="a2")
+
+    [(text, at)] = persistence.recorder.screens
+    assert text == "def bfs(graph):\n    pass"
+    assert at is not None
+    # The first ask had it as the screen right now; the second has it in the transcript, after
+    # the line it followed -- and so does its pre-answer.
+    assert SCREEN_TURN_START not in primary.calls[0][1]
+    for transcript in (primary.calls[1][1], quick.calls[1][1]):
+        assert transcript.index("Have a look") < transcript.index("def bfs(graph):")
+
+
+def test_screen_readings_stay_out_of_the_transcript_when_turned_off():
+    persistence = FakePersistence()
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=FakeScreenEngine(["code"]),
+        persistence=persistence,
+        screen_in_transcript=False,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert drain_answer(ws) == ("answer", "stop")
+    assert persistence.recorder.screens == []
+
+
+def test_a_reading_cut_off_by_the_timeout_is_not_kept():
+    persistence = FakePersistence()
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=FakeScreenEngine(["Problem: two sum."], stall=True),
+        persistence=persistence,
+        screen_timeout_s=0.1,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert drain_answer(ws) == ("answer", "stop")
+    assert persistence.recorder.screens == []
+
+
+def test_a_store_that_cannot_keep_the_reading_costs_nothing_else():
+    persistence = FakePersistence(recorder=BoomRecorder())
+    primary = FakeAnswerEngine(["answer"])
+    with make_client(
+        answer_engine=primary,
+        screen_engine=FakeScreenEngine(["code"]),
+        persistence=persistence,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            assert drain_answer(ws) == ("answer", "stop")
+    assert primary.screens == ["code"]

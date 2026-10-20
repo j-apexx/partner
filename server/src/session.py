@@ -65,6 +65,7 @@ from answers import (
 )
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
+from contracts import QUICK_SCREEN_NOTE
 from echo import EchoGate, EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
@@ -249,6 +250,9 @@ class _ScreenStage:
     context_chars: int | None = None
     #: Whether the analysis made it into the answer's prompt.
     used: bool = False
+    #: When the screenshot reached the server: as near to when it was taken as this side can
+    #: tell. What a screen turn stored in the transcript records as its moment.
+    captured_at: datetime | None = None
     started_at: datetime | None = None
     first_token_at: datetime | None = None
     ended_at: datetime | None = None
@@ -368,6 +372,9 @@ class Session:
 
         self._sources: dict[int, SourceState] = {s: self._make_source(s) for s in sources}
         self._tasks: list[asyncio.Task] = []
+        #: Short writes started off an answer's path -- a screen reading going into the
+        #: transcript. Waited for, briefly, on close, so the recorder's last snapshot has them.
+        self._background: set[asyncio.Task] = set()
         self._closing = False
         #: At most one answer in flight; a new ask cancels its predecessor.
         self._ask: asyncio.Task | None = None
@@ -464,6 +471,8 @@ class Session:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
                 setattr(self, name, None)
+        if self._background:
+            await asyncio.wait(set(self._background), timeout=min(drain_timeout, 2.0))
 
         for state in self._sources.values():
             utterance = state.segmenter.flush("flush")
@@ -1393,7 +1402,14 @@ class Session:
             # is one the candidate spends in silence.
             quick.task = asyncio.create_task(
                 self._run_quick(
-                    ask_id, system_prompt, transcript, quick, started, run, question=question
+                    ask_id,
+                    system_prompt,
+                    transcript,
+                    quick,
+                    started,
+                    run,
+                    question=question,
+                    screen_coming=screen.image is not None,
                 ),
                 name=f"quick-{ask_id[:8]}",
             )
@@ -1939,6 +1955,7 @@ class Session:
             if image is None:
                 screen.reason = "no_image"
                 return None
+            screen.captured_at = datetime.now(UTC)
 
             context = None
             if settings.screen_context_chars > 0 and transcript.strip():
@@ -2009,7 +2026,26 @@ class Session:
             (screen.ended_at - screen.started_at).total_seconds() if screen.started_at else 0.0,
             len(text),
         )
+        if settings.screen_in_transcript and screen.reason == "stop":
+            # Into the transcript, where the next asks will see it. A whole reading only: one
+            # cut off by the timeout is good enough for this answer, not to keep. Off the
+            # answer's path -- the write is a Redis round trip this answer need not wait for.
+            self._spawn_screen_turn(text, screen.captured_at or screen.started_at)
         return text
+
+    def _spawn_screen_turn(self, text: str, at: datetime | None) -> None:
+        async def store() -> None:
+            try:
+                await self._recorder.append_screen(text, at=at or datetime.now(UTC))
+            except Exception:
+                logger.exception(
+                    "session %s: could not keep the screen reading in the transcript",
+                    self.session_id,
+                )
+
+        task = asyncio.create_task(store(), name="screen-turn")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     async def _run_quick(
         self,
@@ -2021,6 +2057,7 @@ class Session:
         run: LlmRuntime,
         *,
         question: str | None = None,
+        screen_coming: bool = False,
     ) -> None:
         """Stream the pre-answer: the bridge the candidate starts speaking on.
 
@@ -2104,7 +2141,13 @@ class Session:
         try:
             async with asyncio.timeout(run.settings.answer_quick_total_timeout_s):
                 async for piece in engine.stream(
-                    system_prompt=prompt, transcript=recent, question=question, outcome=outcome
+                    system_prompt=prompt,
+                    transcript=recent,
+                    question=question,
+                    # A screenshot is on its way to the answer proper, and this stage never
+                    # sees it: remind it, next to the question, not to guess at the screen.
+                    note=QUICK_SCREEN_NOTE if screen_coming else None,
+                    outcome=outcome,
                 ):
                     take(piece)
                     if "\n" in piece or time.monotonic() - last_flush >= flush_every:

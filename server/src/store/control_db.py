@@ -52,6 +52,7 @@ from store.models import (
     TranscriptTurn,
     User,
 )
+from transcript import SOURCE_SCREEN
 
 logger = logging.getLogger(__name__)
 
@@ -439,7 +440,12 @@ class PostgresControlStore:
     ) -> list[TurnRow]:
         statement = (
             select(TranscriptTurn)
-            .where(TranscriptTurn.meeting_id == meeting_id)
+            .where(
+                TranscriptTurn.meeting_id == meeting_id,
+                # Screen readings are kept in the transcript for the answer models only; the
+                # session pages show what was said.
+                TranscriptTurn.source != SOURCE_SCREEN,
+            )
             # `turn_no` and nothing else, which is also the primary key order -- so this page
             # is an index scan and never a sort. See models.py for why no timestamp will do.
             .order_by(TranscriptTurn.turn_no)

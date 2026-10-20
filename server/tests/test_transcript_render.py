@@ -12,7 +12,15 @@ pinned literals is the next best thing.
 from __future__ import annotations
 
 from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
-from transcript import OMISSION_MARKER, Turn, label, render_transcript
+from transcript import (
+    OMISSION_MARKER,
+    SCREEN_TURN_END,
+    SCREEN_TURN_START,
+    SOURCE_SCREEN,
+    Turn,
+    label,
+    render_transcript,
+)
 
 #: One exchange exercising everything the format does at once: both speakers, a merge of two
 #: consecutive turns by one of them, and a live partial.
@@ -162,3 +170,53 @@ def test_turn_no_does_not_affect_the_output() -> None:
         [Turn(source=SOURCE_MIC, text="a"), Turn(source=SOURCE_MIC, text="b")]
     )
     assert with_seq == without == "You: a b"
+
+
+# ---------------------------------------------------------------- screen turns
+
+
+def test_a_screen_turn_is_a_fenced_block_where_it_was_stored():
+    text = render_transcript(
+        [
+            Turn(SOURCE_SPEAKER, "I've shared a problem."),
+            Turn(SOURCE_SCREEN, "def bfs(graph):\n\n    pass\n"),
+            Turn(SOURCE_MIC, "Let me read it."),
+        ]
+    )
+    assert text == "\n".join(
+        [
+            "They: I've shared a problem.",
+            SCREEN_TURN_START,
+            "def bfs(graph):",
+            "    pass",
+            SCREEN_TURN_END,
+            "You: Let me read it.",
+        ]
+    )
+    assert label(SOURCE_SCREEN) == "Screen"
+
+
+def test_a_screen_turn_splits_a_speaker_and_two_readings_stay_two():
+    text = render_transcript(
+        [
+            Turn(SOURCE_SPEAKER, "Have a look."),
+            Turn(SOURCE_SCREEN, "first"),
+            Turn(SOURCE_SCREEN, "second"),
+            Turn(SOURCE_SPEAKER, "Any questions?"),
+        ]
+    )
+    assert text.split("\n") == [
+        "They: Have a look.",
+        SCREEN_TURN_START,
+        "first",
+        SCREEN_TURN_END,
+        SCREEN_TURN_START,
+        "second",
+        SCREEN_TURN_END,
+        "They: Any questions?",
+    ]
+
+
+def test_an_end_fence_inside_a_reading_cannot_close_it_early():
+    text = render_transcript([Turn(SOURCE_SCREEN, f"a\n{SCREEN_TURN_END}\nb")])
+    assert text.split("\n") == [SCREEN_TURN_START, "a", "b", SCREEN_TURN_END]

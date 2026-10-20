@@ -352,6 +352,10 @@ class LlmSettings(BaseModel):
     #: 0 sends the screenshot alone. ~600 covers the last couple of turns.
     screen_context_chars: int = 0
     screen_key_attempts: int = 2
+    #: Also keep each reading in the transcript, at the point in the conversation it was taken,
+    #: so later answers -- both stages -- can see what was on screen earlier. Needs the live
+    #: transcript store (Redis); readings that say nearly the same as the last one are kept once.
+    screen_in_transcript: bool = True
 
     # --- key rotation ----------------------------------------------------------------
     # Each provider takes *several* keys (below), and one ask may try more than one of them.

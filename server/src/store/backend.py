@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import logging
 import time
 import uuid
@@ -43,7 +44,7 @@ from store.db import Database, create_engine
 from store.persistence import NULL_RECORDER, SessionRecorder, WriteQueue
 from store.records import AskRecord, DiscardRecord, ResolvedTranscript, TurnRecord
 from store.redis_store import TranscriptStore
-from transcript import Turn, render_transcript
+from transcript import SOURCE_SCREEN, Turn, render_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +364,21 @@ class StorePersistence:
                     self._status["database"] = "unavailable"
 
 
+#: How alike two screen readings must be to count as the same screen. Below 1 because a
+#: vision model reads one screen a little differently each time -- a space, a stray character.
+SAME_SCREEN_RATIO = 0.9
+
+
+def _same_screen(a: str, b: str) -> bool:
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    # The cheap upper bounds first: most different screens fail these without the full diff.
+    return (
+        matcher.real_quick_ratio() >= SAME_SCREEN_RATIO
+        and matcher.quick_ratio() >= SAME_SCREEN_RATIO
+        and matcher.ratio() >= SAME_SCREEN_RATIO
+    )
+
+
 class StoreRecorder:
     """One connection's view of persistence.
 
@@ -402,6 +418,8 @@ class StoreRecorder:
         #: ask in between -- and the ask key is pressed exactly then, as the question ends.
         self._partials: dict[tuple[int, float | None], tuple[str, float]] = {}
         self._primed = asyncio.Event()
+        #: The `seq` of the screen turns this connection stored, counted like a source's.
+        self._screen_seq = 0
         self._since_flush = 0
         self._closed = False
 
@@ -530,6 +548,48 @@ class StoreRecorder:
         # A final supersedes the captions it was transcribed from, exactly as the client drops
         # them. Without this the same sentence appears twice in a prompt.
         self.settle_partials(source, end)
+        await self._append(source=source, text=text, start=start, end=end, seq=seq, reason=reason)
+
+    async def append_screen(self, text: str, *, at: datetime) -> bool:
+        """Put what was read off the screen into the transcript, as a ``SOURCE_SCREEN`` turn.
+
+        ``at`` is when the screenshot was taken, which is what the row records. Its place in
+        the transcript is where it lands in append order, a second or two after the capture
+        while it was being read -- about the same lag as a spoken final behind its speech, so
+        the two interleave the way they happened.
+
+        Skipped, returning False, when it says nearly the same as the last screen turn: the
+        same problem asked about three times is one reading, not three copies in every prompt.
+        """
+        text = text.strip()
+        if not text or self._store is None:
+            return False
+        last = next((t for t in reversed(self._turns) if t.source == SOURCE_SCREEN), None)
+        if last is not None and _same_screen(last.text, text):
+            return False
+        self._screen_seq += 1
+        await self._append(
+            source=SOURCE_SCREEN,
+            text=text,
+            start=0.0,
+            end=0.0,
+            seq=self._screen_seq,
+            reason="screen",
+            at=at,
+        )
+        return True
+
+    async def _append(
+        self,
+        *,
+        source: int,
+        text: str,
+        start: float,
+        end: float,
+        seq: int,
+        reason: str,
+        at: datetime | None = None,
+    ) -> None:
         if self._store is None:
             return
         try:
@@ -542,6 +602,7 @@ class StoreRecorder:
                 end=end,
                 seq=seq,
                 reason=reason,
+                at=at,
             )
         except Exception as exc:
             logger.exception("could not record a transcript turn; it stays in memory only")
@@ -557,7 +618,7 @@ class StoreRecorder:
                     end=end,
                     seq=seq,
                     reason=reason,
-                    at=datetime.now(UTC),
+                    at=at or datetime.now(UTC),
                 )
             )
             return
