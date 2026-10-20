@@ -47,9 +47,11 @@ from answers import AnswerEngine, ScreenEngine, build_key_pools
 from config import LlmSettings
 from keypool import KeyHealth, KeyPool
 from llm_config import (
+    ENGINE_FIELDS_FALLBACK,
     ENGINE_FIELDS_PRIMARY,
     ENGINE_FIELDS_QUICK,
     ENGINE_FIELDS_SCREEN,
+    ENGINE_FIELDS_SCREEN_ANSWER,
     LLM_OVERRIDABLE,
     describe,
     effective,
@@ -68,6 +70,10 @@ QuickEngineBuilder = Callable[
     [LlmSettings, Mapping[str, KeyPool], AnswerEngine | None], AnswerEngine | None
 ]
 ScreenEngineBuilder = Callable[[LlmSettings, Mapping[str, KeyPool]], ScreenEngine | None]
+#: Takes the answer proper too: there is no fallback without an answer to fall back from.
+FallbackEngineBuilder = Callable[
+    [LlmSettings, Mapping[str, KeyPool], AnswerEngine | None], AnswerEngine | None
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,12 @@ class LlmRuntime:
     #: Reads the screenshot an ask may come with. None when screen analysis is off, which
     #: costs the answer its screen text and nothing else.
     screen_engine: ScreenEngine | None = None
+    #: Takes over from the answer proper when it is slow to start or fails before it says
+    #: anything (see Session._stream_answer). None when the fallback is off.
+    fallback_answer_engine: AnswerEngine | None = None
+    #: Writes the answer to a screen ask, with the normal answer engine as its fallback. None
+    #: means screen asks are answered by the normal engine.
+    screen_answer_engine: AnswerEngine | None = None
     #: Per provider, shared with every other snapshot that has the same keys. Mutable by
     #: design: see the module docstring.
     pools: Mapping[str, KeyPool] = field(default_factory=dict)
@@ -121,6 +133,10 @@ class LlmRuntimeHolder:
         build_quick: QuickEngineBuilder | None = None,
         #: Optional on its own: without it the screen engine is whatever `initial` had.
         build_screen: ScreenEngineBuilder | None = None,
+        #: Optional too: without it the fallback engine is whatever `initial` had.
+        build_fallback: FallbackEngineBuilder | None = None,
+        #: Same shape: there is no screen answer without an answer engine.
+        build_screen_answer: FallbackEngineBuilder | None = None,
         retire_grace_s: float = RETIRE_GRACE_S,
     ) -> None:
         self._current = initial
@@ -132,6 +148,8 @@ class LlmRuntimeHolder:
         self._build_answer = build_answer
         self._build_quick = build_quick
         self._build_screen = build_screen
+        self._build_fallback = build_fallback
+        self._build_screen_answer = build_screen_answer
         self._retire_grace_s = retire_grace_s
         #: Serialises `apply`, so two admins writing at once cannot interleave a half-built
         #: snapshot, and so a rebuild is never attempted twice over the same pools.
@@ -147,6 +165,8 @@ class LlmRuntimeHolder:
         answer_engine: AnswerEngine | None = None,
         quick_answer_engine: AnswerEngine | None = None,
         screen_engine: ScreenEngine | None = None,
+        fallback_answer_engine: AnswerEngine | None = None,
+        screen_answer_engine: AnswerEngine | None = None,
     ) -> LlmRuntimeHolder:
         """A holder around engines nobody can rebuild.
 
@@ -161,6 +181,8 @@ class LlmRuntimeHolder:
                 answer_engine=answer_engine,
                 quick_answer_engine=quick_answer_engine,
                 screen_engine=screen_engine,
+                fallback_answer_engine=fallback_answer_engine,
+                screen_answer_engine=screen_answer_engine,
             ),
             baseline=settings,
         )
@@ -201,11 +223,19 @@ class LlmRuntimeHolder:
             pools = build_key_pools(settings, previous=previous.pools)
             answer_engine, quick_engine, retired = self._rebuild(previous, settings, pools, changed)
             screen_engine = self._rebuild_screen(previous, settings, pools, changed, retired)
+            fallback_engine = self._rebuild_fallback(
+                previous, settings, pools, changed, answer_engine, retired
+            )
+            screen_answer_engine = self._rebuild_screen_answer(
+                previous, settings, pools, changed, answer_engine, retired
+            )
             self._current = LlmRuntime(
                 settings=settings,
                 answer_engine=answer_engine,
                 quick_answer_engine=quick_engine,
                 screen_engine=screen_engine,
+                fallback_answer_engine=fallback_engine,
+                screen_answer_engine=screen_answer_engine,
                 pools=pools,
                 overrides=dict(overrides),
                 revision=previous.revision + 1,
@@ -218,14 +248,19 @@ class LlmRuntimeHolder:
                 answer_engine is not previous.answer_engine
                 or quick_engine is not previous.quick_answer_engine
                 or screen_engine is not previous.screen_engine
+                or fallback_engine is not previous.fallback_answer_engine
+                or screen_answer_engine is not previous.screen_answer_engine
             )
             logger.info(
-                "LLM config applied (%s): overrides %s; answers=%s, pre-answer=%s, screen=%s%s",
+                "LLM config applied (%s): overrides %s; answers=%s, pre-answer=%s, screen=%s, "
+                "fallback=%s, screen answers=%s%s",
                 reason,
                 describe(overrides),
                 _described(answer_engine),
                 _described(quick_engine),
                 _described(screen_engine),
+                _described(fallback_engine),
+                _described(screen_answer_engine),
                 "" if rebuilt else " (settings only, no engine rebuilt)",
             )
             return self._current
@@ -296,6 +331,60 @@ class LlmRuntimeHolder:
             retired.append((previous.screen_engine, after))
         return self._build_screen(settings, pools)
 
+    def _rebuild_fallback(
+        self,
+        previous: LlmRuntime,
+        settings: LlmSettings,
+        pools: Mapping[str, KeyPool],
+        changed: frozenset[str],
+        answer_engine: AnswerEngine | None,
+        retired: list[tuple[AnswerEngine | ScreenEngine, float]],
+    ) -> AnswerEngine | None:
+        """The fallback engine for the new snapshot, retiring the old one when it is replaced."""
+        if self._build_fallback is None:
+            return previous.fallback_answer_engine
+        pool_changed = _pool_changed(
+            previous,
+            pools,
+            previous.settings.answer_fallback_provider,
+            settings.answer_fallback_provider,
+        )
+        primary_presence_changed = (previous.answer_engine is None) != (answer_engine is None)
+        if not (changed & ENGINE_FIELDS_FALLBACK or pool_changed or primary_presence_changed):
+            return previous.fallback_answer_engine
+        if previous.fallback_answer_engine is not None:
+            retired.append(
+                (previous.fallback_answer_engine, previous.settings.answer_total_timeout_s)
+            )
+        return self._build_fallback(settings, pools, answer_engine)
+
+    def _rebuild_screen_answer(
+        self,
+        previous: LlmRuntime,
+        settings: LlmSettings,
+        pools: Mapping[str, KeyPool],
+        changed: frozenset[str],
+        answer_engine: AnswerEngine | None,
+        retired: list[tuple[AnswerEngine | ScreenEngine, float]],
+    ) -> AnswerEngine | None:
+        """The screen-answer engine for the new snapshot, retiring the old one if replaced."""
+        if self._build_screen_answer is None:
+            return previous.screen_answer_engine
+        pool_changed = _pool_changed(
+            previous,
+            pools,
+            previous.settings.screen_answer_provider,
+            settings.screen_answer_provider,
+        )
+        primary_presence_changed = (previous.answer_engine is None) != (answer_engine is None)
+        if not (changed & ENGINE_FIELDS_SCREEN_ANSWER or pool_changed or primary_presence_changed):
+            return previous.screen_answer_engine
+        if previous.screen_answer_engine is not None:
+            retired.append(
+                (previous.screen_answer_engine, previous.settings.answer_total_timeout_s)
+            )
+        return self._build_screen_answer(settings, pools, answer_engine)
+
     def _retire(self, engine: AnswerEngine | ScreenEngine, after: float) -> None:
         task = asyncio.create_task(
             self._close_later(engine, after + self._retire_grace_s), name="retire-answer-engine"
@@ -327,7 +416,15 @@ class LlmRuntimeHolder:
                 await task
         self._retiring.clear()
         run = self._current
-        for engine in (*retired, run.screen_engine, run.quick_answer_engine, run.answer_engine):
+        engines = (
+            *retired,
+            run.screen_engine,
+            run.quick_answer_engine,
+            run.fallback_answer_engine,
+            run.screen_answer_engine,
+            run.answer_engine,
+        )
+        for engine in engines:
             if engine is not None:
                 with contextlib.suppress(Exception):
                     await engine.shutdown()

@@ -207,7 +207,7 @@ async def stream(ws: WebSocket) -> None:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await prime
         with contextlib.suppress(Exception):
-            await recorder.close(close_reason)
+            await recorder.close(close_reason, audio=session.audio_summary())
         writer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await writer

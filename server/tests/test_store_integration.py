@@ -737,7 +737,9 @@ async def test_a_restart_closes_what_the_last_process_left_open():
     dead = StorePersistence(first)
     await dead.start()
     sid = session_id()
-    spoke = datetime(2026, 10, 20, 9, 30, tzinfo=UTC)
+    # After the connection opens, which is now: a fixed date would fall before it, and the
+    # cleanup rightly never ends a connection before it started.
+    spoke = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
     try:
         recorder = await dead.open_session(session_id=sid, sources=[0, 1])
         await recorder.prime()
@@ -1570,6 +1572,73 @@ async def test_a_meeting_reads_back_with_its_connections_asks_and_turns():
         assert [turn.turn_no for turn in turns] == [1, 2]
         assert [turn.source for turn in turns] == [1, 0]
         assert await control.list_turns(meeting_id, limit=10, after_turn_no=1) == turns[1:]
+    finally:
+        await persistence.shutdown()
+        await engine.dispose()
+
+
+async def test_a_fallback_answer_its_errors_and_the_audio_health_read_back():
+    config = settings()
+    sid = session_id()
+    persistence = StorePersistence(config)
+    await persistence.start()
+    engine, control = await _control(config)
+    try:
+        recorder = await persistence.open_session(
+            session_id=sid, sources=[0], client="cli", language="en"
+        )
+        now = datetime.now(UTC)
+        recorder.record_ask(
+            AskRecord(
+                ask_id="ask-1",
+                role_prompt="be brief",
+                started_at=now,
+                ended_at=now,
+                end_reason="stop",
+                transcript=ResolvedTranscript(text="They: hello", source="client"),
+                stages=(
+                    StageRecord(
+                        stage="primary",
+                        system_prompt="be brief",
+                        started_at=now,
+                        shown=False,
+                        provider="gemini",
+                        model="slow",
+                        reason="error",
+                        error_code="answer_upstream",
+                        error_message="gemini returned 503 (overloaded)",
+                    ),
+                    StageRecord(
+                        stage="fallback",
+                        system_prompt="be brief",
+                        started_at=now,
+                        shown=True,
+                        provider="groq",
+                        model="fast",
+                        text="answer",
+                        produced_chars=6,
+                        reason="stop",
+                        fallback_why="error",
+                    ),
+                ),
+            )
+        )
+        audio = {"mic": {"frames": 10, "received_ratio": 0.61, "windows": [[0.0, 0.6, 0.6]]}}
+        await recorder.close("bye", audio=audio)
+
+        detail = await control.get_meeting(meeting_id_for(sid))
+        assert detail is not None
+        assert detail.connections[0].audio == audio
+        primary, fallback = detail.asks[0].stages
+        assert (primary.stage, primary.error_message) == (
+            "primary",
+            "gemini returned 503 (overloaded)",
+        )
+        assert (fallback.stage, fallback.shown, fallback.fallback_why) == (
+            "fallback",
+            True,
+            "error",
+        )
     finally:
         await persistence.shutdown()
         await engine.dispose()

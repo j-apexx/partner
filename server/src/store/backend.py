@@ -739,7 +739,7 @@ class StoreRecorder:
         else:
             self._persistence.note_success("snapshot")
 
-    async def close(self, reason: str) -> None:
+    async def close(self, reason: str, *, audio: dict | None = None) -> None:
         """Final snapshot, then end-of-connection bookkeeping.
 
         Called by the route *after* ``Session.close()``, so the meeting's last finals exist by
@@ -758,6 +758,7 @@ class StoreRecorder:
                         meeting_id=self._meeting_id,
                         connection_id=self._connection_id,
                         reason=reason,
+                        audio=audio,
                     )
                     self._persistence.note_success("meeting")
         except Exception as exc:

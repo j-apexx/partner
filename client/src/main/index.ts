@@ -217,7 +217,7 @@ function register(): void {
     }
     captions.clear()
     toSession()
-    registerAskShortcut(settings.askShortcut)
+    registerAskShortcuts(settings.askShortcut, settings.screenAskShortcut)
   })
 
   handle('ms:session:end', () => {
@@ -246,6 +246,7 @@ function register(): void {
       systemPrompt: current.systemPrompt,
       profileId: current.profileId,
       askShortcut: settings.askShortcut,
+      screenAskShortcut: settings.screenAskShortcut,
       // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
       // between them. The server's own default is the same.
       language: 'en',
@@ -291,19 +292,27 @@ function register(): void {
 // ---------------------------------------------------------------- the ask shortcut
 
 /**
- * The key that asks "what should I say?", registered globally.
+ * The two ask keys, registered globally: "what should I say?", and the same from what is on
+ * screen, which sends a screenshot with the ask.
  *
  * Global because of where the user's attention is: during the interview the focused window is
  * Teams or Zoom, not this overlay, so a key handled by the renderer would never arrive. A
  * registration can fail -- another app may own the combination -- and that is reported rather
- * than thrown: the Ask button still works, and losing the session over a hotkey would be absurd.
+ * than thrown: the buttons still work, and losing the session over a hotkey would be absurd.
  */
-function registerAskShortcut(accelerator: string): void {
+function registerAskShortcuts(askAccelerator: string, screenAccelerator: string): void {
   globalShortcut.unregisterAll()
+  registerShortcut(askAccelerator, 'ms:event:ask')
+  if (screenAccelerator && screenAccelerator !== askAccelerator) {
+    registerShortcut(screenAccelerator, 'ms:event:askScreen')
+  }
+}
+
+function registerShortcut(accelerator: string, channel: string): void {
   let registered = false
   try {
     registered = globalShortcut.register(accelerator, () => {
-      sessionWindow()?.webContents.send('ms:event:ask')
+      sessionWindow()?.webContents.send(channel)
     })
   } catch {
     registered = false

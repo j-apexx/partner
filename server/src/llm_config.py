@@ -56,7 +56,12 @@ Source = Literal["db", "default"]
 
 #: The fields where a blank string has to mean "no cap" rather than a validation error,
 #: through the API exactly as through a `.env` file.
-_NO_CAP_FIELDS = ("answer_max_tokens", "answer_quick_max_tokens", "screen_max_tokens")
+_NO_CAP_FIELDS = (
+    "answer_max_tokens",
+    "answer_quick_max_tokens",
+    "screen_max_tokens",
+    "screen_answer_max_tokens",
+)
 
 
 def _blank_is_no_cap(cls: type, value: object) -> object:
@@ -123,6 +128,30 @@ ENGINE_FIELDS_QUICK: frozenset[str] = frozenset(
         "answer_quick_retries",
         "answer_quick_key_attempts",
         *PROVIDER_KEY_FIELDS,
+    }
+)
+#: The fallback answer engine's. It borrows the answer proper's temperature, cap, timeouts and
+#: key attempts, and is skipped when it matches the answer proper's provider and model -- so
+#: any change to the primary's own fields can change it too.
+ENGINE_FIELDS_FALLBACK: frozenset[str] = frozenset(
+    {
+        "answer_fallback_provider",
+        "answer_fallback_model",
+        "answer_fallback_base_url",
+        "answer_fallback_reasoning_effort",
+        *ENGINE_FIELDS_PRIMARY,
+    }
+)
+#: The screen-answer engine's. It borrows the answer proper's temperature, timeouts and key
+#: attempts, so those count too.
+ENGINE_FIELDS_SCREEN_ANSWER: frozenset[str] = frozenset(
+    {
+        "screen_answer_provider",
+        "screen_answer_model",
+        "screen_answer_base_url",
+        "screen_answer_max_tokens",
+        "screen_answer_reasoning_effort",
+        *ENGINE_FIELDS_PRIMARY,
     }
 )
 #: The screen-analysis engine's. Its prompt, wait, timeout and context size are read per ask.

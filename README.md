@@ -116,7 +116,8 @@ The overlay shows the answers and nothing else. No transcript, which is the deli
 subtraction: the transcript is for the model, reading it costs the attention that is supposed to
 be on the other person, and it scrolls the answer you are reading aloud off the screen. Asking
 is a **global** shortcut (`Ctrl+Space`), because during the interview the focused
-window is Teams, not this app.
+window is Teams, not this app. `Ctrl+Shift+Space`, or the viewfinder button in the toolbar,
+asks **from the screen** instead (see "What is on screen" below).
 
 A session needs an account, and that is new: `POST /v1/auth/signup` creates a `user` account —
 on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which the client reads
@@ -365,12 +366,22 @@ good answer to the previous question.
 
 ### What is on screen
 
-The desktop client also sends a **screenshot** with every ask: the hotkey, the Ask button, or a
-typed question. A vision model (`screen_provider` / `screen_model`, Gemini Flash by default)
+A **screen ask** — `Ctrl+Shift+Space` or the viewfinder button, with or without a typed
+question — sends a **screenshot** with the ask. An ordinary ask sends none. A vision model (`screen_provider` / `screen_model`, Gemini Flash by default)
 copies out what on screen matters for the interview: the problem statement, code, error
 messages, a shared slide or diagram. The full answer is then written from that text and the
 transcript together. Everything else on the screen is ignored, and the image itself is never
 stored. The copied text is recorded with the ask and shown on the session page.
+
+A screen ask's full answer is written by its own engine: `screen_answer_provider` /
+`screen_answer_model` (Groq `openai/gpt-oss-120b` by default), capped at
+`screen_answer_max_tokens` (1000) with `screen_answer_reasoning_effort` "low". It gets the
+brief, your profile notes, the transcript and the screen reading, but its own rules instead of
+the full answer's: `screen_answer_output_contract`, adapted from the pre-answer's. That means
+four to six spoken sentences, with a code block when code is asked for, and no COMPLETE/MORE
+word. If it is slow or fails, the normal answer engine is its fallback, under the same rules.
+`screen_answer_provider: "off"` writes screen asks with the normal answer engine, still under
+the screen-answer rules.
 
 The pre-answer never sees the screenshot and never waits for it. The ask goes out first and the
 screenshot follows as its own message, so only the full answer waits for it. That wait is mostly
@@ -432,10 +443,17 @@ the row once a minute, so editing it in `psql` works just as well as the API.
 
 `GET /v1/config/llm` lists every setting, whether its value is yours or the default, and the
 health of each key. `curl localhost:8000/healthz` is the unauthenticated version: `answers`,
-`answers_quick` and how many keys are in rotation. Groq is the default provider because it is
-the fastest to a first token, which is the only latency that matters when someone is waiting
-for you to speak; all three speak the OpenAI chat-completions dialect, so switching is one
-`PATCH`.
+`answers_quick`, `answers_fallback`, `answers_screen` and how many keys are in rotation. The
+full answer defaults to Gemini `gemini-3.5-flash-lite` at reasoning effort "low" (at "medium"
+it spent 24–29s thinking before its first word in a real interview); the pre-answer stays on
+Groq `openai/gpt-oss-20b`, the fastest to a first token. All three providers speak the OpenAI
+chat-completions dialect, so switching is one `PATCH`.
+
+A slow or failing provider does not cost you the answer. When the answer has no text after
+`answer_fallback_after_s` (6s), fails, or ends with nothing, a second request goes to
+`answer_fallback_provider` (Groq `openai/gpt-oss-120b` at reasoning effort "low" by default;
+`off` disables it), and whichever starts speaking
+first is the one you see. Once an answer is on screen it is never switched.
 
 > `MS_GROQ_API_KEY` and friends used to work and no longer do. The server logs a warning naming
 > any it finds at startup. The reason for the move: a model id retired mid-interview, or a key

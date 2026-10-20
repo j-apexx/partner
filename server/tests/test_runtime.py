@@ -403,3 +403,150 @@ async def test_turning_screen_analysis_off_drops_the_engine_and_shutdown_closes_
     assert after.screen_engine is None
     await h.shutdown()
     assert engine.closed is True
+
+
+# ---------------------------------------------------------------- the fallback answer
+
+
+def build_fallback(settings: LlmSettings, pools, answer_engine) -> FakeEngine | None:
+    if answer_engine is None or settings.answer_fallback_provider == "off":
+        return None
+    if not settings.answer_fallback_is_distinct():
+        return None
+    return FakeEngine(settings, pools, "answer_fallback")
+
+
+def fallback_holder(**overrides) -> LlmRuntimeHolder:
+    from answers import build_key_pools
+
+    settings = LlmSettings(
+        **{
+            "answer_provider": "gemini",
+            "answer_quick_provider": "off",
+            "answer_fallback_provider": "groq",
+            "groq_api_keys": ["k1"],
+            "gemini_api_keys": ["g1"],
+            "answer_total_timeout_s": 0.01,
+            **overrides,
+        },
+    )
+    pools = build_key_pools(settings)
+    primary = build_answer(settings, pools)
+    return LlmRuntimeHolder(
+        initial=LlmRuntime(
+            settings=settings,
+            answer_engine=primary,
+            quick_answer_engine=None,
+            fallback_answer_engine=build_fallback(settings, pools, primary),
+            pools=pools,
+        ),
+        baseline=settings,
+        build_answer=build_answer,
+        build_quick=build_quick,
+        build_fallback=build_fallback,
+        retire_grace_s=0.0,
+    )
+
+
+async def test_a_fallback_setting_rebuilds_only_the_fallback():
+    h = fallback_holder()
+    before = h.current()
+    after = await h.apply({"answer_fallback_model": "fast/model"}, reason="test")
+
+    assert after.fallback_answer_engine is not before.fallback_answer_engine
+    assert after.fallback_answer_engine.model == "fast/model"
+    assert after.answer_engine is before.answer_engine
+    await asyncio.sleep(0.05)
+    assert before.fallback_answer_engine.closed is True
+    await h.shutdown()
+
+
+async def test_a_fallback_that_matches_the_answer_is_dropped():
+    """Falling back to the same provider and model would only repeat the slow request."""
+    h = fallback_holder()
+    after = await h.apply({"answer_provider": "groq"}, reason="test")
+    assert after.answer_engine is not None
+    assert after.fallback_answer_engine is None
+    await h.shutdown()
+
+
+async def test_turning_answers_off_drops_the_fallback_and_shutdown_closes_it():
+    h = fallback_holder()
+    engine = h.current().fallback_answer_engine
+    after = await h.apply({"answer_provider": "off"}, reason="test")
+    assert after.fallback_answer_engine is None
+    await h.shutdown()
+    assert engine.closed is True
+
+
+# ---------------------------------------------------------------- the screen-answer engine
+
+
+def build_screen_answer(settings: LlmSettings, pools, answer_engine) -> FakeEngine | None:
+    if answer_engine is None or settings.screen_answer_provider == "off":
+        return None
+    if not settings.screen_answer_is_distinct():
+        return None
+    return FakeEngine(settings, pools, "screen_answer")
+
+
+def screen_answer_holder(**overrides) -> LlmRuntimeHolder:
+    from answers import build_key_pools
+
+    settings = LlmSettings(
+        **{
+            "answer_provider": "gemini",
+            "answer_quick_provider": "off",
+            "answer_fallback_provider": "off",
+            "screen_answer_provider": "groq",
+            "groq_api_keys": ["k1"],
+            "gemini_api_keys": ["g1"],
+            "answer_total_timeout_s": 0.01,
+            **overrides,
+        },
+    )
+    pools = build_key_pools(settings)
+    primary = build_answer(settings, pools)
+    return LlmRuntimeHolder(
+        initial=LlmRuntime(
+            settings=settings,
+            answer_engine=primary,
+            quick_answer_engine=None,
+            screen_answer_engine=build_screen_answer(settings, pools, primary),
+            pools=pools,
+        ),
+        baseline=settings,
+        build_answer=build_answer,
+        build_quick=build_quick,
+        build_screen_answer=build_screen_answer,
+        retire_grace_s=0.0,
+    )
+
+
+async def test_a_screen_answer_setting_rebuilds_only_the_screen_answer_engine():
+    h = screen_answer_holder()
+    before = h.current()
+    after = await h.apply({"screen_answer_max_tokens": 800}, reason="test")
+
+    assert after.screen_answer_engine is not before.screen_answer_engine
+    assert after.answer_engine is before.answer_engine
+    await asyncio.sleep(0.05)
+    assert before.screen_answer_engine.closed is True
+    await h.shutdown()
+
+
+async def test_an_unrelated_setting_keeps_the_screen_answer_engine():
+    h = screen_answer_holder()
+    before = h.current()
+    after = await h.apply({"answer_quick_context_chars": 1234}, reason="test")
+    assert after.screen_answer_engine is before.screen_answer_engine
+    await h.shutdown()
+
+
+async def test_turning_answers_off_drops_the_screen_answer_engine_and_shutdown_closes_it():
+    h = screen_answer_holder()
+    engine = h.current().screen_answer_engine
+    after = await h.apply({"answer_provider": "off"}, reason="test")
+    assert after.screen_answer_engine is None
+    await h.shutdown()
+    assert engine.closed is True

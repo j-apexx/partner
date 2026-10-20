@@ -11,8 +11,10 @@ from fastapi.exceptions import RequestValidationError
 
 from answers import (
     build_answer_engine,
+    build_fallback_answer_engine,
     build_key_pools,
     build_quick_answer_engine,
+    build_screen_answer_engine,
     build_screen_engine,
 )
 from auth import LoginThrottle
@@ -54,6 +56,8 @@ def create_app(
     answer_engine: object | None = None,
     quick_answer_engine: object | None = None,
     screen_engine: object | None = None,
+    fallback_answer_engine: object | None = None,
+    screen_answer_engine: object | None = None,
     persistence: object | None = None,
 ) -> FastAPI:
     """Build the app.
@@ -136,7 +140,12 @@ def create_app(
     # can change while the server is up. Everything downstream reads it through the holder;
     # `app.state.settings` is the environment and holds none of these settings at all.
     app.state.llm = _build_llm_runtime(
-        llm_config, answer_engine, quick_answer_engine, screen_engine
+        llm_config,
+        answer_engine,
+        quick_answer_engine,
+        screen_engine,
+        fallback_answer_engine,
+        screen_answer_engine,
     )
     app.state.persistence = persistence or _build_persistence(settings)
     #: Replaced in the lifespan by whatever the persistence layer opened. Until then -- and for
@@ -280,6 +289,8 @@ def _build_llm_runtime(
     answer_engine: object | None,
     quick_answer_engine: object | None,
     screen_engine: object | None = None,
+    fallback_answer_engine: object | None = None,
+    screen_answer_engine: object | None = None,
 ) -> LlmRuntimeHolder:
     """The holder the whole server reads its answer configuration through.
 
@@ -291,8 +302,15 @@ def _build_llm_runtime(
     and a server whose Postgres is unreachable is a server with no answer configuration, which
     is a state it has to be able to start in and report rather than refuse.
     """
-    if answer_engine is not None or quick_answer_engine is not None or screen_engine is not None:
-        return LlmRuntimeHolder.fixed(settings, answer_engine, quick_answer_engine, screen_engine)
+    injected = (
+        answer_engine,
+        quick_answer_engine,
+        screen_engine,
+        fallback_answer_engine,
+        screen_answer_engine,
+    )
+    if any(engine is not None for engine in injected):
+        return LlmRuntimeHolder.fixed(settings, *injected)
     # One pool per provider, built here and handed to both stages, because sharing is the
     # point: two engines on the same provider must agree about which keys are cooling.
     pools = build_key_pools(settings)
@@ -303,12 +321,16 @@ def _build_llm_runtime(
             answer_engine=primary,
             quick_answer_engine=_build_quick_answer_engine(settings, pools, primary),
             screen_engine=_build_screen_engine(settings, pools),
+            fallback_answer_engine=_build_fallback_answer_engine(settings, pools, primary),
+            screen_answer_engine=_build_screen_answer_engine(settings, pools, primary),
             pools=pools,
         ),
         baseline=settings,
         build_answer=_build_answer_engine,
         build_quick=_build_quick_answer_engine,
         build_screen=_build_screen_engine,
+        build_fallback=_build_fallback_answer_engine,
+        build_screen_answer=_build_screen_answer_engine,
     )
 
 
@@ -347,6 +369,34 @@ def _build_quick_answer_engine(
         return build_quick_answer_engine(settings, pools=pools)
     except Exception:
         logger.exception("could not build the pre-answer engine; answers stay single-stage")
+        return None
+
+
+def _build_fallback_answer_engine(
+    settings: LlmSettings, pools: Mapping[str, KeyPool], answer_engine: object | None
+):
+    """The fallback answer engine, degrading rather than failing: without it a slow or failing
+    answer provider is simply waited out, as before the fallback existed."""
+    if answer_engine is None:
+        return None
+    try:
+        return build_fallback_answer_engine(settings, pools=pools)
+    except Exception:
+        logger.exception("could not build the fallback answer engine; answers have no fallback")
+        return None
+
+
+def _build_screen_answer_engine(
+    settings: LlmSettings, pools: Mapping[str, KeyPool], answer_engine: object | None
+):
+    """The screen-answer engine, degrading rather than failing: without it a screen ask is
+    answered by the normal answer engine."""
+    if answer_engine is None:
+        return None
+    try:
+        return build_screen_answer_engine(settings, pools=pools)
+    except Exception:
+        logger.exception("could not build the screen-answer engine; screen asks use the answer")
         return None
 
 

@@ -262,6 +262,7 @@ def connection_json(row: ConnectionRow) -> dict:
         "whisper_device": row.whisper_device,
         "whisper_compute_type": row.whisper_compute_type,
         "close_reason": row.close_reason,
+        "audio": row.audio,
     }
 
 
@@ -304,6 +305,8 @@ def stage_json(row: StageRow) -> dict:
         "first_token_at": row.first_token_at,
         "ended_at": row.ended_at,
         "error_code": row.error_code,
+        "error_message": row.error_message,
+        "fallback_why": row.fallback_why,
     }
 
 

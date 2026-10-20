@@ -100,7 +100,9 @@ class StageRecord:
 
     #: `screen` is the screen analysis behind the answer proper: what the vision model read
     #: off the screenshot. Its `shown` says whether that text made it into the answer's prompt.
-    stage: Literal["quick", "primary", "screen"]
+    #: `fallback` is the fallback answer's request, recorded whenever one was started; its
+    #: `shown` says whether it was the answer the candidate saw.
+    stage: Literal["quick", "primary", "screen", "fallback"]
     system_prompt: str
     started_at: datetime
     shown: bool
@@ -127,6 +129,10 @@ class StageRecord:
     first_token_at: datetime | None = None
     ended_at: datetime | None = None
     error_code: str | None = None
+    #: The failure in the provider's own words, next to its stable code.
+    error_message: str | None = None
+    #: Fallback only: why it was started -- `slow`, `error` or `empty`.
+    fallback_why: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

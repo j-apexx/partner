@@ -24,6 +24,14 @@ async def healthz(request: Request) -> JSONResponse:
         "answers_quick": (
             run.quick_answer_engine.description if run.quick_answer_engine is not None else None
         ),
+        "answers_screen": (
+            run.screen_answer_engine.description if run.screen_answer_engine is not None else None
+        ),
+        "answers_fallback": (
+            run.fallback_answer_engine.description
+            if run.fallback_answer_engine is not None
+            else None
+        ),
         # Whether the answer settings in force came from the stored row or are just the code
         # defaults -- which, since the keys are part of them, is also "whether this server has
         # been configured to answer at all".

@@ -14,7 +14,8 @@ not exposed.
 ## Endpoints
 
 - `GET /healthz` — `200` once the model is loaded, `503` with `{"status": "loading"}` before.
-  Also reports `captions`, `answers`, `answers_quick`, `llm_config` (`db` or `env`) and
+  Also reports `captions`, `answers`, `answers_quick`, `answers_fallback`, `answers_screen`,
+  `llm_config` (`db` or `env`) and
   `answer_keys` (how many provider keys are in rotation and how many are cooling), which are
   `null` when those are unavailable. No authentication, so no fingerprints and no names.
   It also reports `signup`, which is the one capability a client has to know about *before* it
@@ -412,6 +413,17 @@ Three things are recorded that the pipeline used to destroy, and they are the re
 - **the quick stage's hidden fields** — `verdict`, `clean`, `received_chars` — and
   `first_token_at` on both stages, which turns every hand-measured latency claim in `config.py`
   into a query.
+
+Two more came out of a real interview where the answer provider was slow and then failing, and
+the client was losing audio, with nothing on record to say either:
+
+- **every failure in the provider's own words** — `answer_stages.error_message`, next to
+  `error_code` — and a `fallback` stage whenever the fallback answer was started
+  (`answer_fallback_*`; `fallback_why` says whether the answer was slow, failed or said
+  nothing). The answer's own row stays on record as the one that lost.
+- **how much audio arrived** — `connections.audio`, per source: seconds received against wall
+  time, gaps in the sample index, and a ratio per 30-second window. A `received_ratio` well
+  under 1 means words never reached the transcriber. The server also logs each slow window.
 
 ### Where it must not get in the way
 

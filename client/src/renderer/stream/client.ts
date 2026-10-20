@@ -228,8 +228,11 @@ export class StreamSession {
    *
    * `question` is what the candidate typed, sent in place of "What should I say?". It needs no
    * transcript: it says what to answer by itself.
+   *
+   * `fromScreen` is the screen-ask key: a screenshot goes with the ask and the server writes
+   * the answer with its screen-answer model. Other asks send no screenshot at all.
    */
-  ask(question?: string): string | null {
+  ask(question?: string, fromScreen = false): string | null {
     const typed = question?.trim() ?? ''
     const now = performance.now()
     if (now - this.askedAt < ASK_DEBOUNCE_MS) return null
@@ -245,7 +248,11 @@ export class StreamSession {
     this.askedAt = now
     const askId = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
     this.askId = askId
-    const capture = this.serverReadsScreen ? this.options.captureScreen : undefined
+    const capture =
+      fromScreen && this.serverReadsScreen ? this.options.captureScreen : undefined
+    if (fromScreen && !capture) {
+      this.events.notice('warning', 'the server is not reading screens; answering without it')
+    }
     const message: Ask = {
       type: 'ask',
       ask_id: askId,
@@ -255,7 +262,9 @@ export class StreamSession {
       // importantly the answer is then written from the transcript that survived the last
       // reconnect rather than from this one.
       ...(this.serverOwnsTranscript ? {} : { transcript }),
-      ...(capture ? { screen: true } : {}),
+      // Sent for every screen ask, even one with no screenshot to follow: it is also what picks
+      // the model the server answers with.
+      ...(fromScreen ? { screen: true } : {}),
     }
     this.sendJson(message)
     if (capture) this.sendScreen(askId, capture)

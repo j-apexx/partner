@@ -91,8 +91,9 @@ class SessionRecorder(Protocol):
     def record_ask(self, record: AskRecord) -> None:
         """Record a finished ask and its stages. Synchronous."""
 
-    async def close(self, reason: str) -> None:
-        """Final snapshot and end-of-connection bookkeeping."""
+    async def close(self, reason: str, *, audio: dict | None = None) -> None:
+        """Final snapshot and end-of-connection bookkeeping. ``audio`` is
+        ``Session.audio_summary()``, kept on the connection."""
 
 
 class Persistence(Protocol):
@@ -199,7 +200,7 @@ class NullRecorder:
     def record_ask(self, record: AskRecord) -> None:
         return None
 
-    async def close(self, reason: str) -> None:
+    async def close(self, reason: str, *, audio: dict | None = None) -> None:
         return None
 
 

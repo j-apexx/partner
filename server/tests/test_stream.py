@@ -29,7 +29,7 @@ from answers import AnswerError
 from app import create_app
 from auth import hash_token
 from config import LlmSettings, Settings
-from contracts import QUICK_SCREEN_NOTE
+from contracts import QUICK_NOTE, QUICK_SCREEN_NOTE
 from meeting_protocol import (
     SOURCE_MIC,
     SOURCE_SPEAKER,
@@ -79,6 +79,8 @@ def make_client(
     answer_engine=None,
     quick_answer_engine=None,
     screen_engine=None,
+    fallback_answer_engine=None,
+    screen_answer_engine=None,
     persistence=None,
     **overrides,
 ) -> TestClient:
@@ -94,6 +96,8 @@ def make_client(
         answer_engine=answer_engine,
         quick_answer_engine=quick_answer_engine,
         screen_engine=screen_engine,
+        fallback_answer_engine=fallback_answer_engine,
+        screen_answer_engine=screen_answer_engine,
         # Left as None by almost every test in this file, which is the point: with no store
         # configured the server must behave exactly as it did before persistence existed, and
         # every assertion here is the regression gate for that.
@@ -2067,11 +2071,11 @@ def test_the_screen_reaches_the_full_answer_and_not_the_pre_answer():
     assert quick.screens == [None]
     # The pre-answer cannot see the screen, so it is told not to guess at it -- and the
     # answer proper, which can, is not.
-    assert quick.notes == [QUICK_SCREEN_NOTE]
+    assert quick.notes == [f"{QUICK_NOTE}\n\n{QUICK_SCREEN_NOTE}"]
     assert primary.notes == [None]
 
 
-def test_an_ask_without_a_screenshot_sends_the_pre_answer_no_screen_note():
+def test_an_ask_without_a_screenshot_sends_the_pre_answer_only_the_opening_note():
     quick = FakeAnswerEngine(["MORE\nbridge"])
     primary = FakeAnswerEngine(["answer"], first_delay=0.05)
     with make_client(
@@ -2081,7 +2085,8 @@ def test_an_ask_without_a_screenshot_sends_the_pre_answer_no_screen_note():
             hello(ws)
             ask(ws)
             drain_staged_answer(ws)
-    assert quick.notes == [None]
+    assert quick.notes == [QUICK_NOTE]
+    assert primary.notes == [None]
 
 
 def test_a_slow_screen_analysis_does_not_delay_the_pre_answer():

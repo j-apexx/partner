@@ -75,7 +75,7 @@ export default function SettingsPage() {
 
 function Engines({ snapshot }: { snapshot: ConfigSnapshot }) {
   return (
-    <dl className="panel grid grid-cols-1 gap-x-6 gap-y-4 p-5 text-sm sm:grid-cols-4">
+    <dl className="panel grid grid-cols-1 gap-x-6 gap-y-4 p-5 text-sm sm:grid-cols-3 lg:grid-cols-5">
       <div>
         <dt className="label">Answers</dt>
         <dd className="mt-1 font-mono text-xs text-zinc-300">
@@ -86,6 +86,12 @@ function Engines({ snapshot }: { snapshot: ConfigSnapshot }) {
         <dt className="label">Pre-answer</dt>
         <dd className="mt-1 font-mono text-xs text-zinc-300">
           {snapshot.engines.answers_quick ?? <span className="text-zinc-500">off</span>}
+        </dd>
+      </div>
+      <div>
+        <dt className="label">Fallback</dt>
+        <dd className="mt-1 font-mono text-xs text-zinc-300">
+          {snapshot.engines.answers_fallback ?? <span className="text-zinc-500">off</span>}
         </dd>
       </div>
       <div>
@@ -110,12 +116,13 @@ function Engines({ snapshot }: { snapshot: ConfigSnapshot }) {
 /** Settings are grouped by what they configure, which is readable off the field name. */
 function groupOf(name: string): string {
   if (name.startsWith('answer_quick_')) return 'Pre-answer stage'
+  if (name.startsWith('answer_fallback_')) return 'Answer fallback'
   if (name.startsWith('answer_')) return 'Answer stage'
   if (name.startsWith('screen_')) return 'Screen analysis'
   return 'Shared'
 }
 
-const GROUP_ORDER = ['Answer stage', 'Pre-answer stage', 'Screen analysis', 'Shared']
+const GROUP_ORDER = ['Answer stage', 'Answer fallback', 'Pre-answer stage', 'Screen analysis', 'Shared']
 
 function SettingsForm({ snapshot }: { snapshot: ConfigSnapshot }) {
   const patch = usePatchConfig()

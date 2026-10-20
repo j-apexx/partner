@@ -79,8 +79,9 @@ class Ask(TypedDict):
     ``question`` is what the candidate typed, sent to the model in place of "What should I
     say?". Absent or blank means the ask key was pressed. At most 2000 characters.
 
-    ``screen: true`` says a ``screen`` message with a screenshot for this ask follows. Only
-    worth sending when ``Ready.screen`` is set.
+    ``screen: true`` marks a screen ask: the answer is written with the server's screen-answer
+    model, and when ``Ready.screen`` is set a ``screen`` message with a screenshot for this ask
+    follows. An ordinary ask leaves it out and sends no screenshot.
     """
 
     type: Literal["ask"]

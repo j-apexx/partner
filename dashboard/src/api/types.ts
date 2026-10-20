@@ -92,6 +92,23 @@ export interface Connection {
   whisper_device: string | null
   whisper_compute_type: string | null
   close_reason: string | null
+  /** Per source ("mic", "speaker"), audio delivered against wall time. See `audio_health.py`. */
+  audio?: Record<string, AudioHealth> | null
+}
+
+/** `audio_health.py:AudioClock.summary`. A `received_ratio` well under 1 means lost audio. */
+export interface AudioHealth {
+  frames: number
+  wall_s: number
+  received_s: number
+  clock_s: number
+  received_ratio: number | null
+  gaps: number
+  gap_s: number
+  backsteps: number
+  slow_windows: number
+  /** `[offset_s, received_ratio, clock_ratio]` per 30-second window. */
+  windows: [number, number, number][]
 }
 
 /**
@@ -99,7 +116,7 @@ export interface Connection {
  * analysis the answer proper waited for.
  */
 export interface Stage {
-  stage: 'quick' | 'primary' | 'screen'
+  stage: 'quick' | 'primary' | 'screen' | 'fallback'
   provider: string | null
   model: string | null
   key_fingerprint: string | null
@@ -120,6 +137,10 @@ export interface Stage {
   first_token_at: string | null
   ended_at: string | null
   error_code: string | null
+  /** The failure in the provider's own words. */
+  error_message?: string | null
+  /** Fallback only: why it was started -- `slow`, `error` or `empty`. */
+  fallback_why?: string | null
 }
 
 /** `routes/sessions.py:ask_json`. One press of the ask key. */
@@ -192,7 +213,11 @@ export interface ConfigSnapshot {
   sources: Record<string, 'db' | 'default'>
   fields: Record<string, FieldDescriptor>
   keys: Record<string, KeyHealth[]>
-  engines: { answers: string | null; answers_quick: string | null }
+  engines: {
+    answers: string | null
+    answers_quick: string | null
+    answers_fallback?: string | null
+  }
   revision: number
   updated_at: string | null
   updated_by: string | null

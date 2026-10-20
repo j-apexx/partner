@@ -41,6 +41,7 @@ export function Session() {
   const [notices, setNotices] = useState<Notice[]>([])
   const [fatal, setFatal] = useState<string | null>(null)
   const [shortcut, setShortcut] = useState<string>('')
+  const [screenShortcut, setScreenShortcut] = useState<string>('')
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
@@ -110,6 +111,7 @@ export function Session() {
       }
       if (cancelled) return
       setShortcut(config.askShortcut)
+      setScreenShortcut(config.screenAskShortcut)
 
       const session = new StreamSession(
         config,
@@ -131,7 +133,7 @@ export function Session() {
           transcript: (kind, source, text, start, end) =>
             window.ms.captions.push({ kind, source, text, start, end }),
         },
-        // Every ask (the hotkey, Ask, or a typed question) sends the screen with it.
+        // Only a screen ask (its own key or button) sends the screen with it.
         { captureScreen: () => window.ms.screen.capture() },
       )
       stream.current = session
@@ -167,14 +169,15 @@ export function Session() {
     setDraft(text)
   }
 
-  // Every way of asking -- Send, the Ask button, the ask key -- sends what is typed in the box
-  // at the bottom, and "What should I say?" only when the box is empty.
-  const ask = useCallback(() => {
+  // Every way of asking -- Send, the Ask buttons, the ask keys -- sends what is typed in the box
+  // at the bottom, and "What should I say?" only when the box is empty. `fromScreen` is the
+  // screen ask: a screenshot goes with it.
+  const ask = useCallback((fromScreen: boolean = false) => {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
     const typed = draftRef.current.trim() || undefined
-    const askId = stream.current?.ask(typed)
+    const askId = stream.current?.ask(typed, fromScreen)
     if (!askId) return
     setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
     // Cleared only once it is sent: a refused ask (not connected, or a double press) keeps it.
@@ -197,7 +200,8 @@ export function Session() {
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
-    const offAsk = window.ms.onAsk(ask)
+    const offAsk = window.ms.onAsk(() => ask(false))
+    const offAskScreen = window.ms.onAskScreen(() => ask(true))
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
     const offShortcut = window.ms.onShortcut((payload) => {
       if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
@@ -213,6 +217,7 @@ export function Session() {
     window.addEventListener('keydown', onKey)
     return () => {
       offAsk()
+      offAskScreen()
       offShortcut()
       window.removeEventListener('keydown', onKey)
     }
@@ -257,11 +262,22 @@ export function Session() {
           <IconButton
             label={shortcut ? `Ask (${shortcut})` : 'Ask'}
             tone="primary"
-            onClick={ask}
+            onClick={() => ask(false)}
             disabled={connection !== 'open'}
           >
             {/* A spark: answer now. */}
             <path d="M8 1.75l1.55 4.2 4.2 1.55-4.2 1.55L8 13.25l-1.55-4.2-4.2-1.55 4.2-1.55z" />
+          </IconButton>
+          <IconButton
+            label={
+              screenShortcut ? `Answer from the screen (${screenShortcut})` : 'Answer from the screen'
+            }
+            onClick={() => ask(true)}
+            disabled={connection !== 'open'}
+          >
+            {/* A viewfinder: the four corners of the screen, and a spark in the middle. */}
+            <path d="M2 5.25v-1.5c0-.97.78-1.75 1.75-1.75h1.5M10.75 2h1.5c.97 0 1.75.78 1.75 1.75v1.5M14 10.75v1.5c0 .97-.78 1.75-1.75 1.75h-1.5M5.25 14h-1.5C2.78 14 2 13.22 2 12.25v-1.5" />
+            <path d="M8 5.25l.8 1.95 1.95.8-1.95.8L8 10.75l-.8-1.95-1.95-.8 1.95-.8z" />
           </IconButton>
           <IconButton
             label={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
@@ -330,6 +346,14 @@ export function Session() {
                   Press when you are asked something, or type your own question below. The
                   answer appears here as it is written.
                 </p>
+                {screenShortcut ? (
+                  <p className="mt-2 text-xs text-zinc-500">
+                    <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                      {screenShortcut}
+                    </kbd>{' '}
+                    answers from what is on your screen: a coding problem, code, a slide.
+                  </p>
+                ) : null}
               </div>
             ) : (
               <ul className="space-y-3">

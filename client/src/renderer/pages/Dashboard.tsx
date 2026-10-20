@@ -267,7 +267,11 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
                   <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
                     {settings.askShortcut}
                   </kbd>{' '}
-                  to ask
+                  to ask,{' '}
+                  <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                    {settings.screenAskShortcut}
+                  </kbd>{' '}
+                  to ask from the screen
                 </>
               ) : (
                 'Pick a profile to start a session'

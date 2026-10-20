@@ -88,7 +88,10 @@ export interface Ask {
   transcript?: string
   /** What the candidate typed, in place of "What should I say?". */
   question?: string
-  /** A `screen` message with a screenshot for this ask follows. See `Ready.screen`. */
+  /**
+   * A screen ask: written with the server's screen-answer model, and followed by a `screen`
+   * message with a screenshot when `Ready.screen` is set. See `Ready.screen`.
+   */
   screen?: boolean
 }
 

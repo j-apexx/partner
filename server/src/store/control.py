@@ -208,6 +208,8 @@ class ConnectionRow:
     whisper_device: str | None
     whisper_compute_type: str | None
     close_reason: str | None
+    #: Per source, audio delivered against wall time (see `audio_health.py`).
+    audio: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +234,9 @@ class StageRow:
     first_token_at: datetime | None
     ended_at: datetime | None
     error_code: str | None
+    error_message: str | None = None
+    #: Fallback only: why it was started.
+    fallback_why: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

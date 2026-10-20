@@ -379,6 +379,12 @@ async def snapshot(
             "answers_quick": (
                 run.quick_answer_engine.description if run.quick_answer_engine else None
             ),
+            "answers_screen": (
+                run.screen_answer_engine.description if run.screen_answer_engine else None
+            ),
+            "answers_fallback": (
+                run.fallback_answer_engine.description if run.fallback_answer_engine else None
+            ),
         },
         "revision": run.revision,
         "updated_at": stored.updated_at if stored else None,

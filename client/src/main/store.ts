@@ -50,6 +50,8 @@ export const DEFAULT_SETTINGS: ClientSettings = {
   // Not a bare key: the window is not focused during a meeting -- the meeting app is -- so this
   // is registered globally, and a global binding has to be one nothing else wants.
   askShortcut: 'Control+Space',
+  // The ask key plus Shift: answer from what is on screen (a coding problem, code, a slide).
+  screenAskShortcut: 'Control+Shift+Space',
   captureMic: true,
   captureSpeaker: true,
   wavMic: '',

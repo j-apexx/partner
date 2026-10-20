@@ -641,6 +641,7 @@ def _connection_row(connection: Connection) -> ConnectionRow:
         whisper_device=connection.whisper_device,
         whisper_compute_type=connection.whisper_compute_type,
         close_reason=connection.close_reason,
+        audio=connection.audio,
     )
 
 
@@ -664,12 +665,12 @@ def _ask_row(ask: Ask) -> AskRow:
 
 
 #: The order the stages ran in: the pre-answer, the screen analysis the answer proper waited
-#: for, then the answer proper.
-_STAGE_ORDER = {"quick": 0, "screen": 1, "primary": 2}
+#: for, the answer proper, then its fallback.
+_STAGE_ORDER = {"quick": 0, "screen": 1, "primary": 2, "fallback": 3}
 
 
 def _stage_order(stage: AnswerStage) -> tuple[int, str]:
-    return (_STAGE_ORDER.get(stage.stage, 3), stage.stage)
+    return (_STAGE_ORDER.get(stage.stage, 4), stage.stage)
 
 
 def _stage_row(stage: AnswerStage) -> StageRow:
@@ -690,6 +691,8 @@ def _stage_row(stage: AnswerStage) -> StageRow:
         first_token_at=stage.first_token_at,
         ended_at=stage.ended_at,
         error_code=stage.error_code,
+        error_message=stage.error_message,
+        fallback_why=stage.fallback_why,
     )
 
 

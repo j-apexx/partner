@@ -835,6 +835,65 @@ def build_quick_answer_engine(
     )
 
 
+def build_fallback_answer_engine(
+    settings,
+    *,
+    pools: Mapping[str, KeyPool] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AnswerEngine | None:
+    """The fallback answer engine named by ``answer_fallback_provider``, or None.
+
+    None as well when it would call the same provider and model as the answer proper, which
+    would just repeat the request that is already slow or failing. No retries: the fallback
+    only runs once the answer proper has already cost the candidate seconds.
+    """
+    if settings.answer_fallback_provider == "off" or not settings.answer_fallback_is_distinct():
+        return None
+    return _build_engine(
+        transport=transport,
+        setting_prefix="answer_fallback",
+        provider=settings.answer_fallback_provider,
+        config=settings.answer_fallback_provider_config(),
+        pools=pools if pools is not None else build_key_pools(settings),
+        temperature=settings.answer_temperature,
+        max_tokens=settings.answer_max_tokens,
+        connect_timeout_s=settings.answer_connect_timeout_s,
+        stall_timeout_s=settings.answer_stall_timeout_s,
+        retries=0,
+        key_attempts=settings.answer_key_attempts,
+        reasoning_effort=settings.answer_fallback_reasoning_effort,
+    )
+
+
+def build_screen_answer_engine(
+    settings,
+    *,
+    pools: Mapping[str, KeyPool] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> AnswerEngine | None:
+    """The engine that writes the answer to a screen ask, or None to use the normal one.
+
+    Same prompt and transcript as any answer proper; only the model and the token cap
+    differ. None when it is off, or would be the same provider and model as the answer.
+    """
+    if settings.screen_answer_provider == "off" or not settings.screen_answer_is_distinct():
+        return None
+    return _build_engine(
+        transport=transport,
+        setting_prefix="screen_answer",
+        provider=settings.screen_answer_provider,
+        config=settings.screen_answer_provider_config(),
+        pools=pools if pools is not None else build_key_pools(settings),
+        temperature=settings.answer_temperature,
+        max_tokens=settings.screen_answer_max_tokens,
+        connect_timeout_s=settings.answer_connect_timeout_s,
+        stall_timeout_s=settings.answer_stall_timeout_s,
+        retries=settings.answer_retries,
+        key_attempts=settings.answer_key_attempts,
+        reasoning_effort=settings.screen_answer_reasoning_effort,
+    )
+
+
 def build_screen_engine(
     settings,
     *,

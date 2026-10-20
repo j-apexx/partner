@@ -23,7 +23,13 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from contracts import ANSWER_BRIEF, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT, SCREEN_PROMPT
+from contracts import (
+    ANSWER_BRIEF,
+    OUTPUT_CONTRACT,
+    QUICK_OUTPUT_CONTRACT,
+    SCREEN_ANSWER_OUTPUT_CONTRACT,
+    SCREEN_PROMPT,
+)
 
 #: (base_url, default_model) per answer provider. All three speak the OpenAI chat-completions
 #: dialect, so one engine drives them and the choice is a config string.
@@ -42,6 +48,25 @@ ANSWER_PROVIDERS: dict[str, tuple[str, str]] = {
 #: fastest thing that writes a usable sentence, and the next account over may have a faster.
 ANSWER_QUICK_DEFAULT_MODELS: dict[str, str] = {
     "groq": "openai/gpt-oss-20b",
+}
+
+#: Default model for the *answer proper*, where it differs from ANSWER_PROVIDERS. Gemini's
+#: listed default is an old model kept for other uses; the answer runs on Flash-Lite at `low`
+#: effort, with Groq's gpt-oss-120b as its fallback (see `answer_fallback_*`).
+ANSWER_DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.5-flash-lite",
+}
+
+#: Default model for the *fallback answer*. It only runs when the answer is already late, so
+#: it is the fast provider's strongest model.
+ANSWER_FALLBACK_DEFAULT_MODELS: dict[str, str] = {
+    "groq": "openai/gpt-oss-120b",
+}
+
+#: Default model for an answer *from the screen* (the client's screen-ask key): code and
+#: problems on screen want the stronger reasoner, and it is fast on Groq.
+SCREEN_ANSWER_DEFAULT_MODELS: dict[str, str] = {
+    "groq": "openai/gpt-oss-120b",
 }
 
 #: Default model for *screen analysis*, per provider. Every entry has to read images, which
@@ -128,9 +153,10 @@ class LlmSettings(BaseModel):
     # "What should I say?": the client sends its own prompt and its own transcript, and the
     # server streams back an answer. The server keeps no conversation state, so this section
     # is only about which provider to call and how patient to be with it.
-    answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
-    #: Empty means the provider's default from ANSWER_PROVIDERS. Hosted model ids are retired
-    #: on short notice; a dead one comes back 404, which is why that error names this setting.
+    answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "gemini"
+    #: Empty means ANSWER_DEFAULT_MODELS, then the provider's default from ANSWER_PROVIDERS.
+    #: Hosted model ids are retired on short notice; a dead one comes back 404, which is why
+    #: that error names this setting.
     answer_model: str = ""
     #: Overrides the provider's base URL. For an OpenAI-compatible proxy or a local stand-in
     #: during testing, which is otherwise impossible to point this at.
@@ -204,6 +230,28 @@ class LlmSettings(BaseModel):
     #: WebSocket frame each would swamp the outbound queue, whose overflow policy is to drop.
     #: 50ms against a 0.5s target is imperceptible and cuts the message count ~10x.
     answer_delta_flush_ms: int = 50
+
+    # The fallback answer. A second provider the answer proper switches to when its own does
+    # not start in time, fails before saying anything, or ends having said nothing. Measured on
+    # a real interview: gemini-3.5-flash-lite at `medium` effort took 24-29s to its first token
+    # on every ask, then returned 5xx on three asks in a row, while groq's gpt-oss-20b answered
+    # the same prompts in ~1.1s. One slow provider must not cost the candidate the answer.
+    #
+    # The fallback never interrupts an answer that has started: once either stream has shown
+    # text, it is the answer. It shares the answer proper's temperature, token cap, timeouts
+    # and key attempts, and never retries -- by the time it runs there is no time for one.
+    #: `off` turns the fallback off. Also off, in effect, when it would be the same provider
+    #: and model as the answer proper, or when this provider has no key.
+    answer_fallback_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
+    #: Empty means ANSWER_FALLBACK_DEFAULT_MODELS, then the provider's default.
+    answer_fallback_model: str = ""
+    answer_fallback_base_url: str = ""
+    #: The fallback exists to be fast, so it should not deliberate.
+    answer_fallback_reasoning_effort: str = "low"
+    #: How long the answer proper may go without a first token before the fallback is started
+    #: alongside it. Counted from when the answer's request goes out (after any screen
+    #: reading). Whichever of the two speaks first is shown, and the other is cancelled.
+    answer_fallback_after_s: float = Field(default=6.0, ge=0.5)
 
     # The pre-answer ("quick") stage. The candidate has to start speaking within about two
     # seconds of the question and a good answer takes about five, so each ask fires a second,
@@ -357,6 +405,28 @@ class LlmSettings(BaseModel):
     #: transcript store (Redis); readings that say nearly the same as the last one are kept once.
     screen_in_transcript: bool = True
 
+    # The answer to a *screen ask*: the client's second key, which sends a screenshot with the
+    # ask. The same brief, notes, transcript and screen reading as any answer proper, but its
+    # own rules (`screen_answer_output_contract`, adapted from the pre-answer's), written by a
+    # different model under a token cap. The normal answer engine becomes its fallback. Asks
+    # without a screenshot never use it.
+    #: `off` writes screen asks with the normal answer engine, still under the rules below.
+    screen_answer_provider: Literal["groq", "openrouter", "gemini", "off"] = "groq"
+    #: Empty means SCREEN_ANSWER_DEFAULT_MODELS, then the provider's default.
+    screen_answer_model: str = ""
+    screen_answer_base_url: str = ""
+    #: A ceiling, shared with hidden reasoning, hence `low` effort below: roughly 4000
+    #: characters, which holds a short explanation and a complete solution.
+    screen_answer_max_tokens: int | None = 1000
+    screen_answer_reasoning_effort: str = "low"
+    #: Appended in place of `answer_output_contract` for every screen ask, whichever engine
+    #: writes it. The default is SCREEN_ANSWER_OUTPUT_CONTRACT in contracts.py: four to six
+    #: spoken sentences, with a code block when code is asked for. Read per ask, like the other
+    #: contracts, so an edit applies to the next keypress.
+    screen_answer_output_contract: str = Field(
+        default=SCREEN_ANSWER_OUTPUT_CONTRACT, json_schema_extra={"multiline": True}
+    )
+
     # --- key rotation ----------------------------------------------------------------
     # Each provider takes *several* keys (below), and one ask may try more than one of them.
     # See keypool.py for the mechanism; these are its bounds.
@@ -398,7 +468,11 @@ class LlmSettings(BaseModel):
     ask_context_chars: int = 12000
 
     @field_validator(
-        "answer_max_tokens", "answer_quick_max_tokens", "screen_max_tokens", mode="before"
+        "answer_max_tokens",
+        "answer_quick_max_tokens",
+        "screen_max_tokens",
+        "screen_answer_max_tokens",
+        mode="before",
     )
     @classmethod
     def _blank_is_no_cap(cls, value: object) -> object:
@@ -439,7 +513,10 @@ class LlmSettings(BaseModel):
     def answer_provider_config(self) -> tuple[str, tuple[str, ...], str]:
         """``(base_url, api_keys, model)`` for the selected provider, or blanks when off."""
         return self._provider_config(
-            self.answer_provider, base_url=self.answer_base_url, model=self.answer_model
+            self.answer_provider,
+            base_url=self.answer_base_url,
+            model=self.answer_model,
+            default_model=ANSWER_DEFAULT_MODELS.get(self.answer_provider, ""),
         )
 
     def answer_quick_provider_config(self) -> tuple[str, tuple[str, ...], str]:
@@ -459,6 +536,40 @@ class LlmSettings(BaseModel):
             model=self.screen_model,
             default_model=SCREEN_DEFAULT_MODELS.get(self.screen_provider, ""),
         )
+
+    def answer_fallback_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """The same, for the fallback answer."""
+        return self._provider_config(
+            self.answer_fallback_provider,
+            base_url=self.answer_fallback_base_url,
+            model=self.answer_fallback_model,
+            default_model=ANSWER_FALLBACK_DEFAULT_MODELS.get(self.answer_fallback_provider, ""),
+        )
+
+    def screen_answer_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """The same, for an answer from the screen."""
+        return self._provider_config(
+            self.screen_answer_provider,
+            base_url=self.screen_answer_base_url,
+            model=self.screen_answer_model,
+            default_model=SCREEN_ANSWER_DEFAULT_MODELS.get(self.screen_answer_provider, ""),
+        )
+
+    def screen_answer_is_distinct(self) -> bool:
+        """Whether a screen ask would call something other than the normal answer does."""
+        screen = self.screen_answer_provider_config()
+        primary = self.answer_provider_config()
+        return (screen[0], screen[2]) != (primary[0], primary[2])
+
+    def answer_fallback_is_distinct(self) -> bool:
+        """Whether the fallback would call something other than the answer proper does.
+
+        Falling back to the same provider and model would only send the same slow or failing
+        request twice.
+        """
+        fallback = self.answer_fallback_provider_config()
+        primary = self.answer_provider_config()
+        return (fallback[0], fallback[2]) != (primary[0], primary[2])
 
     def answers_enabled(self) -> bool:
         # Primary only: this is what /healthz and the client's hotkey hang off, and a

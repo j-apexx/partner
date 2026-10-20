@@ -346,6 +346,7 @@ class FakeRecorder:
         self.discarded: list[DiscardRecord] = []
         self.asks: list[AskRecord] = []
         self.closed: str | None = None
+        self.audio: dict | None = None
 
     async def prime(self) -> None:
         self.primed = True
@@ -391,8 +392,9 @@ class FakeRecorder:
     def record_ask(self, record) -> None:
         self.asks.append(record)
 
-    async def close(self, reason: str) -> None:
+    async def close(self, reason: str, *, audio: dict | None = None) -> None:
         self.closed = reason
+        self.audio = audio
 
 
 class FakePersistence:
@@ -890,7 +892,7 @@ class BoomRecorder(FakeRecorder):
     def record_ask(self, record) -> None:
         raise RuntimeError("boom")
 
-    async def close(self, reason: str) -> None:
+    async def close(self, reason: str, *, audio: dict | None = None) -> None:
         raise RuntimeError("boom")
 
 

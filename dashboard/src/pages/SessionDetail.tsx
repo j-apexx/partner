@@ -213,15 +213,46 @@ function ConnectionRow({ connection }: { connection: Connection }) {
       </td>
       <td className="td font-mono text-xs text-zinc-400">{transcriber || '—'}</td>
       <td className="td">
-        {connection.close_reason ? (
-          <Badge tone={connection.close_reason === 'bye' ? 'neutral' : 'warn'}>
-            {connection.close_reason}
-          </Badge>
-        ) : (
-          <Badge tone="warn">open</Badge>
-        )}
+        <div className="flex flex-wrap gap-1">
+          {connection.close_reason ? (
+            <Badge tone={connection.close_reason === 'bye' ? 'neutral' : 'warn'}>
+              {connection.close_reason}
+            </Badge>
+          ) : (
+            <Badge tone="warn">open</Badge>
+          )}
+          <AudioBadges audio={connection.audio} />
+        </div>
       </td>
     </tr>
+  )
+}
+
+/** Below this share of real time, a source lost enough audio to cost words. */
+const AUDIO_SLOW_RATIO = 0.9
+
+/** One badge per source that delivered noticeably less audio than time passed. */
+function AudioBadges({ audio }: { audio: Connection['audio'] }) {
+  if (!audio) return null
+  return (
+    <>
+      {Object.entries(audio).map(([source, health]) =>
+        health.received_ratio !== null && health.received_ratio < AUDIO_SLOW_RATIO ? (
+          <Badge
+            key={source}
+            tone="bad"
+            title={
+              `${health.received_s}s of audio over ${health.wall_s}s; ` +
+              (health.gaps > 0
+                ? `${health.gaps} gaps (${health.gap_s}s) -- frames dropped on the way`
+                : "no gaps -- the client's audio clock ran slow")
+            }
+          >
+            {source} audio {Math.round(health.received_ratio * 100)}%
+          </Badge>
+        ) : null,
+      )}
+    </>
   )
 }
 
@@ -236,6 +267,7 @@ function AskCard({ ask }: { ask: Ask }) {
   const quick = ask.stages.find((stage) => stage.stage === 'quick')
   const primary = ask.stages.find((stage) => stage.stage === 'primary')
   const screen = ask.stages.find((stage) => stage.stage === 'screen')
+  const fallback = ask.stages.find((stage) => stage.stage === 'fallback')
   return (
     <article className="panel space-y-4 p-5">
       <header className="flex flex-wrap items-center gap-3 text-sm">
@@ -267,7 +299,8 @@ function AskCard({ ask }: { ask: Ask }) {
 
       <div className="grid gap-4 lg:grid-cols-2">
         <StageCard title="Pre-answer" stage={quick} />
-        <StageCard title="Answer" stage={primary} />
+        <StageCard title="Answer" stage={primary} replaced={fallback?.shown} />
+        {fallback ? <StageCard title="Fallback answer" stage={fallback} /> : null}
       </div>
     </article>
   )
@@ -282,7 +315,23 @@ const SCREEN_REASONS: Record<string, string> = {
   superseded: 'the ask ended first',
 }
 
-function StageCard({ title, stage }: { title: string; stage: Stage | undefined }) {
+/** Why the fallback answer was started, in words. */
+const FALLBACK_WHY: Record<string, string> = {
+  slow: 'the answer was slow to start',
+  error: 'the answer failed',
+  empty: 'the answer said nothing',
+}
+
+function StageCard({
+  title,
+  stage,
+  replaced = false,
+}: {
+  title: string
+  stage: Stage | undefined
+  /** The answer proper, when the fallback's text was shown in its place. */
+  replaced?: boolean
+}) {
   if (!stage) {
     return (
       <div className="rounded-md border border-dashed border-zinc-800 p-3 text-sm text-zinc-500">
@@ -295,10 +344,19 @@ function StageCard({ title, stage }: { title: string; stage: Stage | undefined }
     <div className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/60 p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <span className="font-semibold uppercase tracking-wide text-zinc-300">{title}</span>
+        {stage.fallback_why ? (
+          <Badge tone="info">started: {FALLBACK_WHY[stage.fallback_why] ?? stage.fallback_why}</Badge>
+        ) : null}
         {stage.shown ? null : stage.stage === 'screen' ? (
           <Badge tone="warn" title="the answer was written without what was on screen">
             not used{stage.reason ? `: ${SCREEN_REASONS[stage.reason] ?? stage.reason}` : ''}
           </Badge>
+        ) : replaced ? (
+          <Badge tone="warn" title="the fallback answer was shown instead">
+            replaced{stage.reason ? `: ${stage.reason}` : ''}
+          </Badge>
+        ) : stage.stage === 'fallback' ? (
+          <Badge tone="neutral">not used{stage.reason ? `: ${stage.reason}` : ''}</Badge>
         ) : (
           <Badge tone="warn" title="generated and billed for, but never shown — the pre-answer finished the job">
             discarded
@@ -307,6 +365,9 @@ function StageCard({ title, stage }: { title: string; stage: Stage | undefined }
         {stage.verdict === true ? <Badge tone="info">said COMPLETE</Badge> : null}
         {stage.error_code ? <Badge tone="bad">{stage.error_code}</Badge> : null}
       </div>
+      {stage.error_message ? (
+        <p className="font-mono text-xs text-red-300">{stage.error_message}</p>
+      ) : null}
       <p className="whitespace-pre-wrap text-sm text-zinc-200">{stage.text || '(nothing)'}</p>
       <p className="font-mono text-[11px] text-zinc-500">
         {[

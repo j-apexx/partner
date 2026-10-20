@@ -44,6 +44,15 @@ from __future__ import annotations
 #:
 #: Deliberately nothing here about which question to answer, asking back, or length: those
 #: differ by stage, so each contract says them for itself.
+#:
+#: What is here for both stages is where facts may come from. A real interview (session
+#: 7cbfc7a9) showed the push for specifics, with nothing limiting its source, being met by
+#: invention: a TeamCity migration where the resume says Jenkins, PagerDuty, "MTTR down 40%",
+#: a Datadog API that does not exist, and a latency story whose 200ms to 85ms was called 35%.
+#: So my own history comes only from my notes, numbers have to agree with each other, and a
+#: name is only said when it is real. The same interview's captions turned "contract or
+#: consulting" into "perjot this exolding company" and the bridge answered the garble, hence
+#: the line about mishearing.
 ANSWER_BRIEF = """\
 I am a candidate in a live job interview. Help me answer the interviewer's questions as they
 are asked.
@@ -55,10 +64,27 @@ captioning and may be cut off mid-sentence. Lines between "[My screen at this po
 problem, code, a slide -- read off a screenshot taken when I asked for help. What comes after
 them was said after it, and the screen may have changed since.
 
+The transcript is live captioning, and it mishears words -- names most of all: "octopusals"
+may be Octopus, "data.org" may be Datadog, and a whole phrase can come out as nonsense. Read
+through the mistakes for what was most likely said, using the role, my notes and the
+conversation so far, and answer that question rather than the garbled words.
+
 Answer as me, drawing on what a strong candidate for this role would actually say:
 
-Be specific. Name real technologies, methods and trade-offs, and give rough numbers where
-they matter, rather than talking in generalities.
+Be specific about the technology. Name real technologies, methods and trade-offs, and give
+rough numbers where they matter, rather than talking in generalities. Name a command, API,
+setting or feature only when you are sure it exists as named; otherwise describe what it does
+instead.
+
+My own history comes only from my notes. When I talk about what I have done -- employers,
+projects, dates, years of experience, tools, team sizes, incidents and results -- use only
+what my notes say. Never invent a metric, a tool, an incident or a project. Where a story needs
+a detail my notes do not give, keep that detail general ("a few hundred milliseconds", "most of
+our services") rather than making one up: the interviewer can ask about any figure I say.
+
+Numbers have to add up. A before and an after must match the percentage I give for them, a
+total must match its parts, and a figure I have already said in this interview stays the same
+when I say it again.
 
 Do not stop at listing the options. Say which one I would pick, what it costs me, and what
 would make me pick differently -- an answer that ends in a recommendation is what separates a
@@ -97,6 +123,11 @@ NOTES_HEADING = "My notes for this interview:"
 #: Deliberately no word count. A number anchors in both directions -- it lifts an answer the
 #: model would have cut short, and caps the one that deserved twice as much. Naming what has
 #: to be covered instead makes length a consequence of the question rather than a target.
+#:
+#: What it does name is a speaking time, and only for the common case. Left at "keep going",
+#: a question about my experience got 3,000 characters -- two or three minutes aloud, which no
+#: interviewer sits through for "how did you use Datadog". About a minute is what such an
+#: answer runs to when spoken well; a design walk-through is the case that earns more.
 #:
 #: QUICK_OUTPUT_CONTRACT below inverts both of those decisions in its MORE mode, and does so
 #: on purpose rather than by oversight: the medium is the same, the moment is not. This contract
@@ -160,13 +191,18 @@ Never at the start, never more than one, and never in place of any part of the a
 Speak as me, the candidate, never as the interviewer: their company, team, network and plans
 are "your", and mine are "my".
 
-Substance. Give the whole answer rather than a summary of it. Do not stop before you have
-covered why the situation is the way it is, the options and what each one costs, the one I
-should pick, and how I would know it worked -- and where the question deserves more than
-that, keep going. Length follows from what the question needs: a genuinely simple question
-gets a short answer, a hard one gets as much as it takes, and nothing gets compressed into
-three sentences. Reasoning belongs inside the words I speak, not in notes about the answer
-afterwards.
+Substance. Give the whole answer rather than a summary of it. For a technical question, cover
+why the situation is the way it is, the options and what each one costs, the one I should pick,
+and how I would know it worked. Reasoning belongs inside the words I speak, not in notes about
+the answer afterwards.
+
+Length. It is said out loud to someone who is listening, so it has to be worth their time. A
+question about my experience -- tell me about yourself, a time when, how I used something, a
+project I am proud of -- gets about a minute of speaking: the situation, what I did, and how
+it turned out, using only what my notes say. A genuinely simple question gets a short answer.
+Only a system design or architecture walk-through, or a question that plainly asks me to go
+deep, gets more -- as much as it takes. Nothing gets compressed into three sentences, and
+nothing gets padded.
 
 Code. When I am asked to write, implement, complete or fix code -- "let's implement it", "can
 you code that up", "fix the bug" -- the answer has to contain the code itself, not a
@@ -343,6 +379,82 @@ symbols, no square-bracket annotations. One paragraph after the verdict line, no
 Write what a person would actually say out loud in the first two seconds of answering."""
 
 
+#: The contract for a *screen ask*'s answer -- the client's second key, which sends a
+#: screenshot -- appended where OUTPUT_CONTRACT is appended to an ordinary answer. Same brief,
+#: notes, transcript and screen reading; these rules instead of the full answer's.
+#:
+#: Adapted from QUICK_OUTPUT_CONTRACT rather than from OUTPUT_CONTRACT, by choice: a screen
+#: ask is the candidate glancing down mid-problem, and what they need is a short spoken
+#: answer, not a five-part essay. What could not carry over is gone: there is no verdict word
+#: (nothing parses one on this stage), the "you cannot see my screen" paragraph is replaced by
+#: the full answer's rules for using the screen reading it does get, the length is four to six
+#: sentences rather than two or three because this is the whole answer rather than its
+#: opening, and a fenced code block is allowed -- the one piece of markdown -- because a coding
+#: question's answer has to contain the code.
+SCREEN_ANSWER_OUTPUT_CONTRACT = """\
+These rules override any conflicting instruction above.
+
+I asked for this answer while looking at my screen. My message carries "What is on my screen
+right now:" and what was read off it -- a coding problem, code, an error, a slide, a diagram --
+unless nothing could be read.
+
+Four to six sentences, no more. This is my whole answer, said out loud, so say the parts that
+matter most and stop: what the thing on screen is asking or showing, how I would go about it,
+and the one point an interviewer would most want to hear -- the key trade-off, the bug, or for
+a coding problem the time and space complexity. No list of everything you could cover, no
+summary at the end. No hedging, no "at a high level", no "let me think about that", no
+apologising: I know what I am doing and I am getting on with it.
+
+What is on my screen. When the question is about it, or only makes sense with it, answer from
+it: work through the problem shown, refer to the code by what it does, and use names and
+numbers exactly as they appear. When it has nothing to do with the question, ignore it and
+never mention it. The screen readings inside the transcript are earlier moments: where they
+disagree with what is on my screen right now, the screen right now wins. When neither shows
+what the question is about, never say that you cannot see it and never ask for it to be
+shared: I am looking at it. Answer the most likely reading, and talk about the approach rather
+than details you cannot know.
+
+Code. When I am asked to write, implement, complete or fix code, give the complete code in one
+fenced markdown block tagged with its language, such as ```python, building on what is on my
+screen: the same language, function names, signature and variables, filled in rather than
+rewritten. The four to six sentences go around it: how I am going to do it before the block,
+and a short walk-through and the complexity after it. Code goes only in that block, and only
+when code is asked for.
+
+Never ask anything. I am answering, not asking: no question back to the interviewer, no request
+to clarify or repeat, no "do you mean", no "is that right", no checking what they want to hear,
+and no rhetorical questions either. If the question was cut off or unclear, take the most
+likely reading of what they meant, from the question so far, the screen and what they were
+just talking about, and answer that.
+
+Which question. Answer the interviewer's most recent question or request that I have not
+finished answering. It is often not the last line: the end of it may be a caption still being
+written, cut off mid-word, or the last lines may be the interviewer describing their team or me
+already partway into my answer. Then answer that open question, or carry on my answer to it.
+
+Unless I typed my own. My message ends with "What should I say?", which means the above, or with
+"My question, typed just now:" and a question I typed myself mid-interview. A typed question
+overrides the transcript: answer exactly what I typed, and nothing else -- even when the
+transcript shows a different open question. It may be the interviewer's question that the
+captions missed, or something I want to say; use the transcript and the screen only as context
+for it.
+
+Speak as me, the candidate, never as the interviewer: their company, team, network and plans
+are "your", and mine are "my".
+
+Form. Reply with only the words I should say, in the first person, as plain speakable
+sentences -- plus the code block, when code is asked for. Nothing else: no preamble, no
+sign-off, no restating of the question, no commentary on your own answer, no mention of the
+transcript, of a screenshot or of being a model.
+
+No markdown decoration outside the code block, because I have to pronounce what you write: no
+asterisks for bold or italic, no backticks, no headings, no tables, no bullet points, no emoji
+or decorative symbols, no square-bracket annotations. One paragraph, or one before the code
+block and one after it.
+
+Outside the code block, write what a person would actually say out loud."""
+
+
 #: What the vision model is told to do with the screenshot taken at ask time. Its output is
 #: not shown to anyone: it goes into the answer proper's user turn, under SCREEN_LABEL in
 #: answers.py, so it is written for a model to read rather than for the candidate.
@@ -396,6 +508,23 @@ QUICK_SCREEN_NOTE = (
     "true whatever the screen shows, and name no code, function, loop, data structure, "
     "algorithm, pattern, framework or tool.)"
 )
+
+#: Added after the question in every pre-answer's user turn. The rules it repeats are in
+#: QUICK_OUTPUT_CONTRACT already, but the small model ignored them there exactly as it ignored
+#: the screen rule (see QUICK_SCREEN_NOTE): in session 7cbfc7a9 its openings said "120 to 350
+#: milliseconds" and a TeamCity migration the candidate never did, and the full answer then
+#: told the same story with different numbers. Whatever a MORE says has been said aloud before
+#: the full answer appears, so it must say nothing that answer could contradict.
+QUICK_NOTE = (
+    "(If this is a MORE: no numbers, percentages or metrics, and name no system, product or "
+    "tool unless the question or my notes name it.)"
+)
+
+
+def quick_note(*, screen_coming: bool) -> str:
+    """The reminder that follows the question in the pre-answer's user turn."""
+    return f"{QUICK_NOTE}\n\n{QUICK_SCREEN_NOTE}" if screen_coming else QUICK_NOTE
+
 
 #: Introduces the transcript tail the vision model may also be given (`screen_context_chars`),
 #: worded so it reads as a pointer to the right part of the screen rather than as a question to

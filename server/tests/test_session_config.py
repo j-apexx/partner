@@ -280,7 +280,7 @@ class _Recorder:
     def record_ask(self, record) -> None:
         self._into.append(record)
 
-    async def close(self, reason) -> None:
+    async def close(self, reason, *, audio=None) -> None:
         return None
 
 

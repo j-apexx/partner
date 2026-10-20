@@ -88,6 +88,8 @@ export interface ClientSettings {
   profileId: string
   /** An Electron accelerator, registered globally while a session is running. */
   askShortcut: string
+  /** The same, for asking about what is on screen: it sends a screenshot with the ask. */
+  screenAskShortcut: string
   captureMic: boolean
   captureSpeaker: boolean
   /** Dev only: replay these WAV files instead of opening capture devices. */
@@ -112,6 +114,7 @@ export interface SessionConfig {
   /** Named in the hello, so the server records which profile the meeting was started with. */
   profileId: string | null
   askShortcut: string
+  screenAskShortcut: string
   language: string
   captureMic: boolean
   captureSpeaker: boolean

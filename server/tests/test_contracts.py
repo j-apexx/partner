@@ -20,7 +20,15 @@ from __future__ import annotations
 import pytest
 
 from answers import VERDICT_COMPLETE, VERDICT_MORE, QuickVerdict, take_quick_verdict
-from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+from contracts import (
+    ANSWER_BRIEF,
+    OUTPUT_CONTRACT,
+    QUICK_NOTE,
+    QUICK_OUTPUT_CONTRACT,
+    QUICK_SCREEN_NOTE,
+    SCREEN_ANSWER_OUTPUT_CONTRACT,
+    quick_note,
+)
 
 # ---------------------------------------------------------------- the answer proper
 
@@ -184,3 +192,77 @@ def test_both_stages_answer_a_typed_question(contract):
     from answers import TYPED_QUESTION_LABEL
 
     assert TYPED_QUESTION_LABEL in contract.replace("\n", " ")
+
+
+# ---------------------------------------------------------------- where facts come from
+
+
+def test_the_brief_keeps_my_history_to_my_notes():
+    """A real interview's answers invented a migration, a tool and a metric the resume never
+    mentioned, because the brief asked for specifics without saying where they may come from."""
+    assert "My own history comes only from my notes" in ANSWER_BRIEF
+    assert "Never invent a metric, a tool, an incident or a project" in ANSWER_BRIEF
+
+
+def test_the_brief_wants_numbers_that_add_up_and_names_that_exist():
+    assert "Numbers have to add up" in ANSWER_BRIEF
+    assert "only when you are sure it exists" in ANSWER_BRIEF
+
+
+def test_the_brief_says_the_captions_mishear():
+    assert "mishears words" in ANSWER_BRIEF
+
+
+def test_the_full_answer_keeps_experience_answers_to_about_a_minute():
+    assert "about a minute of speaking" in OUTPUT_CONTRACT
+    assert "keep going" not in OUTPUT_CONTRACT
+
+
+def test_every_pre_answer_is_reminded_not_to_commit_to_numbers_or_names():
+    assert quick_note(screen_coming=False) == QUICK_NOTE
+    assert "no numbers" in QUICK_NOTE
+    with_screen = quick_note(screen_coming=True)
+    assert with_screen.startswith(QUICK_NOTE)
+    assert with_screen.endswith(QUICK_SCREEN_NOTE)
+
+
+# ---------------------------------------------------------------- the screen answer
+
+
+#: The screen-answer rules with their line breaks folded, so a phrase can be looked for
+#: wherever the text happens to wrap.
+SCREEN_RULES = " ".join(SCREEN_ANSWER_OUTPUT_CONTRACT.split())
+
+
+def test_the_screen_answer_is_four_to_six_spoken_sentences():
+    """Adapted from the pre-answer's rules, but it is the whole answer, so longer than its
+    two or three sentences."""
+    assert "Four to six sentences" in SCREEN_RULES
+    assert "Two or three sentences" not in SCREEN_RULES
+    assert "Give the whole answer" not in SCREEN_RULES
+
+
+def test_the_screen_answer_has_no_verdict_and_uses_the_screen():
+    """Nothing parses a verdict on this stage, and unlike the pre-answer it is given the
+    screen reading."""
+    assert VERDICT_COMPLETE not in SCREEN_RULES
+    assert VERDICT_MORE not in SCREEN_RULES
+    assert "You cannot see my screen" not in SCREEN_RULES
+    assert "What is on my screen right now:" in SCREEN_RULES
+
+
+def test_the_screen_answer_writes_code_when_code_is_asked_for():
+    assert "fenced markdown block tagged with its language" in SCREEN_RULES
+    assert "only when code is asked for" in SCREEN_RULES
+
+
+def test_the_screen_answer_keeps_the_pre_answers_rules_about_the_medium():
+    for wanted in [
+        "Never ask anything",
+        "most likely reading",
+        "never as the interviewer",
+        "What should I say?",
+        "first person",
+        "no backticks",
+    ]:
+        assert wanted in SCREEN_RULES

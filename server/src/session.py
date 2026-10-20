@@ -48,8 +48,10 @@ import contextlib
 import logging
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 
@@ -63,9 +65,10 @@ from answers import (
     screen_text,
     take_quick_verdict,
 )
+from audio_health import SLOW_RATIO, AudioClock
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
-from contracts import QUICK_SCREEN_NOTE
+from contracts import quick_note
 from echo import EchoGate, EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
@@ -183,6 +186,89 @@ class _QuickStage:
     model: str | None = None
     #: Which of the provider's keys answered (see keypool.py), for the record.
     key_fingerprint: str | None = None
+    #: Why this stage failed, for the record only: a bridge's errors are never sent.
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AnswerRoute:
+    """Which engines write one ask's answer proper, and its fallback."""
+
+    engine: AnswerEngine
+    provider: str
+    fallback: AnswerEngine | None
+    fallback_provider: str | None
+    #: True for a screen ask, whichever engine writes it: it is answered under
+    #: `screen_answer_output_contract` rather than `answer_output_contract`.
+    from_screen: bool = False
+
+    def contract(self, settings: LlmSettings) -> str:
+        """The output contract this ask's answer proper is written under."""
+        if self.from_screen:
+            return settings.screen_answer_output_contract
+        return settings.answer_output_contract
+
+
+def _answer_route(run: LlmRuntime, *, from_screen: bool) -> _AnswerRoute:
+    """The engines for one ask.
+
+    A screen ask (one that announced a screenshot) is written by the screen-answer engine,
+    with the normal answer engine as its fallback. Everything else is written by the normal
+    engine, with the fallback engine behind it. A screen ask gets the screen-answer rules
+    either way, even when no screen-answer engine is configured.
+    """
+    assert run.answer_engine is not None
+    settings = run.settings
+    if from_screen and run.screen_answer_engine is not None:
+        return _AnswerRoute(
+            engine=run.screen_answer_engine,
+            provider=settings.screen_answer_provider,
+            fallback=run.answer_engine,
+            fallback_provider=settings.answer_provider,
+            from_screen=True,
+        )
+    return _AnswerRoute(
+        engine=run.answer_engine,
+        provider=settings.answer_provider,
+        fallback=run.fallback_answer_engine,
+        fallback_provider=(
+            settings.answer_fallback_provider if run.fallback_answer_engine is not None else None
+        ),
+        from_screen=from_screen,
+    )
+
+
+def _combined_failure(failures: list[BaseException]) -> BaseException:
+    """The error to show when the answer and its fallback both failed: the first, naming both."""
+    first, last = failures[0], failures[-1]
+    if len(failures) == 1 or not isinstance(first, AnswerError):
+        return first
+    return AnswerError(first.code, f"{first}; the fallback failed too: {last}", status=first.status)
+
+
+@dataclass(slots=True)
+class _AnswerAttempt:
+    """The fallback answer's request (see Session._stream_answer), kept for the record."""
+
+    #: Why it was started: `slow` (no first token in time), `error` or `empty`.
+    why: str
+    provider: str | None = None
+    model: str | None = None
+    #: How it ended: `stop`, `error`, `stalled`, `empty`, or `overtaken` when the answer proper
+    #: spoke first and this request was cancelled.
+    reason: str | None = None
+    #: Whether its text is the answer the candidate saw.
+    shown: bool = False
+    text: list[str] = field(default_factory=list)
+    produced: int = 0
+    started_at: datetime | None = None
+    first_token_at: datetime | None = None
+    ended_at: datetime | None = None
+    key_fingerprint: str | None = None
+    finish_reason: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
 
 
 @dataclass(slots=True)
@@ -225,9 +311,22 @@ class _PrimaryStage:
     key_fingerprint: str | None = None
     #: The provider's own finish reason, which is not the same thing as `reason` above.
     finish_reason: str | None = None
-    #: Set when this stage produced an error frame, so a failure is queryable rather than only
+    #: Set when this stage's request failed, so a failure is queryable rather than only
     #: visible in whatever the candidate saw.
     error_code: str | None = None
+    #: The provider's own words for that failure, e.g. "gemini returned 503 (overloaded)".
+    error_message: str | None = None
+    #: How the answer proper's *own* request ended, when the fallback answered instead:
+    #: `error`, `stalled`, `empty`, or `overtaken`. None when this request was the answer.
+    attempt_reason: str | None = None
+    #: The fallback request, when one was started.
+    fallback: _AnswerAttempt | None = None
+    #: The engines this ask's answer is written by; set before the stage starts.
+    route: _AnswerRoute | None = None
+
+    @property
+    def answered_by_fallback(self) -> bool:
+        return self.fallback is not None and self.fallback.shown
 
 
 @dataclass(slots=True)
@@ -241,6 +340,9 @@ class _ScreenStage:
     #: Resolved by `on_screen` with the screenshot, or None when the client could not take one.
     #: None here means no screenshot was announced, so there is nothing to wait for.
     image: asyncio.Future | None = None
+    #: The client asked from the screen (its screen-ask key). Decides which engine writes the
+    #: answer even when screen reading is off and no screenshot is awaited.
+    requested: bool = False
     #: How it ended: `stop` (read, and used), `nothing` (read, and nothing on screen was about
     #: the interview), `no_image`, `timeout`, `error`, or `superseded`.
     reason: str | None = None
@@ -260,6 +362,7 @@ class _ScreenStage:
     key_fingerprint: str | None = None
     finish_reason: str | None = None
     error_code: str | None = None
+    error_message: str | None = None
 
 
 @dataclass
@@ -297,6 +400,8 @@ class SourceState:
     #: Strict mode's verdict on the live caption, and where it was last taken.
     caption_strict: bool = False
     caption_strict_at: int = 0
+    #: Audio delivered against wall time, for the record and the slow-client warning.
+    clock: AudioClock = field(default_factory=AudioClock)
 
     @property
     def idle(self) -> bool:
@@ -523,6 +628,7 @@ class Session:
                 )
             )
         state.last_frame_at = time.monotonic()
+        state.clock.feed(sample_index, len(pcm) // 2, state.last_frame_at)
         if state.energy is not None:
             state.energy.feed(pcm, sample_index)
         if source == SOURCE_MIC:
@@ -566,6 +672,7 @@ class Session:
             self._enqueue(state, utterance)
         state.segmenter.reset(hard=True)
         state.prompt_tail = ""
+        state.clock.restart()
         if state.energy is not None:
             state.energy.reset()
         # Either device changing changes the echo path -- a headset plugged in may have
@@ -652,8 +759,8 @@ class Session:
         # A screenshot follows this ask when the client said so, as its own message: the client
         # sends the ask first so that taking and uploading the screenshot never delays the
         # pre-answer. Only the answer proper waits for it (see `_analyse_screen`).
-        screen = _ScreenStage()
-        if msg.get("screen") is True and run.screen_engine is not None:
+        screen = _ScreenStage(requested=msg.get("screen") is True)
+        if screen.requested and run.screen_engine is not None:
             screen.image = asyncio.get_running_loop().create_future()
             self._screen = (ask_id, screen.image)
 
@@ -1368,9 +1475,10 @@ class Session:
         The pre-answer still cannot *fail* the ask and still never produces an ``answer_end``:
         there is exactly one, for this ask_id, on every path out of here.
         """
-        engine = run.answer_engine
-        assert engine is not None  # on_ask refuses the ask when there is no engine
+        assert run.answer_engine is not None  # on_ask refuses the ask when there is no engine
         screen = screen if screen is not None else _ScreenStage()
+        route = _answer_route(run, from_screen=screen.requested)
+        engine = route.engine
 
         # First, and before any request is built: the transcript is the one input both stages
         # need. Bounded and non-raising, so a slow or dead store costs a fraction of a second
@@ -1391,7 +1499,7 @@ class Session:
         transcript = self._clamp_transcript(resolved.text, system_prompt, run)
 
         quick = _QuickStage()
-        primary = _PrimaryStage()
+        primary = _PrimaryStage(route=route)
         #: `answer_start` has to be first on the wire; the pre-answer waits on this.
         started = asyncio.Event()
         #: Set only once the answer proper is known to be wanted. See `_run_primary`.
@@ -1590,31 +1698,64 @@ class Session:
                     clean=quick.clean,
                     first_token_at=quick.first_token_at,
                     ended_at=quick.ended_at,
+                    error_code=quick.error_code,
+                    error_message=quick.error_message,
                 )
             )
         if primary.task is not None:
+            answer_prompt = compose_system_prompt(
+                system_prompt,
+                (
+                    primary.route.contract(run.settings)
+                    if primary.route
+                    else run.settings.answer_output_contract
+                ),
+                brief=run.settings.answer_brief,
+            )
+            by_fallback = primary.answered_by_fallback
             stages.append(
                 StageRecord(
                     stage="primary",
-                    system_prompt=compose_system_prompt(
-                        system_prompt,
-                        run.settings.answer_output_contract,
-                        brief=run.settings.answer_brief,
-                    ),
+                    system_prompt=answer_prompt,
                     started_at=primary.started_at or asked_at,
-                    shown=primary.shown,
+                    # Its own text was not the answer when the fallback's was.
+                    shown=primary.shown and not by_fallback,
                     model=primary.model,
-                    provider=run.settings.answer_provider,
+                    provider=primary.route.provider if primary.route else None,
                     text="".join(primary.text),
                     produced_chars=primary.produced,
                     finish_reason=primary.finish_reason,
                     key_fingerprint=primary.key_fingerprint,
-                    reason=primary.reason,
+                    reason=primary.attempt_reason if by_fallback else primary.reason,
                     first_token_at=primary.first_token_at,
                     ended_at=primary.ended_at,
                     error_code=primary.error_code,
+                    error_message=primary.error_message,
                 )
             )
+            fallback = primary.fallback
+            if fallback is not None:
+                stages.append(
+                    StageRecord(
+                        stage="fallback",
+                        system_prompt=answer_prompt,
+                        started_at=fallback.started_at or asked_at,
+                        shown=fallback.shown,
+                        model=fallback.model,
+                        provider=fallback.provider,
+                        text="".join(fallback.text),
+                        produced_chars=fallback.produced,
+                        finish_reason=fallback.finish_reason,
+                        key_fingerprint=fallback.key_fingerprint,
+                        # The answer_end reason when it was the answer; otherwise how it ended.
+                        reason=primary.reason if fallback.shown else fallback.reason,
+                        fallback_why=fallback.why,
+                        first_token_at=fallback.first_token_at,
+                        ended_at=fallback.ended_at,
+                        error_code=fallback.error_code,
+                        error_message=fallback.error_message,
+                    )
+                )
         if screen is not None and screen.image is not None:
             # Only when a screenshot was announced. The image itself is never kept: what it
             # contributed is the text below, and a desktop screenshot is far more than this
@@ -1636,6 +1777,7 @@ class Session:
                     first_token_at=screen.first_token_at,
                     ended_at=screen.ended_at,
                     error_code=screen.error_code,
+                    error_message=screen.error_message,
                 )
             )
         # One of this method's two callers is the `CancelledError` handler in `_run_ask`, and
@@ -1738,6 +1880,8 @@ class Session:
         primary.shown = False
         task.cancel()
         await self._join(task, "answer")
+        if primary.fallback is not None:
+            primary.fallback.shown = False
         primary.frames.clear()
 
     async def _join(self, task: asyncio.Task, what: str) -> None:
@@ -1802,11 +1946,10 @@ class Session:
         Nothing is lost by holding: text produced before the decision stays in
         ``primary.buffer``, and the orchestrator drains it after setting ``show``.
         """
-        engine = run.answer_engine
-        assert engine is not None
+        assert primary.route is not None
+        engine = primary.route.engine
         flush_every = run.settings.answer_delta_flush_ms / 1000
         last_flush = time.monotonic()
-        outcome: dict = {}
 
         async def flush() -> None:
             nonlocal last_flush
@@ -1824,7 +1967,7 @@ class Session:
         # pre-answer composes its own, from the same role prompt and its own setting; see
         # _run_quick.
         prompt = compose_system_prompt(
-            system_prompt, run.settings.answer_output_contract, brief=run.settings.answer_brief
+            system_prompt, primary.route.contract(run.settings), brief=run.settings.answer_brief
         )
         recording = self._recorder.enabled
         primary.model = getattr(engine, "model", None) or engine.description
@@ -1834,24 +1977,22 @@ class Session:
             # hold behind the pre-answer before it costs the candidate anything.
             seen = await self._analyse_screen(ask_id, screen, transcript, run)
             primary.started_at = datetime.now(UTC)
-            async with asyncio.timeout(run.settings.answer_total_timeout_s):
-                async for piece in engine.stream(
-                    system_prompt=prompt,
-                    transcript=transcript,
-                    question=question,
-                    screen=seen,
-                    outcome=outcome,
-                ):
-                    if primary.first_token_at is None:
-                        # One branch per stage, on the first piece only. This is the number
-                        # every latency claim in config.py rests on.
-                        primary.first_token_at = datetime.now(UTC)
-                    primary.produced += len(piece)
+            stream = self._stream_answer(
+                ask_id,
+                run,
+                primary,
+                prompt=prompt,
+                transcript=transcript,
+                question=question,
+                screen=seen,
+                recording=recording,
+            )
+            async with (
+                asyncio.timeout(run.settings.answer_total_timeout_s),
+                contextlib.aclosing(stream),
+            ):
+                async for piece in stream:
                     primary.buffer.append(piece)
-                    if recording:
-                        # Separate from `buffer`, which is drained as it flushes. Guarded so a
-                        # server with no store does not accumulate a copy of every answer.
-                        primary.text.append(piece)
                     # Coalesce: the provider emits a chunk per token, and one frame each would
                     # swamp the outbound queue. Break early on a newline so the client can
                     # commit whole lines to scrollback as they finish. (Before `show`, `flush`
@@ -1859,11 +2000,11 @@ class Session:
                     if "\n" in piece or time.monotonic() - last_flush >= flush_every:
                         await flush()
             await flush()
+            answered = primary.fallback if primary.answered_by_fallback else primary
+            assert answered is not None
             # The provider's own verdict, so a truncated answer does not look complete.
-            primary.reason = outcome.get("finish_reason") or "stop"
-            primary.finish_reason = outcome.get("finish_reason")
-            primary.key_fingerprint = outcome.get("key_fingerprint")
-            if not primary.produced:
+            primary.reason = answered.finish_reason or "stop"
+            if not answered.produced:
                 # A stream that ends having said nothing is the hardest failure to diagnose
                 # from the outside: the candidate sees "thinking..." and then nothing at all.
                 # Name it, and say the thing that actually fixes it. Deferred like the errors
@@ -1873,7 +2014,7 @@ class Session:
                     "session %s: answer %s produced no text (finish_reason=%s)",
                     self.session_id,
                     ask_id,
-                    outcome.get("finish_reason"),
+                    answered.finish_reason,
                 )
                 primary.frames.append(
                     {
@@ -1899,12 +2040,14 @@ class Session:
         except AnswerError as exc:
             await flush()
             primary.reason = "stalled" if exc.code == "answer_stalled" else "error"
-            primary.error_code = exc.code
+            # Each request's own error is already on its record (see _stream_answer); this
+            # is the one the candidate is told about.
             primary.frames.append({"type": "error", "code": exc.code, "message": str(exc)})
         except Exception:
             await flush()
             primary.reason = "error"
-            primary.error_code = "answer_failed"
+            if primary.error_code is None and not primary.answered_by_fallback:
+                primary.error_code = "answer_failed"
             logger.exception("session %s: answer %s failed", self.session_id, ask_id)
             primary.frames.append(
                 {
@@ -1915,8 +2058,185 @@ class Session:
             )
         finally:
             # Every path, cancellation included: the record wants to know when this stage
-            # stopped even when the orchestrator threw its output away.
-            primary.ended_at = datetime.now(UTC)
+            # stopped even when the orchestrator threw its output away. Already set when the
+            # fallback answered and this request was cancelled earlier.
+            if primary.ended_at is None:
+                primary.ended_at = datetime.now(UTC)
+
+    async def _stream_answer(
+        self,
+        ask_id: str,
+        run: LlmRuntime,
+        primary: _PrimaryStage,
+        *,
+        prompt: str,
+        transcript: str,
+        question: str | None,
+        screen: str | None,
+        recording: bool,
+    ) -> AsyncIterator[str]:
+        """The answer proper's text, from its own provider or from the fallback.
+
+        The answer's request goes out first. The fallback (``primary.route.fallback``) is
+        started next to it when no text has arrived within ``answer_fallback_after_s``, and in
+        its place when the request fails or ends having said nothing. Whichever speaks first
+        is the answer and the other is cancelled. Once text is showing nothing switches: a
+        failure after that is the answer's failure, exactly as without a fallback.
+
+        Each request keeps its own record -- the answer proper's on ``primary``, the
+        fallback's on ``primary.fallback`` -- so a session shows which provider was slow or
+        failed, and in its own words.
+        """
+        route = primary.route
+        assert route is not None
+        engine = route.engine
+        fallback_engine = route.fallback
+        queue: asyncio.Queue[tuple[str, str, Any]] = asyncio.Queue()
+        outcomes: dict[str, dict] = {"primary": {}, "fallback": {}}
+        pumps: dict[str, asyncio.Task] = {}
+        #: Requests whose last message (`end` or `error`) has been read off the queue.
+        finished: set[str] = set()
+        winner: str | None = None
+        failures: list[BaseException] = []
+
+        async def pump(name: str, source: AnswerEngine) -> None:
+            # Every request ends with exactly one `end` or `error`, unless it is cancelled.
+            try:
+                async for piece in source.stream(
+                    system_prompt=prompt,
+                    transcript=transcript,
+                    question=question,
+                    screen=screen,
+                    outcome=outcomes[name],
+                ):
+                    queue.put_nowait((name, "piece", piece))
+                queue.put_nowait((name, "end", None))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                queue.put_nowait((name, "error", exc))
+
+        def start_fallback(why: str) -> None:
+            assert fallback_engine is not None
+            primary.fallback = _AnswerAttempt(
+                why=why,
+                provider=route.fallback_provider,
+                model=getattr(fallback_engine, "model", None) or fallback_engine.description,
+                started_at=datetime.now(UTC),
+            )
+            logger.warning(
+                "session %s: answer %s %s; falling back to %s",
+                self.session_id,
+                ask_id,
+                {
+                    "slow": f"had no text after {run.settings.answer_fallback_after_s:.1f}s",
+                    "error": f"failed ({primary.error_code}: {primary.error_message})",
+                    "empty": "ended with no text",
+                }[why],
+                fallback_engine.description,
+            )
+            pumps["fallback"] = asyncio.create_task(
+                pump("fallback", fallback_engine), name=f"fallback-{ask_id[:8]}"
+            )
+
+        def attempt(name: str) -> _PrimaryStage | _AnswerAttempt:
+            if name == "primary":
+                return primary
+            assert primary.fallback is not None
+            return primary.fallback
+
+        def settle(name: str, kind: str, value: Any) -> str:
+            """Record how one request ended, and return that in answer_end's vocabulary."""
+            record = attempt(name)
+            record.finish_reason = outcomes[name].get("finish_reason")
+            record.key_fingerprint = outcomes[name].get("key_fingerprint")
+            if kind == "error":
+                record.error_code = (
+                    value.code if isinstance(value, AnswerError) else "answer_failed"
+                )
+                record.error_message = str(value) or type(value).__name__
+                return "stalled" if record.error_code == "answer_stalled" else "error"
+            if not record.produced:
+                return "empty"
+            return record.finish_reason or "stop"
+
+        def set_reason(name: str, reason: str) -> None:
+            if name == "primary":
+                primary.attempt_reason = reason
+            elif primary.fallback is not None:
+                primary.fallback.reason = reason
+
+        pumps["primary"] = asyncio.create_task(pump("primary", engine), name=f"answer-{ask_id[:8]}")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + run.settings.answer_fallback_after_s
+        try:
+            while True:
+                waiting = winner is None and fallback_engine is not None and "fallback" not in pumps
+                try:
+                    async with asyncio.timeout(
+                        max(0.0, deadline - loop.time()) if waiting else None
+                    ):
+                        name, kind, value = await queue.get()
+                except TimeoutError:
+                    start_fallback("slow")
+                    continue
+                if winner is not None and name != winner:
+                    continue  # what the cancelled request said on its way out
+                record = attempt(name)
+                if kind == "piece":
+                    if winner is None:
+                        winner = name
+                        for other, task in pumps.items():
+                            if other != name and other not in finished:
+                                task.cancel()
+                                set_reason(other, "overtaken")
+                                attempt(other).ended_at = datetime.now(UTC)
+                    if record.first_token_at is None:
+                        # The number every latency claim in config.py rests on.
+                        record.first_token_at = datetime.now(UTC)
+                    record.produced += len(value)
+                    if recording:
+                        # Separate from `buffer`, which is drained as it flushes. Guarded so a
+                        # server with no store does not accumulate a copy of every answer.
+                        record.text.append(value)
+                    yield value
+                    continue
+
+                finished.add(name)
+                reason = settle(name, kind, value)
+                record.ended_at = datetime.now(UTC)
+                set_reason(name, reason)
+                if name == winner:
+                    if kind == "error":
+                        raise value
+                    return
+                # This request ended without saying anything.
+                if kind == "error":
+                    failures.append(value)
+                if name == "primary" and fallback_engine is not None and "fallback" not in pumps:
+                    start_fallback("error" if kind == "error" else "empty")
+                    continue
+                if set(pumps) - finished:
+                    continue  # the other one may still answer
+                if failures:
+                    raise _combined_failure(failures)
+                return
+        finally:
+            live = [task for task in pumps.values() if not task.done()]
+            for task in live:
+                task.cancel()
+            if primary.fallback is not None:
+                primary.fallback.shown = winner == "fallback"
+                if primary.fallback.reason is None:
+                    primary.fallback.reason = "cancelled"
+                if primary.fallback.ended_at is None:
+                    primary.fallback.ended_at = datetime.now(UTC)
+            for name in set(pumps) - finished:
+                # Which key it was on, even though it never finished.
+                attempt(name).key_fingerprint = outcomes[name].get("key_fingerprint")
+            if live:
+                # Not suppressed: if this task is cancelled while waiting, that still stands.
+                await asyncio.wait(live)
 
     async def _analyse_screen(
         self,
@@ -1995,6 +2315,7 @@ class Session:
         except AnswerError as exc:
             screen.reason = "error"
             screen.error_code = exc.code
+            screen.error_message = str(exc)
             logger.warning(
                 "session %s: screen analysis for ask %s failed (%s): %s",
                 self.session_id,
@@ -2003,9 +2324,10 @@ class Session:
                 exc,
             )
             return None
-        except Exception:
+        except Exception as exc:
             screen.reason = "error"
             screen.error_code = "screen_failed"
+            screen.error_message = str(exc) or type(exc).__name__
             logger.exception(
                 "session %s: screen analysis for ask %s failed", self.session_id, ask_id
             )
@@ -2144,9 +2466,10 @@ class Session:
                     system_prompt=prompt,
                     transcript=recent,
                     question=question,
-                    # A screenshot is on its way to the answer proper, and this stage never
-                    # sees it: remind it, next to the question, not to guess at the screen.
-                    note=QUICK_SCREEN_NOTE if screen_coming else None,
+                    # Next to the question, where the small model obeys it: no numbers or
+                    # invented names in an opening, and -- when a screenshot is on its way to
+                    # the answer proper, which this stage never sees -- no guessing at it.
+                    note=quick_note(screen_coming=screen_coming),
                     outcome=outcome,
                 ):
                     take(piece)
@@ -2192,6 +2515,8 @@ class Session:
             if not decided:
                 decide(final=True)
             await flush()
+            quick.error_code = exc.code
+            quick.error_message = str(exc)
             # Logged, not sent. An auth or model error here is an operator problem, and
             # /healthz advertises this engine so it is discoverable before an interview
             # rather than during one -- whereas a red line on screen mid-question would cost
@@ -2203,15 +2528,44 @@ class Session:
                 exc.code,
                 exc,
             )
-        except Exception:
+        except Exception as exc:
             if not decided:
                 decide(final=True)
             await flush()
+            quick.error_code = "answer_failed"
+            quick.error_message = str(exc) or type(exc).__name__
             logger.exception("session %s: pre-answer %s failed", self.session_id, ask_id)
         finally:
             quick.ended_at = datetime.now(UTC)
 
     # ------------------------------------------------------------------ watchdog
+
+    def audio_summary(self) -> dict | None:
+        """Per source, how much audio arrived against wall time (see audio_health.py)."""
+        summary = {
+            SOURCE_NAMES.get(source, str(source)): state.clock.summary()
+            for source, state in self._sources.items()
+        }
+        summary = {name: value for name, value in summary.items() if value is not None}
+        return summary or None
+
+    def _check_audio_rate(self, state: SourceState, now: float) -> None:
+        """Log a window in which the client delivered noticeably less audio than time passed."""
+        ratios = state.clock.tick(now)
+        if ratios is None or ratios[0] >= SLOW_RATIO:
+            return
+        received, clock = ratios
+        logger.warning(
+            "session %s: %s delivered %.0f%% of real time over the last %.0fs (%s) -- "
+            "words are missing from its transcript",
+            self.session_id,
+            SOURCE_NAMES.get(state.source, state.source),
+            received * 100,
+            state.clock.window_s,
+            "frames dropped on the way"
+            if clock - received > 0.05
+            else "the client's audio clock is running slow",
+        )
 
     async def _watchdog(self) -> None:
         """Force-flush a source that stopped sending, so the last sentence is never lost."""
@@ -2222,6 +2576,7 @@ class Session:
                 return
             now = time.monotonic()
             for state in self._sources.values():
+                self._check_audio_rate(state, now)
                 if not state.last_frame_at or not state.segmenter.in_speech:
                     continue
                 if now - state.last_frame_at >= idle:

@@ -51,6 +51,7 @@ const config: SessionConfig = {
   systemPrompt: 'notes',
   profileId: null,
   askShortcut: 'Control+Space',
+  screenAskShortcut: 'Control+Shift+Space',
   language: 'en',
   captureMic: true,
   captureSpeaker: false,
@@ -92,7 +93,7 @@ describe('the screenshot sent with an ask', () => {
     const capture = () => new Promise<string | null>((resolve) => (finish = resolve))
     const { session, socket } = connect(capture)
 
-    const askId = session.ask('What is the complexity?')
+    const askId = session.ask('What is the complexity?', true)
     // On the wire already, before the screenshot exists.
     expect(socket.messages('ask')).toEqual([
       { type: 'ask', ask_id: askId, system_prompt: 'notes', question: 'What is the complexity?', screen: true },
@@ -108,18 +109,29 @@ describe('the screenshot sent with an ask', () => {
 
   it('says so when none could be taken, so the server stops waiting', async () => {
     const { session, socket } = connect(() => Promise.reject(new Error('no screen')))
-    const askId = session.ask('typed')
+    const askId = session.ask('typed', true)
     await flush()
     expect(socket.messages('screen')).toEqual([{ type: 'screen', ask_id: askId }])
   })
 
-  it('is not taken when the server does not read screens', async () => {
+  it('is not taken for an ordinary ask', async () => {
     const capture = vi.fn(async () => 'data:image/jpeg;base64,AAAA')
-    const { session, socket } = connect(capture, null)
+    const { session, socket } = connect(capture)
     session.ask('typed')
     await flush()
     expect(capture).not.toHaveBeenCalled()
     expect(socket.messages('ask')[0]).not.toHaveProperty('screen')
+    expect(socket.messages('screen')).toEqual([])
+  })
+
+  it('is not taken when the server does not read screens, though the ask still says screen', async () => {
+    const capture = vi.fn(async () => 'data:image/jpeg;base64,AAAA')
+    const { session, socket } = connect(capture, null)
+    session.ask('typed', true)
+    await flush()
+    expect(capture).not.toHaveBeenCalled()
+    // Still flagged: it is what picks the screen-answer model on the server.
+    expect(socket.messages('ask')[0]).toHaveProperty('screen', true)
     expect(socket.messages('screen')).toEqual([])
   })
 })

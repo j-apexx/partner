@@ -368,6 +368,11 @@ class Connection(Base):
     whisper_compute_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: bye | disconnected | error | shutdown
     close_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Per source ("mic", "speaker"), how much audio arrived against wall time, written at
+    #: close: see `audio_health.py`. A `received_ratio` well under 1 means the client lost
+    #: audio, and the transcript lost the words in it. Null for a connection that was never
+    #: closed by its own server.
+    audio: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     meeting: Mapped[Meeting] = relationship(back_populates="connections")
 
@@ -573,7 +578,7 @@ class AnswerStage(Base):
     ask_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("asks.id", ondelete="CASCADE"), nullable=False
     )
-    #: quick | primary | screen
+    #: quick | primary | screen | fallback
     stage: Mapped[str] = mapped_column(Text, nullable=False)
     provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -609,6 +614,11 @@ class AnswerStage(Base):
     first_token_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The failure in the provider's own words, e.g. "gemini returned 503 (overloaded)". The
+    #: code says what kind of failure; this says which one.
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Fallback only: why it was started -- `slow`, `error` or `empty`.
+    fallback_why: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     ask: Mapped[Ask] = relationship(back_populates="stages")
 
@@ -617,8 +627,9 @@ class AnswerStage(Base):
         UniqueConstraint("ask_id", "stage"),
         # `screen` is the screen analysis the answer proper waited for (see
         # Session._analyse_screen). It shares `context_chars` with the pre-answer: both may be
-        # sent less transcript than the answer proper.
-        CheckConstraint("stage IN ('quick', 'primary', 'screen')", name="stage"),
+        # sent less transcript than the answer proper. `fallback` is the fallback answer's
+        # request (see Session._stream_answer).
+        CheckConstraint("stage IN ('quick', 'primary', 'screen', 'fallback')", name="stage"),
         CheckConstraint(
             "stage = 'quick' OR (verdict IS NULL AND clean IS NULL "
             "AND received_chars IS NULL AND (context_chars IS NULL OR stage = 'screen'))",

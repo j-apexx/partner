@@ -179,6 +179,7 @@ class Database:
         meeting_id: uuid.UUID,
         connection_id: uuid.UUID,
         reason: str,
+        audio: dict | None = None,
         now: datetime | None = None,
     ) -> None:
         now = now or datetime.now(UTC)
@@ -186,7 +187,7 @@ class Database:
             await session.execute(
                 update(Connection)
                 .where(Connection.id == connection_id)
-                .values(ended_at=now, close_reason=reason)
+                .values(ended_at=now, close_reason=reason, audio=audio)
             )
             # Moves forward on every close, so a resumed meeting is not left looking ended.
             await session.execute(
@@ -385,6 +386,8 @@ class Database:
                         first_token_at=stage.first_token_at,
                         ended_at=stage.ended_at,
                         error_code=stage.error_code,
+                        error_message=stage.error_message,
+                        fallback_why=stage.fallback_why,
                     )
                 )
 

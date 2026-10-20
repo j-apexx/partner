@@ -143,8 +143,10 @@ const bridge = {
     pickWav: () => invoke<string | null>('ms:dev:pickWav'),
   },
 
-  /** The global shortcut fired. The overlay's only inbound event that matters. */
+  /** The global ask shortcut fired. */
   onAsk: (listener: () => void) => on('ms:event:ask', listener),
+  /** The global screen-ask shortcut fired: ask, and send a screenshot with it. */
+  onAskScreen: (listener: () => void) => on('ms:event:askScreen', listener),
   /** A 401 anywhere: the stored session is already gone by the time this arrives. */
   onSignedOut: (listener: () => void) => on('ms:event:signedOut', listener),
   /** `{accelerator, registered}` -- sent only when the registration failed. */
