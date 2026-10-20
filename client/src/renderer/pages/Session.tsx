@@ -417,7 +417,7 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
       {answer.question ? (
         <div className="mb-3 rounded-lg border border-accent-500/20 bg-accent-500/10 px-2.5 py-2">
           <p className="mb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">You asked</p>
-          <p className={`whitespace-pre-wrap text-[13px] leading-relaxed transition-colors ${mainText}`}>
+          <p className={`whitespace-pre-wrap text-[14px] leading-relaxed transition-colors ${mainText}`}>
             {answer.question}
           </p>
         </div>
@@ -437,7 +437,7 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
               because the server's contract is one speakable sentence per line. */}
           <p
             className={`whitespace-pre-wrap leading-relaxed ${
-              block.stage === 'quick' ? `text-[12px] ${quickText}` : `text-[13px] ${mainText}`
+              block.stage === 'quick' ? `text-[13px] ${quickText}` : `text-[14px] ${mainText}`
             } transition-colors`}
           >
             {block.text}
