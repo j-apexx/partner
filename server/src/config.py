@@ -45,13 +45,16 @@ ANSWER_QUICK_DEFAULT_MODELS: dict[str, str] = {
 }
 
 #: Default model for *screen analysis*, per provider. Every entry has to read images, which
-#: none of the answer defaults above need to. Flash rather than Flash-Lite for Gemini, because
-#: reading code and small text off a screenshot is where the fast vision models differ most,
-#: and Flash reads them best. A named version, so it has to be moved on when Google retires it:
-#: a retired id shows up as `answer_bad_request` on the screen stage, and `screen_model` on the
-#: settings page overrides this without a deployment.
+#: none of the answer defaults above need to.
+#:
+#: Gemini's was measured on a 1920x1080 screenshot of a problem statement and code, against
+#: every Flash model one account listed: gemini-3.5-flash copied all of it exactly in 1.8s.
+#: gemini-3.8-flash and gemini-3.7-flash were listed but never answered at all -- not even a
+#: text-only "Say hi" -- 3.6-flash dropped parts of the code, and gemini-flash-latest took 10s.
+#: A listed model is not a working one: a model that hangs shows up as `timeout` on the screen
+#: stage, and `screen_model` on the settings page overrides this without a deployment.
 SCREEN_DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-3.8-flash",
+    "gemini": "gemini-3.5-flash",
     "groq": "meta-llama/llama-4-scout-17b-16e-instruct",
     "openrouter": "google/gemini-2.5-flash",
 }

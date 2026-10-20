@@ -1038,7 +1038,7 @@ def test_the_screen_engine_defaults_to_gemini_flash():
     assert LlmSettings().screen_provider == "gemini"
     eng = build_screen_engine(settings(gemini_api_keys=["k"]))
     assert eng is not None
-    assert eng.description == "gemini:gemini-3.8-flash"
+    assert eng.description == "gemini:gemini-3.5-flash"
 
 
 def test_the_screen_engine_is_off_without_a_key_or_when_turned_off():
@@ -1059,3 +1059,6 @@ def test_only_the_answer_contract_mentions_the_screen_label():
     not something it can see."""
     assert SCREEN_LABEL in OUTPUT_CONTRACT
     assert "cannot see my screen" in QUICK_OUTPUT_CONTRACT
+    # Neither stage may tell the candidate to say they cannot see their own screen.
+    assert "never say that you cannot" in OUTPUT_CONTRACT
+    assert "Never say that you cannot see the screen" in QUICK_OUTPUT_CONTRACT
