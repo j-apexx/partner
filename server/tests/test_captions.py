@@ -242,3 +242,117 @@ async def test_whisper_engine_reset_clears_the_buffer():
     stream.reset()
     assert await stream.feed(np.zeros(160, dtype=np.float32), speaking=True) is None
     assert len(transcriber.calls) == before
+
+
+# ---------------------------------------------------------------- one stream, one thread at a time
+
+
+class _SlowRecognizer(_FakeRecognizer):
+    """A decode that blocks in its thread until released, and notices any overlap on one stream
+    -- which the real recognizer answers by aborting the whole server process."""
+
+    def __init__(self, words: list[str]) -> None:
+        super().__init__(words)
+        import threading
+
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.busy: set[int] = set()
+        self.overlaps = 0
+
+    def touch(self, stream) -> None:
+        if id(stream) in self.busy:
+            self.overlaps += 1
+
+    def decode_stream(self, stream) -> None:
+        self.touch(stream)
+        self.busy.add(id(stream))
+        self.started.set()
+        self.release.wait(5)
+        self.busy.discard(id(stream))
+        super().decode_stream(stream)
+
+    def reset(self, stream) -> None:
+        self.touch(stream)
+        super().reset(stream)
+
+
+def _slow_stream(words: list[str]):
+    from concurrent.futures import ThreadPoolExecutor
+
+    recognizer = _SlowRecognizer(words)
+    stream = SherpaCaptionStream(recognizer, pool=ThreadPoolExecutor(max_workers=2))
+
+    def accept(sample_rate, audio):
+        recognizer.touch(stream._stream)
+        recognizer.arm(stream._stream)
+
+    def finished():
+        recognizer.touch(stream._stream)
+
+    stream._stream.accept_waveform = accept
+    stream._stream.input_finished = finished
+    return recognizer, stream
+
+
+async def _until(event) -> None:
+    import asyncio
+
+    while not event.is_set():
+        await asyncio.sleep(0.005)
+
+
+async def test_a_flush_waits_for_a_decode_already_running():
+    """Session.close flushes while the source's worker may be mid-decode."""
+    import asyncio
+
+    recognizer, stream = _slow_stream(["one", "two"])
+    feeding = asyncio.create_task(stream.feed(np.zeros(320, dtype=np.float32)))
+    await _until(recognizer.started)
+    flushing = asyncio.create_task(stream.flush())
+    await asyncio.sleep(0.05)
+    recognizer.release.set()
+    await asyncio.gather(feeding, flushing)
+    assert recognizer.overlaps == 0
+
+
+async def test_a_cancelled_feed_holds_the_stream_until_its_decode_ends():
+    """Cancelling the worker does not stop the decode thread, so the flush that follows waits."""
+    import asyncio
+
+    recognizer, stream = _slow_stream(["one", "two"])
+    feeding = asyncio.create_task(stream.feed(np.zeros(320, dtype=np.float32)))
+    await _until(recognizer.started)
+    feeding.cancel()
+    flushing = asyncio.create_task(stream.flush())
+    await asyncio.sleep(0.05)
+    assert not feeding.done()  # still waiting for its thread
+    recognizer.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await feeding
+    await flushing
+    assert recognizer.overlaps == 0
+
+
+async def test_a_reset_mid_decode_waits_for_the_next_feed():
+    import asyncio
+
+    recognizer, stream = _slow_stream(["one", "two"])
+    feeding = asyncio.create_task(stream.feed(np.zeros(320, dtype=np.float32)))
+    await _until(recognizer.started)
+    stream.reset()
+    assert recognizer.resets == 0
+    recognizer.release.set()
+    await feeding
+    await stream.feed(np.zeros(320, dtype=np.float32))
+    assert recognizer.resets == 1
+    assert recognizer.overlaps == 0
+
+
+async def test_nothing_is_fed_after_the_flush():
+    recognizer, stream = _slow_stream(["one"])
+    recognizer.release.set()
+    await stream.flush()
+    assert await stream.feed(np.zeros(320, dtype=np.float32)) is None
+    stream.close()
+    assert await stream.flush() is None

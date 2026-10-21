@@ -30,6 +30,8 @@ const DEV = import.meta.env.DEV
 const SETTLE_POLL_MS = [1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000]
 /** And no longer than this: a session the server never finished (it was restarted) stays live. */
 const SETTLE_POLL_LIMIT_MS = 30_000
+/** How often the first load is tried again while the server cannot be reached. */
+const UNREACHABLE_RETRY_MS = 3000
 
 /** What the profile editor is open on: a profile, a new one, or nothing. */
 type Editing = { profile: Profile | null } | null
@@ -52,33 +54,63 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
     void window.ms.settings.get().then(setSettings)
   }, [])
 
-  const loadSessions = useCallback(async (after: string | null = null) => {
+  // Both loaders return false only when the server could not be reached at all, which is the
+  // one failure worth trying again by themselves (see the effect below).
+  const loadSessions = useCallback(async (after: string | null = null): Promise<boolean> => {
     try {
       const page = await window.ms.sessions.list(after)
       setSessions((previous) => (after && previous ? [...previous, ...page.sessions] : page.sessions))
       setCursor(page.next_cursor)
       setListError(null)
+      return true
     } catch (cause) {
       // A server with no Postgres answers 503 here and says so, which is a fact about the
       // server rather than a failure of this screen -- so it is shown beside the list and the
       // rest of the page keeps working.
-      setListError(messageOf(cause))
+      const message = messageOf(cause)
+      setListError(message)
+      return Boolean(message)
     }
   }, [])
 
-  const loadProfiles = useCallback(async () => {
+  const loadProfiles = useCallback(async (): Promise<boolean> => {
     try {
       setProfiles(await window.ms.profiles.list())
       setProfileError(null)
+      return true
     } catch (cause) {
+      const message = messageOf(cause)
+      // Unreachable: still loading, not "no profiles yet". The effect below tries again.
+      if (!message) return false
       setProfiles([])
-      setProfileError(messageOf(cause))
+      setProfileError(message)
+      return true
     }
   }, [])
 
+  // The first load, retried while the server cannot be reached -- it may be restarting, or
+  // still loading its models -- so the page fills in by itself once it answers instead of
+  // sitting on an empty profile list that looks like you have none.
   useEffect(() => {
-    void loadSessions()
-    void loadProfiles()
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const pending = { sessions: true, profiles: true }
+    const attempt = async () => {
+      const [sessionsDone, profilesDone] = await Promise.all([
+        pending.sessions ? loadSessions() : true,
+        pending.profiles ? loadProfiles() : true,
+      ])
+      pending.sessions = !sessionsDone
+      pending.profiles = !profilesDone
+      if (!stopped && (pending.sessions || pending.profiles)) {
+        timer = setTimeout(() => void attempt(), UNREACHABLE_RETRY_MS)
+      }
+    }
+    void attempt()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [loadSessions, loadProfiles])
 
   // Bumped when the session that just ended has been finished by the server, so an open

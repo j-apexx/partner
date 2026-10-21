@@ -214,28 +214,60 @@ class SherpaStreamingEngine:
 
 
 class SherpaCaptionStream:
+    """One source's decode stream.
+
+    Never touched by two threads at once. sherpa-onnx is safe decoding *different* streams in
+    parallel, but one stream fed or finished while another thread is decoding it aborts the
+    whole process (`features.cc: GetFrames ... >` or a segfault) -- and that is what the end of
+    a session used to do: `Session.close` flushes each stream while the source's worker may
+    still be mid-decode. So every operation that touches the stream holds `_lock`, a decode
+    that outlives a cancelled caller keeps holding it until its thread is done, and a `reset`
+    that arrives while the stream is busy waits for the next feed.
+    """
+
     def __init__(self, recognizer, pool: ThreadPoolExecutor) -> None:
         self._recognizer = recognizer
         self._pool = pool
         self._stream = recognizer.create_stream()
         self._sent = ""
+        self._lock = asyncio.Lock()
+        self._reset_pending = False
+        #: Set by `flush`: the stream has been told its input is finished and takes no more.
+        self._finished = False
 
     async def feed(self, audio: np.ndarray, *, speaking: bool = True) -> CaptionUpdate | None:
-        # Silence is fed too: the encoder is stateful and needs a continuous timeline.
-        self._stream.accept_waveform(SAMPLE_RATE, _as_model_audio(audio))
-        await self._drain()
-        return self._update()
+        audio = _as_model_audio(audio)
+        async with self._lock:
+            stream = self._stream
+            if stream is None or self._finished:
+                return None
+            if self._reset_pending:
+                self._do_reset(stream)
+            # Silence is fed too: the encoder is stateful and needs a continuous timeline.
+            stream.accept_waveform(SAMPLE_RATE, audio)
+            await self._drain(stream)
+            return self._update(stream)
 
-    async def _drain(self) -> None:
+    async def _drain(self, stream) -> None:
         # Draining is mandatory, not an optimisation: undecoded frames accumulate in the
         # stream and the memory goes with them.
-        loop = asyncio.get_running_loop()
-        while self._recognizer.is_ready(self._stream):
-            # ~22ms of native compute with the GIL released, so it belongs off the loop.
-            await loop.run_in_executor(self._pool, self._recognizer.decode_stream, self._stream)
+        while self._recognizer.is_ready(stream):
+            await self._decode(stream)
 
-    def _update(self) -> CaptionUpdate | None:
-        result = self._recognizer.get_result_all(self._stream)
+    async def _decode(self, stream) -> None:
+        # ~22ms of native compute with the GIL released, so it belongs off the loop.
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(self._pool, self._recognizer.decode_stream, stream)
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            # Cancelling us does not stop the thread. Keep the lock until it has finished, so
+            # nothing else touches the stream while it is still being decoded.
+            await asyncio.wait([future])
+            raise
+
+    def _update(self, stream) -> CaptionUpdate | None:
+        result = self._recognizer.get_result_all(stream)
         text = result.text
         if text == self._sent:
             return None
@@ -244,8 +276,18 @@ class SherpaCaptionStream:
         return split_trailing_word(text, timestamps[-1] if timestamps else None)
 
     def reset(self) -> None:
-        self._recognizer.reset(self._stream)
+        if self._stream is None:
+            return
+        if self._lock.locked():
+            # Mid-decode: applied at the start of the next feed instead.
+            self._reset_pending = True
+            return
+        self._do_reset(self._stream)
+
+    def _do_reset(self, stream) -> None:
+        self._recognizer.reset(stream)
         self._sent = ""
+        self._reset_pending = False
 
     async def flush(self) -> CaptionUpdate | None:
         """Drain the lookahead window so nothing is left mid-decode.
@@ -253,14 +295,20 @@ class SherpaCaptionStream:
         Returns nothing deliberately: at end of session the accurate final covers the tail,
         and a caption landing *after* its final would just leave stale text on screen.
         """
-        tail = np.zeros(int(FLUSH_SILENCE_S * SAMPLE_RATE), dtype=np.float32)
-        self._stream.accept_waveform(SAMPLE_RATE, tail)
-        self._stream.input_finished()
-        await self._drain()
-        self._update()
-        return None
+        async with self._lock:
+            stream = self._stream
+            if stream is None or self._finished:
+                return None
+            self._finished = True
+            tail = np.zeros(int(FLUSH_SILENCE_S * SAMPLE_RATE), dtype=np.float32)
+            stream.accept_waveform(SAMPLE_RATE, tail)
+            stream.input_finished()
+            await self._drain(stream)
+            self._update(stream)
+            return None
 
     def close(self) -> None:
+        # Drops only this reference: an operation still running holds its own until it ends.
         self._stream = None
 
 
