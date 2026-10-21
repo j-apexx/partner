@@ -292,23 +292,9 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
             >
               {starting ? 'Starting…' : 'Start session'}
             </Button>
-            <p className="mt-2 truncate text-center text-xs text-zinc-500">
-              {selected ? (
-                <>
-                  As <span className="font-medium text-zinc-300">{selected.title}</span> · press{' '}
-                  <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                    {settings.askShortcut}
-                  </kbd>{' '}
-                  to ask,{' '}
-                  <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                    {settings.screenAskShortcut}
-                  </kbd>{' '}
-                  to ask from the screen
-                </>
-              ) : (
-                'Pick a profile to start a session'
-              )}
-            </p>
+            {selected ? null : (
+              <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
+            )}
           </div>
         </section>
       </div>

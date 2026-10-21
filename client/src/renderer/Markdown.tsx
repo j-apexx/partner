@@ -11,7 +11,7 @@
  * answer's greying still apply.
  */
 
-import { type ReactNode, useState } from 'react'
+import { type CSSProperties, type ReactNode, useState } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
@@ -47,7 +47,8 @@ function CodeBlock({ language, text }: { language: string; text: string }) {
           {copied ? 'Copied' : 'Copy'}
         </button>
       </div>
-      <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[12.5px] leading-snug">
+      {/* Relative, so code grows and shrinks with the answer's text size. */}
+      <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[0.9em] leading-snug">
         <code>{text}</code>
       </pre>
     </div>
@@ -87,9 +88,17 @@ const components: Components = {
   ),
 }
 
-export function Markdown({ text, className = '' }: { text: string; className?: string }) {
+export function Markdown({
+  text,
+  className = '',
+  style,
+}: {
+  text: string
+  className?: string
+  style?: CSSProperties
+}) {
   return (
-    <div className={className}>
+    <div className={className} style={style}>
       <ReactMarkdown remarkPlugins={plugins} components={components}>
         {text}
       </ReactMarkdown>

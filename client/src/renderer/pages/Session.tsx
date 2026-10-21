@@ -8,10 +8,11 @@
  * ask against a server with no transcript store has to carry one.
  * When it is wanted, the Caption button opens it in a window of its own (`Captions.tsx`).
  *
- * What is on screen, top to bottom: a header (Live, then Ask, Caption, collapse and
- * the X that ends the session), a status line while connecting, the answers -- newest
- * first, because the one you are reading is the one that just arrived -- and at the bottom a
- * field for typing a question of your own, sent in place of "What should I say?".
+ * What is on screen, top to bottom: a header (Live, then Ask, Answer from the screen, Caption,
+ * screen-share hiding, smaller and larger text, collapse and the X that ends the session), a
+ * status line while connecting, the answers -- newest first, because the one you are reading is
+ * the one that just arrived -- and at the bottom a field for typing a question of your own, sent
+ * in place of "What should I say?".
  *
  * Each answer is laid out as the CLI lays it out: the pre-answer labelled and dimmer, the answer
  * proper labelled below it, and a closing note when there is something to say -- a truncation,
@@ -27,6 +28,27 @@ import { startCapture, type Capture } from '../audio/capture'
 import { StreamSession, type ConnectionState } from '../stream/client'
 import { Markdown } from '../Markdown'
 import { Banner, Button, Dot, Spinner, messageOf } from '../ui'
+
+/**
+ * The answers' text size, set with the header's - and + and remembered across sessions. It is
+ * the answer proper's size: what you typed matches it, and the pre-answer is a pixel smaller,
+ * as it is dimmer.
+ */
+const FONT_KEY = 'ms.session.fontSize'
+const FONT_DEFAULT = 15
+const FONT_MIN = 11
+const FONT_MAX = 28
+const FONT_STEP = 1
+
+function storedFontSize(): number {
+  try {
+    const value = Number(localStorage.getItem(FONT_KEY))
+    if (value >= FONT_MIN && value <= FONT_MAX) return value
+  } catch {
+    // Storage unavailable: the default is fine.
+  }
+  return FONT_DEFAULT
+}
 
 interface Notice {
   id: number
@@ -48,6 +70,8 @@ export function Session() {
   // Whether this window and the caption window are kept out of the meeting's screen share.
   // Remembered across sessions; read from the settings on open.
   const [hiddenFromSharing, setHiddenFromSharing] = useState(false)
+  // The answers' text size; see FONT_KEY.
+  const [fontSize, setFontSize] = useState(storedFontSize)
   // A question typed at the bottom of the window, sent in place of "What should I say?".
   const [draft, setDraft] = useState('')
   // The same text, for the ask key's listener, which is registered once and would otherwise
@@ -242,6 +266,17 @@ export function Session() {
     setCollapsed((previous) => !previous)
   }
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(FONT_KEY, String(fontSize))
+    } catch {
+      // Not remembered for the next session, which is all this costs.
+    }
+  }, [fontSize])
+
+  const resize = (step: number) =>
+    setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step)))
+
   const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
 
   return (
@@ -303,6 +338,22 @@ export function Session() {
             {hiddenFromSharing ? <path d="M2 1.5l12 12" /> : null}
           </IconButton>
           <IconButton
+            label={`Smaller text (${fontSize}px)`}
+            onClick={() => resize(-FONT_STEP)}
+            disabled={fontSize <= FONT_MIN}
+          >
+            {/* A small "A" and a minus. */}
+            <path d="M1.75 12.5L4.5 5.5l2.75 7M2.85 10h3.3M9.75 9h4.5" />
+          </IconButton>
+          <IconButton
+            label={`Larger text (${fontSize}px)`}
+            onClick={() => resize(FONT_STEP)}
+            disabled={fontSize >= FONT_MAX}
+          >
+            {/* A small "A" and a plus. */}
+            <path d="M1.75 12.5L4.5 5.5l2.75 7M2.85 10h3.3M9.75 9h4.5M12 6.75v4.5" />
+          </IconButton>
+          <IconButton
             label={collapsed ? 'Expand' : 'Collapse'}
             expanded={!collapsed}
             onClick={() => setCollapsed((previous) => !previous)}
@@ -359,7 +410,7 @@ export function Session() {
               <ul className="space-y-3">
                 {answers.map((answer, index) => (
                   <li key={answer.askId} className="group">
-                    <AnswerView answer={answer} dimmed={index > 0} />
+                    <AnswerView answer={answer} dimmed={index > 0} fontSize={fontSize} />
                   </li>
                 ))}
               </ul>
@@ -510,7 +561,15 @@ function onScrollbar(target: HTMLElement, x: number, y: number): boolean {
  * colour rather than `opacity`, which on this see-through window would let the desktop show
  * through the card and its text.
  */
-function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boolean }) {
+function AnswerView({
+  answer,
+  dimmed = false,
+  fontSize,
+}: {
+  answer: Answer
+  dimmed?: boolean
+  fontSize: number
+}) {
   const note = closingNote(answer)
   // The primary answer is still being written: shown after the pre-answer until its first words
   // arrive, and beside its label while it streams.
@@ -527,7 +586,10 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
       {answer.question ? (
         <div className="mb-3 rounded-lg border border-accent-500/20 bg-accent-500/10 px-2.5 py-2">
           <p className="mb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">You asked</p>
-          <p className={`whitespace-pre-wrap text-[14px] leading-relaxed transition-colors ${mainText}`}>
+          <p
+            className={`whitespace-pre-wrap leading-relaxed transition-colors ${mainText}`}
+            style={{ fontSize }}
+          >
             {answer.question}
           </p>
         </div>
@@ -547,9 +609,8 @@ function AnswerView({ answer, dimmed = false }: { answer: Answer; dimmed?: boole
               answer that writes code shows it as a code block. */}
           <Markdown
             text={block.text}
-            className={`break-words leading-relaxed ${
-              block.stage === 'quick' ? `text-[13px] ${quickText}` : `text-[14px] ${mainText}`
-            } transition-colors`}
+            className={`break-words leading-relaxed ${block.stage === 'quick' ? quickText : mainText} transition-colors`}
+            style={{ fontSize: block.stage === 'quick' ? fontSize - 1 : fontSize }}
           />
         </div>
       ))}
