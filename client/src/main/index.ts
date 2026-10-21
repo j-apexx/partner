@@ -217,7 +217,7 @@ function register(): void {
     }
     captions.clear()
     toSession()
-    registerAskShortcuts(settings.askShortcut, settings.screenAskShortcut)
+    registerAskShortcuts(settings.askShortcut, settings.screenAskShortcut, settings.screenCaptureShortcut)
   })
 
   handle('ms:session:end', () => {
@@ -247,6 +247,7 @@ function register(): void {
       profileId: current.profileId,
       askShortcut: settings.askShortcut,
       screenAskShortcut: settings.screenAskShortcut,
+      screenCaptureShortcut: settings.screenCaptureShortcut,
       // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
       // between them. The server's own default is the same.
       language: 'en',
@@ -292,19 +293,31 @@ function register(): void {
 // ---------------------------------------------------------------- the ask shortcut
 
 /**
- * The two ask keys, registered globally: "what should I say?", and the same from what is on
- * screen, which sends a screenshot with the ask.
+ * The ask keys, registered globally: "what should I say?", the same from what is on screen,
+ * which sends a screenshot with the ask, and the capture key, which adds the screen to the
+ * session window's queue for the next screen ask without asking anything yet.
  *
  * Global because of where the user's attention is: during the interview the focused window is
  * Teams or Zoom, not this overlay, so a key handled by the renderer would never arrive. A
  * registration can fail -- another app may own the combination -- and that is reported rather
  * than thrown: the buttons still work, and losing the session over a hotkey would be absurd.
  */
-function registerAskShortcuts(askAccelerator: string, screenAccelerator: string): void {
+function registerAskShortcuts(
+  askAccelerator: string,
+  screenAccelerator: string,
+  captureAccelerator: string,
+): void {
   globalShortcut.unregisterAll()
-  registerShortcut(askAccelerator, 'ms:event:ask')
-  if (screenAccelerator && screenAccelerator !== askAccelerator) {
-    registerShortcut(screenAccelerator, 'ms:event:askScreen')
+  const taken = new Set<string>()
+  for (const [accelerator, channel] of [
+    [askAccelerator, 'ms:event:ask'],
+    [screenAccelerator, 'ms:event:askScreen'],
+    [captureAccelerator, 'ms:event:captureScreen'],
+  ] as const) {
+    // A key set twice keeps its first meaning.
+    if (!accelerator || taken.has(accelerator)) continue
+    taken.add(accelerator)
+    registerShortcut(accelerator, channel)
   }
 }
 

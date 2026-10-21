@@ -19,6 +19,7 @@
  */
 
 import {
+  MAX_SCREEN_IMAGES,
   SAMPLE_INDEX_MODULUS,
   SAMPLE_RATE,
   encodeAudioFrame,
@@ -231,8 +232,12 @@ export class StreamSession {
    *
    * `fromScreen` is the screen-ask key: a screenshot goes with the ask and the server writes
    * the answer with its screen-answer model. Other asks send no screenshot at all.
+   *
+   * `screens` is the capture queue: screenshots taken one by one before asking, sent in that
+   * order in place of a fresh one, and read together. Empty means take one now. Only a screen
+   * ask sends them, and only to a server that reads screens (`readsScreen`).
    */
-  ask(question?: string, fromScreen = false): string | null {
+  ask(question?: string, fromScreen = false, screens: readonly string[] = []): string | null {
     const typed = question?.trim() ?? ''
     const now = performance.now()
     if (now - this.askedAt < ASK_DEBOUNCE_MS) return null
@@ -248,9 +253,10 @@ export class StreamSession {
     this.askedAt = now
     const askId = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
     this.askId = askId
-    const capture =
-      fromScreen && this.serverReadsScreen ? this.options.captureScreen : undefined
-    if (fromScreen && !capture) {
+    const readsScreen = fromScreen && this.serverReadsScreen
+    const queued = readsScreen ? screens.slice(0, MAX_SCREEN_IMAGES) : []
+    const capture = readsScreen && !queued.length ? this.options.captureScreen : undefined
+    if (fromScreen && !queued.length && !capture) {
       this.events.notice('warning', 'the server is not reading screens; answering without it')
     }
     const message: Ask = {
@@ -265,10 +271,18 @@ export class StreamSession {
       // Sent for every screen ask, even one with no screenshot to follow: it is also what picks
       // the model the server answers with.
       ...(fromScreen ? { screen: true } : {}),
+      ...(queued.length > 1 ? { screen_count: queued.length } : {}),
     }
     this.sendJson(message)
-    if (capture) this.sendScreen(askId, capture)
+    // Already taken, so sent at once -- still after the ask, so the pre-answer is not held up.
+    if (queued.length) this.sendJson(screenMessage(askId, queued))
+    else if (capture) this.sendScreen(askId, capture)
     return askId
+  }
+
+  /** Whether a screen ask sends screenshots (`ready.screen`): queued ones are only used then. */
+  get readsScreen(): boolean {
+    return this.serverReadsScreen
   }
 
   /**
@@ -282,8 +296,7 @@ export class StreamSession {
       .then((image) => {
         // A newer ask, or one that has already ended, has no use for it.
         if (this.askId !== askId) return
-        const message: Screen = { type: 'screen', ask_id: askId, ...(image ? { image } : {}) }
-        this.sendJson(message)
+        this.sendJson(screenMessage(askId, image ? [image] : []))
       })
   }
 
@@ -387,4 +400,10 @@ export class StreamSession {
         break
     }
   }
+}
+
+/** The `screen` message for these screenshots: `image` for one, `images` for several. */
+function screenMessage(askId: string, images: readonly string[]): Screen {
+  if (images.length > 1) return { type: 'screen', ask_id: askId, images: [...images] }
+  return { type: 'screen', ask_id: askId, ...(images.length ? { image: images[0] } : {}) }
 }

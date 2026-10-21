@@ -276,16 +276,26 @@ class FakeScreenEngine:
         #: Before the first piece: how long the vision model takes to start.
         self.delay = delay
         self.stall = stall
-        #: (system_prompt, image, context) per call.
-        self.calls: list[tuple[str, str, str | None]] = []
+        #: (system_prompt, images, context) per call.
+        self.calls: list[tuple[str, list[str], str | None]] = []
         #: The typed question each read carried, in step with `calls`.
         self.questions: list[str | None] = []
+        #: The token cap each read asked for (None: the engine's own), in step with `calls`.
+        self.max_tokens: list[int | None] = []
 
     def read_image(
-        self, *, system_prompt: str, image: str, context=None, question=None, outcome=None
+        self,
+        *,
+        system_prompt: str,
+        images,
+        context=None,
+        question=None,
+        max_tokens=None,
+        outcome=None,
     ):
-        self.calls.append((system_prompt, image, context))
+        self.calls.append((system_prompt, list(images), context))
         self.questions.append(question)
+        self.max_tokens.append(max_tokens)
 
         async def gen():
             if self.delay:

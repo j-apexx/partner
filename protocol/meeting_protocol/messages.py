@@ -82,6 +82,10 @@ class Ask(TypedDict):
     ``screen: true`` marks a screen ask: the answer is written with the server's screen-answer
     model, and when ``Ready.screen`` is set a ``screen`` message with a screenshot for this ask
     follows. An ordinary ask leaves it out and sends no screenshot.
+
+    ``screen_count`` is how many screenshots that message will carry, when it is more than one:
+    the candidate's queue of captures (see ``Screen.images``). The server waits longer for a
+    bigger upload, and gives the vision model longer to read it. Absent means one.
     """
 
     type: Literal["ask"]
@@ -91,6 +95,7 @@ class Ask(TypedDict):
     transcript: NotRequired[str]
     question: NotRequired[str]
     screen: NotRequired[bool]
+    screen_count: NotRequired[int]
 
 
 class Screen(TypedDict):
@@ -101,13 +106,23 @@ class Screen(TypedDict):
     ``screen_wait_s``. A vision model reads it into text -- the problem statement, code, errors,
     a slide -- and the answer proper is written from that and the transcript together.
 
-    ``image`` is a base64 JPEG or PNG data URL. Absent means the client could not take one, and
-    lets the answer proper stop waiting. A screenshot for any ask but the latest is ignored.
+    ``image`` is a base64 JPEG or PNG data URL. ``images`` is several of them, in the order they
+    were taken: screenshots the candidate captured one by one before asking -- the parts of a
+    long diagram scrolled through, or the files of a project -- read together as one. At most
+    ``MAX_SCREEN_IMAGES``; the rest are dropped. One screenshot is sent as ``image``.
+
+    Neither means the client could not take one, and lets the answer proper stop waiting. A
+    screenshot for any ask but the latest is ignored.
     """
 
     type: Literal["screen"]
     ask_id: str
     image: NotRequired[str]
+    images: NotRequired[list[str]]
+
+
+#: Most screenshots one screen ask may carry. Matched by the desktop client's capture queue.
+MAX_SCREEN_IMAGES = 8
 
 
 class Bye(TypedDict):

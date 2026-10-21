@@ -2019,7 +2019,12 @@ SHOT = "data:image/jpeg;base64,/9j/AAAA"
 
 
 def ask_with_screen(
-    ws, *, ask_id="a1", transcript="They: solve the problem on screen", question=None
+    ws,
+    *,
+    ask_id="a1",
+    transcript="They: solve the problem on screen",
+    question=None,
+    screen_count=None,
 ) -> None:
     message = {
         "type": "ask",
@@ -2030,12 +2035,18 @@ def ask_with_screen(
     }
     if question is not None:
         message["question"] = question
+    if screen_count is not None:
+        message["screen_count"] = screen_count
     ws.send_json(message)
 
 
-def send_screen(ws, *, ask_id="a1", image: object | None = SHOT) -> None:
+def send_screen(
+    ws, *, ask_id="a1", image: object | None = SHOT, images: object | None = None
+) -> None:
     message: dict = {"type": "screen", "ask_id": ask_id}
-    if image is not None:
+    if images is not None:
+        message["images"] = images
+    elif image is not None:
         message["image"] = image
     ws.send_json(message)
 
@@ -2067,7 +2078,7 @@ def test_the_screen_reaches_the_full_answer_and_not_the_pre_answer():
     assert reason == "stop"
     assert staged_text(deltas, "quick") == "bridge"
     assert staged_text(deltas, "primary") == "answer"
-    assert screen.calls[0][1] == SHOT
+    assert screen.calls[0][1] == [SHOT]
     # The interviewer's latest lines go with the image, to say what on screen matters.
     assert screen.calls[0][2] == "They: solve the problem on screen"
     assert primary.screens == ["Reverse a linked list."]
@@ -2170,8 +2181,89 @@ def test_a_screenshot_for_a_superseded_ask_is_ignored():
             send_screen(ws, ask_id="second")
             text, reason = drain_answer(ws, ask_id="second")
     assert (text, reason) == ("answer", "stop")
-    assert [call[1] for call in screen.calls] == [SHOT]
+    assert [call[1] for call in screen.calls] == [[SHOT]]
     assert primary.screens[-1] == "the second screen"
+
+
+def shot(n: int) -> str:
+    return f"data:image/jpeg;base64,c2hvd{n}"
+
+
+def test_queued_screenshots_are_read_together_in_order():
+    """The client's capture queue: one read of all of them, with room to copy each."""
+    from contracts import SCREEN_SEVERAL_NOTE
+
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(["Screenshots 1-3: architecture diagram"])
+    with make_client(answer_engine=primary, screen_engine=screen, screen_max_tokens=2048) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, screen_count=3)
+            send_screen(ws, images=[shot(1), shot(2), shot(3)])
+            assert drain_answer(ws) == ("answer", "stop")
+    assert screen.calls[0][1] == [shot(1), shot(2), shot(3)]
+    assert screen.max_tokens == [3 * 2048]
+    # The answer is told the reading spans several screenshots, ahead of the reading itself.
+    assert primary.screens == [
+        f"{SCREEN_SEVERAL_NOTE.format(count=3)}\n\nScreenshots 1-3: architecture diagram"
+    ]
+
+
+def test_one_screenshot_in_a_list_reads_like_one_screenshot():
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(["Reverse a linked list."])
+    with make_client(answer_engine=primary, screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws, images=[SHOT])
+            drain_answer(ws)
+    assert screen.calls[0][1] == [SHOT]
+    assert screen.max_tokens == [None]
+    assert primary.screens == ["Reverse a linked list."]
+
+
+def test_bad_and_surplus_screenshots_are_dropped_and_the_rest_read():
+    from meeting_protocol import MAX_SCREEN_IMAGES
+
+    screen = FakeScreenEngine()
+    good = [shot(n) for n in range(MAX_SCREEN_IMAGES + 2)]
+    with make_client(answer_engine=FakeAnswerEngine(["answer"]), screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, screen_count=len(good) + 1)
+            send_screen(ws, images=[good[0], "data:text/plain;base64,aGk=", *good[1:]])
+            drain_answer(ws)
+    assert screen.calls[0][1] == good[:MAX_SCREEN_IMAGES]
+
+
+def test_a_list_of_only_bad_screenshots_ends_the_wait_at_once():
+    screen = FakeScreenEngine()
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]), screen_engine=screen, screen_wait_s=30
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            asked = time.monotonic()
+            ask_with_screen(ws, screen_count=2)
+            send_screen(ws, images=[7, "nope"])
+            assert drain_answer(ws) == ("answer", "stop")
+            assert time.monotonic() - asked < 5
+    assert screen.calls == []
+
+
+def test_a_bigger_upload_is_waited_for_longer():
+    """`screen_count` stretches `screen_wait_s`: five screenshots wait three times as long."""
+    screen = FakeScreenEngine(["the diagram"])
+    primary = FakeAnswerEngine(["answer"])
+    with make_client(answer_engine=primary, screen_engine=screen, screen_wait_s=0.2) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, screen_count=5)
+            time.sleep(0.35)
+            send_screen(ws, images=[shot(n) for n in range(5)])
+            drain_answer(ws)
+    assert len(screen.calls[0][1]) == 5
 
 
 def test_a_screen_with_nothing_about_the_interview_adds_nothing():

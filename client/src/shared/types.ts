@@ -90,6 +90,11 @@ export interface ClientSettings {
   askShortcut: string
   /** The same, for asking about what is on screen: it sends a screenshot with the ask. */
   screenAskShortcut: string
+  /**
+   * Adds a screenshot to the session window's capture queue, which the next screen ask sends
+   * in place of a fresh one: the parts of a long diagram, the files of a project.
+   */
+  screenCaptureShortcut: string
   captureMic: boolean
   captureSpeaker: boolean
   /** Dev only: replay these WAV files instead of opening capture devices. */
@@ -115,6 +120,7 @@ export interface SessionConfig {
   profileId: string | null
   askShortcut: string
   screenAskShortcut: string
+  screenCaptureShortcut: string
   language: string
   captureMic: boolean
   captureSpeaker: boolean

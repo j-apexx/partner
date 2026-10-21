@@ -8,11 +8,18 @@
  * ask against a server with no transcript store has to carry one.
  * When it is wanted, the Caption button opens it in a window of its own (`Captions.tsx`).
  *
- * What is on screen, top to bottom: a header (Live, then Ask, Answer from the screen, Caption,
- * screen-share hiding, smaller and larger text, collapse and the X that ends the session), a
+ * What is on screen, top to bottom: a header (Live, then Ask, Answer from the screen, Capture
+ * the screen with its queue count, Caption, screen-share hiding, smaller and larger text,
+ * collapse and the X that ends the session), a
  * status line while connecting, the answers -- newest first, because the one you are reading is
  * the one that just arrived -- and at the bottom a field for typing a question of your own, sent
  * in place of "What should I say?".
+ *
+ * **The capture queue.** Capture (its button or its key) takes a screenshot and keeps it here,
+ * in this window, without asking anything; the header shows how many are waiting. The next
+ * screen ask sends all of them, in the order taken, in place of a fresh screenshot, and the
+ * server reads them together -- a diagram too big for one screen scrolled through part by part,
+ * a problem across pages, the files of a project -- to explain, solve or complete it.
  *
  * Each answer is laid out as the CLI lays it out: the pre-answer labelled and dimmer, the answer
  * proper labelled below it, and a closing note when there is something to say -- a truncation,
@@ -22,6 +29,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
+import { MAX_SCREEN_IMAGES } from '@shared/protocol'
 import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
@@ -50,6 +58,12 @@ function storedFontSize(): number {
   return FONT_DEFAULT
 }
 
+/** One screenshot in the capture queue. */
+interface Shot {
+  id: number
+  image: string
+}
+
 interface Notice {
   id: number
   level: 'info' | 'warning' | 'error'
@@ -64,6 +78,12 @@ export function Session() {
   const [fatal, setFatal] = useState<string | null>(null)
   const [shortcut, setShortcut] = useState<string>('')
   const [screenShortcut, setScreenShortcut] = useState<string>('')
+  const [captureShortcut, setCaptureShortcut] = useState<string>('')
+  // The capture queue, in the order taken; sent with the next screen ask. The ref is what the
+  // key listeners and the ask read, since they are registered once.
+  const [shots, setShots] = useState<Shot[]>([])
+  const shotsRef = useRef<Shot[]>([])
+  const shotId = useRef(0)
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
@@ -136,6 +156,7 @@ export function Session() {
       if (cancelled) return
       setShortcut(config.askShortcut)
       setScreenShortcut(config.screenAskShortcut)
+      setCaptureShortcut(config.screenCaptureShortcut)
 
       const session = new StreamSession(
         config,
@@ -193,23 +214,54 @@ export function Session() {
     setDraft(text)
   }
 
+  const replaceShots = useCallback((next: Shot[]) => {
+    shotsRef.current = next
+    setShots(next)
+  }, [])
+
+  // Capture: the screen into the queue, for the next screen ask. Nothing is asked, and the
+  // window stays as it is -- collapsed, if it was -- with the header's count going up.
+  const captureShot = useCallback(async () => {
+    if (shotsRef.current.length >= MAX_SCREEN_IMAGES) {
+      notice('error', `${MAX_SCREEN_IMAGES} screenshots are waiting already: answer from them, or clear them`)
+      return
+    }
+    const image = await window.ms.screen.capture().catch(() => null)
+    if (!image) {
+      notice('error', 'the screen could not be captured')
+      return
+    }
+    // Read again after the capture: another may have landed while this one was being taken.
+    if (shotsRef.current.length >= MAX_SCREEN_IMAGES) return
+    shotId.current += 1
+    replaceShots([...shotsRef.current, { id: shotId.current, image }])
+  }, [notice, replaceShots])
+
   // Every way of asking -- Send, the Ask buttons, the ask keys -- sends what is typed in the box
   // at the bottom, and "What should I say?" only when the box is empty. `fromScreen` is the
-  // screen ask: a screenshot goes with it.
+  // screen ask: the captured screenshots go with it, or a fresh one when none are waiting.
   const ask = useCallback((fromScreen: boolean = false) => {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
     const typed = draftRef.current.trim() || undefined
-    const askId = stream.current?.ask(typed, fromScreen)
+    const queued = fromScreen ? shotsRef.current : []
+    const session = stream.current
+    const askId = session?.ask(
+      typed,
+      fromScreen,
+      queued.map((shot) => shot.image),
+    )
     if (!askId) return
+    // Sent, so spent -- unless the server reads no screens, and they were never sent.
+    if (queued.length && session?.readsScreen) replaceShots([])
     setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
     // Cleared only once it is sent: a refused ask (not connected, or a double press) keeps it.
     if (typed) {
       draftRef.current = ''
       setDraft('')
     }
-  }, [])
+  }, [replaceShots])
 
   const sendDraft = (event: React.FormEvent) => {
     event.preventDefault()
@@ -226,6 +278,7 @@ export function Session() {
   useEffect(() => {
     const offAsk = window.ms.onAsk(() => ask(false))
     const offAskScreen = window.ms.onAskScreen(() => ask(true))
+    const offCapture = window.ms.onCaptureScreen(() => void captureShot())
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
     const offShortcut = window.ms.onShortcut((payload) => {
       if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
@@ -242,10 +295,11 @@ export function Session() {
     return () => {
       offAsk()
       offAskScreen()
+      offCapture()
       offShortcut()
       window.removeEventListener('keydown', onKey)
     }
-  }, [ask])
+  }, [ask, captureShot])
 
   const end = async () => {
     await capture.current?.stop()
@@ -304,9 +358,11 @@ export function Session() {
             <path d="M8 1.75l1.55 4.2 4.2 1.55-4.2 1.55L8 13.25l-1.55-4.2-4.2-1.55 4.2-1.55z" />
           </IconButton>
           <IconButton
-            label={
-              screenShortcut ? `Answer from the screen (${screenShortcut})` : 'Answer from the screen'
-            }
+            label={`${
+              shots.length
+                ? `Answer from the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`
+                : 'Answer from the screen'
+            }${screenShortcut ? ` (${screenShortcut})` : ''}`}
             onClick={() => ask(true)}
             disabled={connection !== 'open'}
           >
@@ -314,6 +370,40 @@ export function Session() {
             <path d="M2 5.25v-1.5c0-.97.78-1.75 1.75-1.75h1.5M10.75 2h1.5c.97 0 1.75.78 1.75 1.75v1.5M14 10.75v1.5c0 .97-.78 1.75-1.75 1.75h-1.5M5.25 14h-1.5C2.78 14 2 13.22 2 12.25v-1.5" />
             <path d="M8 5.25l.8 1.95 1.95.8-1.95.8L8 10.75l-.8-1.95-1.95-.8 1.95-.8z" />
           </IconButton>
+          <IconButton
+            label={`Capture the screen for the next screen answer${
+              captureShortcut ? ` (${captureShortcut})` : ''
+            }: ${shots.length} of ${MAX_SCREEN_IMAGES} waiting`}
+            onClick={() => void captureShot()}
+            disabled={shots.length >= MAX_SCREEN_IMAGES}
+            badge={shots.length || undefined}
+          >
+            {/* A camera: the screen taken, kept for later. */}
+            <path d="M2 5.75c0-.69.56-1.25 1.25-1.25h1.6l1-1.5h4.3l1 1.5h1.6c.69 0 1.25.56 1.25 1.25v6c0 .69-.56 1.25-1.25 1.25h-9.5C2.56 13 2 12.44 2 11.75z" />
+            <circle cx="8" cy="8.5" r="2.25" />
+          </IconButton>
+          {shots.length ? (
+            <button
+              type="button"
+              title={`Clear the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`}
+              aria-label={`Clear the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`}
+              onClick={() => replaceShots([])}
+              className="flex h-7 items-center rounded-md px-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="11"
+                height="11"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+          ) : null}
           <IconButton
             label={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
             pressed={captionsOpen}
@@ -405,6 +495,15 @@ export function Session() {
                     answers from what is on your screen: a coding problem, code, a slide.
                   </p>
                 ) : null}
+                {captureShortcut ? (
+                  <p className="mt-2 text-xs text-zinc-500">
+                    <kbd className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                      {captureShortcut}
+                    </kbd>{' '}
+                    captures a screen for later, up to {MAX_SCREEN_IMAGES}: the next screen answer
+                    reads them all together, for a diagram or a project too big for one screen.
+                  </p>
+                ) : null}
               </div>
             ) : (
               <ul className="space-y-3">
@@ -456,6 +555,7 @@ function IconButton({
   pressed,
   expanded,
   disabled = false,
+  badge,
 }: {
   label: string
   onClick: () => void
@@ -464,6 +564,8 @@ function IconButton({
   pressed?: boolean
   expanded?: boolean
   disabled?: boolean
+  /** A count in the corner, such as the screenshots waiting in the capture queue. */
+  badge?: number
 }) {
   const colours =
     tone === 'primary'
@@ -482,8 +584,16 @@ function IconButton({
       aria-expanded={expanded}
       disabled={disabled}
       onClick={onClick}
-      className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40 ${colours}`}
+      className={`relative flex h-7 w-7 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-40 ${colours}`}
     >
+      {badge ? (
+        <span
+          aria-hidden="true"
+          className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-accent-500 px-1 text-[9px] font-semibold leading-none text-white"
+        >
+          {badge}
+        </span>
+      ) : null}
       <svg
         viewBox="0 0 16 16"
         width="14"

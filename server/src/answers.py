@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -75,7 +75,22 @@ SCREEN_LABEL = "What is on my screen right now:"
 
 #: Longest screen analysis the answer proper is given. A cap on the vision model's output
 #: already bounds it; this is the backstop, so a runaway reply cannot crowd out the transcript.
-MAX_SCREEN_CHARS = 12000
+#: Room for a reading of several screenshots (see `Session._analyse_screen`), which is several
+#: screens of code or diagram.
+MAX_SCREEN_CHARS = 32000
+
+#: How much more time each screenshot past the first adds to a screen ask's two waits, as a
+#: share of the one-screenshot time: for the upload to arrive (`screen_wait_s`) and for the
+#: vision model to read them (`screen_timeout_s`). Its token cap grows by a whole
+#: `screen_max_tokens` per screenshot instead, up to SCREEN_READ_MAX_TOKENS, since each one can
+#: be a full screen of code to copy.
+SCREEN_EXTRA_TIME_SHARE = 0.5
+SCREEN_READ_MAX_TOKENS = 8192
+
+
+def screen_scale(count: int) -> float:
+    """What a screen ask's waits are multiplied by, for ``count`` screenshots."""
+    return 1.0 + SCREEN_EXTRA_TIME_SHARE * max(0, count - 1)
 
 
 def user_turn(
@@ -108,15 +123,18 @@ def user_turn(
 
 
 def screen_user_content(
-    image: str, context: str | None = None, question: str | None = None
+    images: str | Sequence[str], context: str | None = None, question: str | None = None
 ) -> list[dict]:
     """The vision request's user message: an optional transcript tail, an optional typed
-    question, then the screenshot.
+    question, then the screenshots.
 
-    ``image`` is a data URL. The transcript tail, when there is one, is labelled as a pointer to
-    the right part of the screen (SCREEN_CONTEXT_LABEL) so the vision model does not take it as
-    a question to answer. So is the question the candidate typed (SCREEN_QUESTION_LABEL).
+    ``images`` is one data URL or several, in the order they were taken; several are numbered,
+    so the reading can say which one each part came from. The transcript tail, when there is
+    one, is labelled as a pointer to the right part of the screen (SCREEN_CONTEXT_LABEL) so the
+    vision model does not take it as a question to answer. So is the question the candidate
+    typed (SCREEN_QUESTION_LABEL).
     """
+    shots = [images] if isinstance(images, str) else list(images)
     parts = []
     context = (context or "").strip()
     if context:
@@ -124,12 +142,19 @@ def screen_user_content(
     question = (question or "").strip()
     if question:
         parts.append(f"{SCREEN_QUESTION_LABEL}\n\n{question}")
-    parts.append("The screenshot:")
-    text = "\n\n".join(parts)
-    return [
-        {"type": "text", "text": text},
-        {"type": "image_url", "image_url": {"url": image}},
-    ]
+    if len(shots) == 1:
+        parts.append("The screenshot:")
+        text = "\n\n".join(parts)
+        return [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": shots[0]}},
+        ]
+    parts.append(f"{len(shots)} screenshots, in the order they were taken.")
+    content: list[dict] = [{"type": "text", "text": "\n\n".join(parts)}]
+    for number, image in enumerate(shots, start=1):
+        content.append({"type": "text", "text": f"Screenshot {number}:"})
+        content.append({"type": "image_url", "image_url": {"url": image}})
+    return content
 
 
 def screen_text(analysis: str) -> str | None:
@@ -404,9 +429,10 @@ class ScreenEngine(Protocol):
         self,
         *,
         system_prompt: str,
-        image: str,
+        images: Sequence[str],
         context: str | None = None,
         question: str | None = None,
+        max_tokens: int | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]: ...
 
@@ -531,7 +557,9 @@ class OpenAICompatibleAnswerEngine:
                 )
             return self._http
 
-    def _body(self, system_prompt: str, user_content: str | list[dict]) -> dict:
+    def _body(
+        self, system_prompt: str, user_content: str | list[dict], *, max_tokens: int | None = None
+    ) -> dict:
         body = {
             "model": self._model,
             "messages": [
@@ -546,8 +574,8 @@ class OpenAICompatibleAnswerEngine:
         # which beats any number we could guess here: a cap is shared with hidden reasoning, so
         # a snug one truncates mid-sentence or eats the whole answer. (`max_tokens` is the
         # deprecated spelling in this dialect; newer endpoints reject it.)
-        if self._max_tokens:
-            body["max_completion_tokens"] = self._max_tokens
+        if max_tokens or self._max_tokens:
+            body["max_completion_tokens"] = max_tokens or self._max_tokens
         # Only when set: a non-reasoning model rejects the parameter outright.
         if self._reasoning_effort:
             body["reasoning_effort"] = self._reasoning_effort
@@ -577,13 +605,18 @@ class OpenAICompatibleAnswerEngine:
         self,
         *,
         system_prompt: str,
-        image: str,
+        images: Sequence[str],
         context: str | None = None,
         question: str | None = None,
+        max_tokens: int | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]:
-        """Stream what the model reads off one screenshot (a data URL). See ScreenEngine."""
-        body = self._body(system_prompt, screen_user_content(image, context, question))
+        """Stream what the model reads off the screenshots (data URLs, in the order taken),
+        read together in one request. ``max_tokens`` replaces the engine's cap for this read:
+        several screenshots need room for several screens of text. See ScreenEngine."""
+        body = self._body(
+            system_prompt, screen_user_content(images, context, question), max_tokens=max_tokens
+        )
         return self._stream_body(body, outcome)
 
     async def _stream_body(self, body: dict, outcome: dict | None) -> AsyncIterator[str]:

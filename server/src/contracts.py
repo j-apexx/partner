@@ -450,14 +450,20 @@ Write what a person would actually say out loud in the first two seconds of answ
 #: (nothing parses one on this stage), the "you cannot see my screen" paragraph is replaced by
 #: the full answer's rules for using the screen reading it does get, the length is four to six
 #: sentences rather than two or three because this is the whole answer rather than its
-#: opening, and a fenced code block is allowed -- the one piece of markdown -- because a coding
-#: question's answer has to contain the code.
+#: opening, and fenced code blocks are allowed -- the one piece of markdown -- because a coding
+#: question's answer has to contain the code. It may be read off several screenshots the
+#: candidate queued up (SCREEN_SEVERAL_NOTE), so it is told to take them as one.
 SCREEN_ANSWER_OUTPUT_CONTRACT = """\
 These rules override any conflicting instruction above.
 
 I asked for this answer while looking at my screen. My message carries "What is on my screen
 right now:" and what was read off it -- a coding problem, code, an error, a slide, a diagram --
 unless nothing could be read.
+
+It may have been read off several screenshots I took one after another for this question --
+the parts of one long diagram, document or problem, or several files of one project -- with
+each part saying which screenshots it came from. Take them together as one thing and answer
+about the whole of it, not only the last screenshot.
 
 Four to six sentences, no more. This is my whole answer, said out loud, so say the parts that
 matter most and stop: what the thing on screen is asking or showing, how I would go about it,
@@ -478,9 +484,10 @@ than details you cannot know.
 Code. When I am asked to write, implement, complete or fix code, give the complete code in one
 fenced markdown block tagged with its language, such as ```python, building on what is on my
 screen: the same language, function names, signature and variables, filled in rather than
-rewritten. The four to six sentences go around it: how I am going to do it before the block,
-and a short walk-through and the complexity after it. Code goes only in that block, and only
-when code is asked for.
+rewritten. When the screen shows several files of a project and more than one of them needs
+code, give one block per file, naming the file in the sentence before its block. The four to
+six sentences go around the code: how I am going to do it before it, and a short walk-through
+and the complexity after it. Code goes only in those blocks, and only when code is asked for.
 
 Never ask anything. I am answering, not asking: no question back to the interviewer, no request
 to clarify or repeat, no "do you mean", no "is that right", no checking what they want to hear,
@@ -506,19 +513,19 @@ Speak as me, the candidate, never as the interviewer: their company, team, netwo
 are "your", and mine are "my".
 
 Form. Reply with only the words I should say, in the first person, as plain speakable
-sentences -- plus the code block, when code is asked for. Nothing else: no preamble, no
+sentences -- plus the code, when code is asked for. Nothing else: no preamble, no
 sign-off, no restating of the question, no commentary on your own answer, no mention of the
 transcript, of a screenshot or of being a model.
 
-No markdown decoration outside the code block, because I have to pronounce what you write: no
+No markdown decoration outside the code blocks, because I have to pronounce what you write: no
 asterisks for bold or italic, no backticks, no headings, no tables, no bullet points, no emoji
 or decorative symbols, no square-bracket annotations. One paragraph, or one before the code
-block and one after it.
+and one after it.
 
-Outside the code block, write what a person would actually say out loud."""
+Outside the code blocks, write what a person would actually say out loud."""
 
 
-#: What the vision model is told to do with the screenshot taken at ask time. Its output is
+#: What the vision model is told to do with the screenshots sent with a screen ask. Its output is
 #: not shown to anyone: it goes into the answer proper's user turn, under SCREEN_LABEL in
 #: answers.py, so it is written for a model to read rather than for the candidate.
 #:
@@ -529,20 +536,36 @@ Outside the code block, write what a person would actually say out loud."""
 #: text are asked for verbatim because a paraphrased constraint or a misremembered variable
 #: name is exactly the kind of mistake an interviewer notices.
 #:
+#: Several screenshots -- the client's capture queue: a diagram scrolled through, a project's
+#: files -- go in one request, numbered, and are read as one: a diagram copied piecewise per
+#: screenshot, overlaps and all, is one the answer model cannot reassemble.
+#:
 #: SCREEN_NOTHING is the one word the server also knows: an analysis that is only that word
 #: adds nothing to the answer's prompt.
 SCREEN_PROMPT = """\
-You read a screenshot taken during a live job interview, at the moment the candidate asked for
-help answering. Copy out what on the screen matters for answering the interviewer, so that
-someone who cannot see the screen can answer from your text alone.
+You read screenshots the candidate took during a live job interview, to get help answering.
+Copy out what on them matters for answering the interviewer, so that someone who cannot see
+the screen can answer from your text alone.
 
 Copy, in this order and only where it is on screen:
 - the question, task or problem statement, word for word, including examples, inputs and
   outputs, constraints and limits;
-- code, exactly as written, keeping names, indentation and line breaks;
+- code, exactly as written, keeping names, indentation and line breaks, with each file's name
+  or path where the screen shows it (an editor tab, a title bar, a file tree);
 - error messages, test results, logs and command output, word for word;
-- the content of a shared slide, document, diagram or whiteboard: its text, and for a diagram
-  what is connected to what.
+- the content of a shared slide, document, diagram or whiteboard: all of its text, and for a
+  diagram every box, node or component with its label, every arrow or line with what it
+  connects, its direction and its label, and what is grouped inside what -- enough to redraw
+  it from your text alone.
+
+There may be one screenshot or several. Several are numbered in the order they were taken,
+moments apart, and are usually parts of one thing: a long diagram, document or problem
+scrolled or paged through, or different files and windows of one project. Read them as one.
+Copy each thing once and whole: where a diagram, table, problem or piece of code runs on from
+one screenshot into the next, join it up and leave out what they repeat where they overlap.
+Start each thing with a line saying what it is and which screenshots it came from, such as
+"Screenshots 1-3: architecture diagram" or "Screenshot 4: src/routes.py". When two show the
+same thing changed -- code edited, a test run again -- copy the later one.
 
 Leave out everything else: the meeting app itself and its video tiles, names and chat, the
 taskbar, the clock, notifications, browser tabs and menus, and any app unrelated to the
@@ -556,8 +579,8 @@ Do not answer the question, solve the problem, explain the code or add any opini
 describe the screen's layout, colours or the windows on it. Write plain text, with code as
 plain lines and no markdown fences.
 
-If nothing on the screen relates to the interview, to what the interviewer said or to what
-the candidate typed, reply with exactly the word NOTHING."""
+If nothing on any of the screenshots relates to the interview, to what the interviewer said or
+to what the candidate typed, reply with exactly the word NOTHING."""
 
 #: The analysis that means "nothing on screen is about the interview". Matched after trimming
 #: whitespace and trailing punctuation, case-insensitively.
@@ -601,6 +624,15 @@ SCREEN_UNREAD_NOTE = (
     "on it: no names, numbers, findings or details from it. Say how I would go about it, in "
     "words that are true whatever the screen shows, and use only the transcript and my notes "
     "for anything specific.)"
+)
+
+
+#: Put before the screen reading in a screen answer's prompt when it was read off several
+#: screenshots -- the candidate's queue of captures -- under "What is on my screen right now:",
+#: which would otherwise say one screen at the moment of asking.
+SCREEN_SEVERAL_NOTE = (
+    "(Read off {count} screenshots I took one after another for this, in order: take them "
+    "together as one thing.)"
 )
 
 

@@ -1004,7 +1004,7 @@ async def test_the_screenshot_is_sent_as_an_image_part():
     )
     assert eng is not None
     text = "".join(
-        [piece async for piece in eng.read_image(system_prompt=SCREEN_PROMPT, image=IMAGE)]
+        [piece async for piece in eng.read_image(system_prompt=SCREEN_PROMPT, images=[IMAGE])]
     )
     await eng.shutdown()
     assert text == "Reverse a list"
@@ -1032,7 +1032,7 @@ async def test_the_transcript_tail_goes_with_the_screenshot_when_given():
     )
     assert eng is not None
     async for _ in eng.read_image(
-        system_prompt=SCREEN_PROMPT, image=IMAGE, context="They: look at part two"
+        system_prompt=SCREEN_PROMPT, images=[IMAGE], context="They: look at part two"
     ):
         pass
     await eng.shutdown()
@@ -1164,3 +1164,47 @@ def test_a_last_screen_reading_too_big_for_the_tail_is_skipped_not_cut():
     tail = recent_transcript(transcript, max_chars=120)
     assert "x" * 10 not in tail
     assert tail.endswith("They: the question")
+
+
+def test_several_screenshots_go_numbered_in_the_order_taken():
+    second = "data:image/png;base64,c2Vjb25k"
+    content = screen_user_content([IMAGE, second], None, "explain this diagram")
+    assert content[0]["text"].endswith("2 screenshots, in the order they were taken.")
+    assert "explain this diagram" in content[0]["text"]
+    assert content[1:] == [
+        {"type": "text", "text": "Screenshot 1:"},
+        {"type": "image_url", "image_url": {"url": IMAGE}},
+        {"type": "text", "text": "Screenshot 2:"},
+        {"type": "image_url", "image_url": {"url": second}},
+    ]
+    # One screenshot in a list is the one-screenshot request, unchanged.
+    assert screen_user_content([IMAGE]) == screen_user_content(IMAGE)
+
+
+async def test_a_read_of_several_screenshots_can_raise_the_token_cap():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return sse_response([chunk("ok"), "data: [DONE]"])
+
+    eng = build_screen_engine(
+        settings(screen_provider="gemini", gemini_api_keys=["k"]),
+        transport=httpx.MockTransport(handler),
+    )
+    assert eng is not None
+    async for _ in eng.read_image(
+        system_prompt=SCREEN_PROMPT, images=[IMAGE, IMAGE], max_tokens=4096
+    ):
+        pass
+    await eng.shutdown()
+    assert seen["body"]["max_completion_tokens"] == 4096
+    assert len([p for p in seen["body"]["messages"][1]["content"] if p["type"] == "image_url"]) == 2
+
+
+def test_the_screen_prompt_reads_several_screenshots_as_one():
+    prompt = " ".join(SCREEN_PROMPT.split())
+    assert "There may be one screenshot or several" in prompt
+    assert "Copy each thing once and whole" in prompt
+    assert "enough to redraw it from your text alone" in prompt
+    assert prompt.endswith("reply with exactly the word NOTHING.")

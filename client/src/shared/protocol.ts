@@ -93,7 +93,15 @@ export interface Ask {
    * message with a screenshot when `Ready.screen` is set. See `Ready.screen`.
    */
   screen?: boolean
+  /**
+   * How many screenshots the `screen` message will carry, when more than one: the server waits
+   * longer for a bigger upload, and gives the vision model longer to read it.
+   */
+  screen_count?: number
 }
+
+/** Most screenshots one screen ask may carry: the size of the session window's capture queue. */
+export const MAX_SCREEN_IMAGES = 8
 
 /**
  * The screenshot for an ask that said one was coming. Sent after the ask, so taking it never
@@ -104,6 +112,11 @@ export interface Screen {
   ask_id: string
   /** A base64 JPEG or PNG data URL. */
   image?: string
+  /**
+   * Several, in the order they were taken: the capture queue, read together as one -- a long
+   * diagram scrolled through, the files of a project. One screenshot goes as `image`.
+   */
+  images?: string[]
 }
 
 export type ClientMessage =

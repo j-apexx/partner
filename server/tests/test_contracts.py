@@ -330,3 +330,9 @@ def test_the_full_answer_reads_aloud_from_a_glance():
     rules = " ".join(OUTPUT_CONTRACT.split())
     assert "no more than one or two product names" in rules
     assert "no bold labels" in rules
+
+
+def test_the_screen_answer_takes_several_screenshots_as_one():
+    assert "several screenshots I took one after another" in SCREEN_RULES
+    assert "not only the last screenshot" in SCREEN_RULES
+    assert "one block per file" in SCREEN_RULES

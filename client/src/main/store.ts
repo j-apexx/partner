@@ -52,6 +52,8 @@ export const DEFAULT_SETTINGS: ClientSettings = {
   askShortcut: 'Control+Space',
   // The ask key plus Shift: answer from what is on screen (a coding problem, code, a slide).
   screenAskShortcut: 'Control+Shift+Space',
+  // The ask key plus Alt: add the screen to the queue the next screen ask sends, without asking.
+  screenCaptureShortcut: 'Control+Alt+Space',
   captureMic: true,
   captureSpeaker: true,
   wavMic: '',

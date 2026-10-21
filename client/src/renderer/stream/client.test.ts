@@ -52,6 +52,7 @@ const config: SessionConfig = {
   profileId: null,
   askShortcut: 'Control+Space',
   screenAskShortcut: 'Control+Shift+Space',
+  screenCaptureShortcut: 'Control+Alt+Space',
   language: 'en',
   captureMic: true,
   captureSpeaker: false,
@@ -133,5 +134,41 @@ describe('the screenshot sent with an ask', () => {
     // Still flagged: it is what picks the screen-answer model on the server.
     expect(socket.messages('ask')[0]).toHaveProperty('screen', true)
     expect(socket.messages('screen')).toEqual([])
+  })
+
+  it('sends the captured screenshots in place of a fresh one, in order, right after the ask', () => {
+    const capture = vi.fn(async () => 'data:image/jpeg;base64,FRESH')
+    const { session, socket } = connect(capture)
+    const shots = ['data:image/jpeg;base64,ONE', 'data:image/jpeg;base64,TWO', 'data:image/jpeg;base64,THREE']
+    const askId = session.ask('explain the diagram', true, shots)
+    expect(capture).not.toHaveBeenCalled()
+    expect(socket.messages('ask')[0]).toMatchObject({ screen: true, screen_count: 3 })
+    expect(socket.messages('screen')).toEqual([{ type: 'screen', ask_id: askId, images: shots }])
+    // The ask first: the pre-answer is never held up behind the upload.
+    const kinds = socket.sent.map((message) => (message as { type: string }).type)
+    expect(kinds.indexOf('ask')).toBeLessThan(kinds.indexOf('screen'))
+  })
+
+  it('sends one captured screenshot as a plain one', () => {
+    const { session, socket } = connect(vi.fn(async () => null))
+    const askId = session.ask('typed', true, ['data:image/jpeg;base64,ONE'])
+    expect(socket.messages('ask')[0]).not.toHaveProperty('screen_count')
+    expect(socket.messages('screen')).toEqual([
+      { type: 'screen', ask_id: askId, image: 'data:image/jpeg;base64,ONE' },
+    ])
+  })
+
+  it('sends no captured screenshots with an ordinary ask, or to a server that reads none', () => {
+    const shots = ['data:image/jpeg;base64,ONE', 'data:image/jpeg;base64,TWO']
+    const reading = connect(vi.fn(async () => null))
+    reading.session.ask('typed', false, shots)
+    expect(reading.socket.messages('screen')).toEqual([])
+    expect(reading.session.readsScreen).toBe(true)
+
+    const blind = connect(vi.fn(async () => null), null)
+    blind.session.ask('typed', true, shots)
+    expect(blind.socket.messages('screen')).toEqual([])
+    expect(blind.socket.messages('ask')[0]).not.toHaveProperty('screen_count')
+    expect(blind.session.readsScreen).toBe(false)
   })
 })

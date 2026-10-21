@@ -117,7 +117,9 @@ subtraction: the transcript is for the model, reading it costs the attention tha
 be on the other person, and it scrolls the answer you are reading aloud off the screen. Asking
 is a **global** shortcut (`Ctrl+Space`), because during the interview the focused
 window is Teams, not this app. `Ctrl+Shift+Space`, or the viewfinder button in the toolbar,
-asks **from the screen** instead (see "What is on screen" below).
+asks **from the screen** instead (see "What is on screen" below). `Ctrl+Alt+Space`, or the
+camera button, **captures** the screen into a queue for the next screen ask without asking
+anything; the camera shows how many are waiting.
 
 A session needs an account, and that is new: `POST /v1/auth/signup` creates a `user` account —
 on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which the client reads
@@ -407,6 +409,20 @@ are stored with the transcript (Redis, then Postgres), so they survive a reconne
 the answer models only: the session's transcript in the app and on the dashboard shows what was
 said, not the screen.
 `screen_in_transcript: false` turns this off. It needs the live transcript store (`MS_REDIS_URL`).
+
+**Several screenshots at once.** For something too big for one screen — a diagram you scroll
+through part by part, a problem across pages, the files of a project — press `Ctrl+Alt+Space`
+(or the camera button) on each part. Each press takes a screenshot and keeps it in the session
+window, up to 8; the camera's badge counts them and the × beside it clears them. Nothing is
+sent yet. The next screen ask sends all of them, in the order taken, in place of a fresh
+screenshot, and the queue empties. The vision model reads them in one request: it joins a
+diagram, table or file that runs across screenshots, leaves out what they repeat, and labels
+each part with the screenshots it came from. The answer is told the reading spans several
+screenshots, so it answers about the whole thing rather than the last one, with one code block
+per file when several files need code. The ask says how many are coming (`screen_count`), and
+each screenshot past the first adds half again to `screen_wait_s` and `screen_timeout_s` and a
+whole `screen_max_tokens` to the reading's cap (up to 8192). Groq's vision models take at most
+5 images per request, so keep to 5 if `screen_provider` is `groq`.
 
 This needs a Gemini key (`POST /v1/config/llm/keys/gemini`), or `screen_provider` pointed at
 another provider with a vision model. `screen_provider: "off"` stops the client taking

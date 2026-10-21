@@ -43,7 +43,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from answers import AnswerEngine, ScreenEngine, build_key_pools
+from answers import AnswerEngine, ScreenEngine, build_key_pools, screen_scale
 from config import LlmSettings
 from keypool import KeyHealth, KeyPool
 from llm_config import (
@@ -56,6 +56,7 @@ from llm_config import (
     describe,
     effective,
 )
+from meeting_protocol import MAX_SCREEN_IMAGES
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +328,10 @@ class LlmRuntimeHolder:
         if not (changed & ENGINE_FIELDS_SCREEN or pool_changed):
             return previous.screen_engine
         if previous.screen_engine is not None:
-            after = previous.settings.screen_wait_s + previous.settings.screen_timeout_s
+            # Long enough for the slowest read in flight: a full queue of screenshots.
+            after = (
+                previous.settings.screen_wait_s + previous.settings.screen_timeout_s
+            ) * screen_scale(MAX_SCREEN_IMAGES)
             retired.append((previous.screen_engine, after))
         return self._build_screen(settings, pools)
 

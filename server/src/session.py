@@ -57,22 +57,30 @@ import numpy as np
 
 from answers import (
     MAX_QUESTION_CHARS,
+    SCREEN_READ_MAX_TOKENS,
     AnswerEngine,
     AnswerError,
     ScreenEngine,
     compose_system_prompt,
     interviewer_lines,
     recent_transcript,
+    screen_scale,
     screen_text,
     take_quick_verdict,
 )
 from audio_health import SLOW_RATIO, AudioClock
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
-from contracts import SCREEN_UNREAD_NOTE, quick_note
+from contracts import SCREEN_SEVERAL_NOTE, SCREEN_UNREAD_NOTE, quick_note
 from echo import EchoGate, EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
-from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
+from meeting_protocol import (
+    MAX_SCREEN_IMAGES,
+    SAMPLE_RATE,
+    SOURCE_MIC,
+    SOURCE_NAMES,
+    SOURCE_SPEAKER,
+)
 from runtime import LlmRuntime, LlmRuntimeHolder
 from segmenter import Utterance, VadSegmenter
 from store.persistence import NULL_RECORDER, SessionRecorder
@@ -106,6 +114,30 @@ def screen_image_problem(image: object) -> str | None:
     if len(image) > MAX_SCREEN_IMAGE_CHARS:
         return f"image is larger than {MAX_SCREEN_IMAGE_CHARS} characters"
     return None
+
+
+def screen_images(msg: dict) -> tuple[list[str], list[str]]:
+    """The screenshots a ``screen`` message carries, in order, and why any were dropped.
+
+    ``images`` (several) wins over ``image`` (one). Bad ones are dropped one by one rather than
+    costing the rest, and past MAX_SCREEN_IMAGES the newest are dropped.
+    """
+    raw = msg.get("images")
+    if raw is None:
+        raw = [] if msg.get("image") is None else [msg.get("image")]
+    elif not isinstance(raw, list):
+        return [], ["images must be a list"]
+    images: list[str] = []
+    problems: list[str] = []
+    for number, image in enumerate(raw, start=1):
+        problem = screen_image_problem(image)
+        if problem is not None:
+            problems.append(f"screenshot {number}: {problem}")
+        elif len(images) >= MAX_SCREEN_IMAGES:
+            problems.append(f"screenshot {number}: more than {MAX_SCREEN_IMAGES} screenshots")
+        else:
+            images.append(image)
+    return images, problems
 
 
 def _filter_detail(result) -> dict:
@@ -338,9 +370,12 @@ class _ScreenStage:
     waits for it, so the pre-answer cannot be held up by it however slow it is.
     """
 
-    #: Resolved by `on_screen` with the screenshot, or None when the client could not take one.
-    #: None here means no screenshot was announced, so there is nothing to wait for.
+    #: Resolved by `on_screen` with the screenshots (a non-empty list, in the order taken), or
+    #: None when the client could not take any. None here means no screenshot was announced,
+    #: so there is nothing to wait for.
     image: asyncio.Future | None = None
+    #: Screenshots the ask said are coming (`screen_count`), then how many actually arrived.
+    count: int = 1
     #: The client asked from the screen (its screen-ask key). Decides which engine writes the
     #: answer even when screen reading is off and no screenshot is awaited.
     requested: bool = False
@@ -761,6 +796,9 @@ class Session:
         # sends the ask first so that taking and uploading the screenshot never delays the
         # pre-answer. Only the answer proper waits for it (see `_analyse_screen`).
         screen = _ScreenStage(requested=msg.get("screen") is True)
+        count = msg.get("screen_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 1:
+            screen.count = min(count, MAX_SCREEN_IMAGES)
         if screen.requested and run.screen_engine is not None:
             screen.image = asyncio.get_running_loop().create_future()
             self._screen = (ask_id, screen.image)
@@ -771,11 +809,11 @@ class Session:
         )
 
     def on_screen(self, msg: dict) -> None:
-        """The screenshot an ask said was coming. Synchronous: it only hands the image over.
+        """The screenshots an ask said were coming. Synchronous: it only hands them over.
 
-        A message without an image means the client could not take one, and lets the answer
-        proper stop waiting rather than sit out `screen_wait_s`. A bad image is treated the same
-        way, and logged rather than shown: the answer is still coming, without the screen.
+        A message without one means the client could not take any, and lets the answer proper
+        stop waiting rather than sit out `screen_wait_s`. Bad images are dropped and logged
+        rather than shown; when none is left the answer is still coming, without the screen.
         """
         ask_id = msg.get("ask_id")
         pending = self._screen
@@ -786,21 +824,15 @@ class Session:
         self._screen = None
         if future.done():
             return
-        image = msg.get("image")
-        if image is None:
-            future.set_result(None)
-            return
-        problem = screen_image_problem(image)
-        if problem is not None:
+        images, problems = screen_images(msg)
+        if problems:
             logger.warning(
-                "session %s: ignoring the screenshot for ask %s: %s",
+                "session %s: ignoring screenshots for ask %s: %s",
                 self.session_id,
                 ask_id,
-                problem,
+                "; ".join(problems),
             )
-            future.set_result(None)
-            return
-        future.set_result(image)
+        future.set_result(images or None)
 
     def _release_screen(self) -> None:
         """Stop waiting for a screenshot. Resolved with None rather than cancelled, so a stage
@@ -2273,21 +2305,24 @@ class Session:
         if screen is None or screen.image is None or engine is None:
             return None
         settings = run.settings
+        # Several screenshots are a bigger upload: the wait grows with the count the ask said.
+        wait_s = settings.screen_wait_s * screen_scale(screen.count)
         try:
             try:
-                async with asyncio.timeout(settings.screen_wait_s):
-                    image = await screen.image
+                async with asyncio.timeout(wait_s):
+                    images = await screen.image
             except TimeoutError:
-                image = None
+                images = None
                 logger.warning(
                     "session %s: no screenshot for ask %s within %.1fs; answering without it",
                     self.session_id,
                     ask_id,
-                    settings.screen_wait_s,
+                    wait_s,
                 )
-            if image is None:
+            if not images:
                 screen.reason = "no_image"
                 return None
+            screen.count = len(images)
             screen.captured_at = datetime.now(UTC)
 
             # What the conversation says the screen is for: the whole recent tail when
@@ -2302,13 +2337,23 @@ class Session:
             outcome: dict = {}
             screen.model = getattr(engine, "model", None) or engine.description
             screen.started_at = datetime.now(UTC)
+            # One read for all of them, so the model can join a diagram or a file that runs
+            # across screenshots -- given the time and the room to copy each one.
+            timeout_s = settings.screen_timeout_s * screen_scale(screen.count)
+            max_tokens = None
+            if screen.count > 1 and settings.screen_max_tokens:
+                max_tokens = min(
+                    settings.screen_max_tokens * screen.count,
+                    max(SCREEN_READ_MAX_TOKENS, settings.screen_max_tokens),
+                )
             try:
-                async with asyncio.timeout(settings.screen_timeout_s):
+                async with asyncio.timeout(timeout_s):
                     async for piece in engine.read_image(
                         system_prompt=settings.screen_prompt,
-                        image=image,
+                        images=images,
                         context=context,
                         question=question,
+                        max_tokens=max_tokens,
                         outcome=outcome,
                     ):
                         if screen.first_token_at is None:
@@ -2323,7 +2368,7 @@ class Session:
                     "session %s: screen analysis for ask %s timed out after %.1fs",
                     self.session_id,
                     ask_id,
-                    settings.screen_timeout_s,
+                    timeout_s,
                 )
             finally:
                 screen.finish_reason = outcome.get("finish_reason")
@@ -2361,10 +2406,11 @@ class Session:
             return None
         screen.used = True
         logger.info(
-            "session %s: screen for ask %s read in %.1fs (%d chars)",
+            "session %s: screen for ask %s read in %.1fs (%d screenshots, %d chars)",
             self.session_id,
             ask_id,
             (screen.ended_at - screen.started_at).total_seconds() if screen.started_at else 0.0,
+            screen.count,
             len(text),
         )
         if settings.screen_in_transcript and screen.reason == "stop":
@@ -2372,6 +2418,10 @@ class Session:
             # cut off by the timeout is good enough for this answer, not to keep. Off the
             # answer's path -- the write is a Redis round trip this answer need not wait for.
             self._spawn_screen_turn(text, screen.captured_at or screen.started_at)
+        if screen.count > 1:
+            # Under "What is on my screen right now:" in the answer's prompt, which one
+            # screenshot is; several were taken over the moments before the ask.
+            return f"{SCREEN_SEVERAL_NOTE.format(count=screen.count)}\n\n{text}"
         return text
 
     def _spawn_screen_turn(self, text: str, at: datetime | None) -> None:

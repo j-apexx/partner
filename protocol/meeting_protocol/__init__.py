@@ -21,6 +21,7 @@ from meeting_protocol.frames import (
     seconds_to_samples,
 )
 from meeting_protocol.messages import (
+    MAX_SCREEN_IMAGES,
     AnswerDelta,
     AnswerEnd,
     AnswerStage,
@@ -55,6 +56,7 @@ __all__ = [
     "HEADER_SIZE",
     "Hello",
     "Loading",
+    "MAX_SCREEN_IMAGES",
     "PROTOCOL_VERSION",
     "ProtocolError",
     "Ready",
