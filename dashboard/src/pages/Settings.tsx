@@ -39,8 +39,9 @@ import { WhisperSettings } from './WhisperSettings'
  * a configuration can turn answers *off* without being invalid -- a provider with no key is the
  * obvious one -- and finding that out mid-interview is the failure that list exists to prevent.
  *
- * **Keys are write-only.** The server returns a fingerprint and never key material, so there is
- * no edit control for a key: you add one, or you delete the one that keeps failing.
+ * **Keys are write-only.** The server returns a fingerprint and, to an admin, the key's last five
+ * characters -- never the whole key -- so there is no edit control for a key: you add one, or you
+ * delete the one that keeps failing.
  *
  * The two output contracts are settings like any other here, and are the only ones that are
  * *prose* -- the instructions the model gets about how to shape an answer, appended after the
@@ -393,7 +394,7 @@ function Keys({ snapshot }: { snapshot: ConfigSnapshot }) {
         <p className="mt-1 max-w-3xl text-sm text-zinc-400">
           Several keys per provider are rotated over, one per ask. A key that comes back rate
           limited or rejected sits out a cooldown and the ask is retried on the next one. Keys
-          are shown by fingerprint only — the server never returns key material.
+          are shown by their last five characters — the server never returns a whole key.
         </p>
       </div>
 
@@ -418,7 +419,12 @@ function Keys({ snapshot }: { snapshot: ConfigSnapshot }) {
                     key={key.fingerprint}
                     className="flex flex-wrap items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950/60 px-3 py-2"
                   >
-                    <span className="font-mono text-xs text-zinc-300">{key.fingerprint}</span>
+                    <span
+                      className="font-mono text-xs text-zinc-300"
+                      title={`fingerprint ${key.fingerprint}`}
+                    >
+                      {keyLabel(key)}
+                    </span>
                     <Badge tone={KEY_TONES[key.state] ?? 'neutral'} title={key.last_error ?? undefined}>
                       {key.state}
                     </Badge>
@@ -457,6 +463,7 @@ function Keys({ snapshot }: { snapshot: ConfigSnapshot }) {
         <DeleteKeyDialog
           provider={deleting.provider}
           fingerprint={deleting.key.fingerprint}
+          label={keyLabel(deleting.key)}
           onClose={() => setDeleting(null)}
         />
       ) : null}
@@ -504,13 +511,20 @@ function AddKeyDialog({ provider, onClose }: { provider: string; onClose: () => 
   )
 }
 
+/** How a key is shown: its last five characters when the server sent them, else its fingerprint. */
+function keyLabel(key: KeyHealth): string {
+  return key.ending ? `…${key.ending}` : key.fingerprint
+}
+
 function DeleteKeyDialog({
   provider,
   fingerprint,
+  label,
   onClose,
 }: {
   provider: string
   fingerprint: string
+  label: string
   onClose: () => void
 }) {
   const remove = useDeleteKey()
@@ -524,7 +538,7 @@ function DeleteKeyDialog({
       onClose={onClose}
     >
       <p>
-        <span className="font-mono">{fingerprint}</span> will be removed from {provider}&apos;s
+        <span className="font-mono">{label}</span> will be removed from {provider}&apos;s
         rotation on the next ask.
       </p>
       <p className="text-zinc-400">

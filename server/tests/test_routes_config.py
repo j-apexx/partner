@@ -282,6 +282,27 @@ def test_keys_are_returned_as_fingerprints_with_their_health():
     assert body["effective"]["groq_api_keys"] == [key["fingerprint"] for key in groq]
 
 
+def test_an_admin_sees_each_keys_last_five_characters():
+    """Enough to match a key against the provider's console; never the whole key."""
+    long_key = "gsk_abcdefghijklmnopqrstuvwxyz12345"
+    control = FakeControlStore(api_keys={"groq_api_keys": [long_key, "gsk_short"]})
+    with make_client(control, answer_provider="groq") as client:
+        body = client.get("/v1/config/llm", headers=headers_for(client)).json()
+    groq = body["keys"]["groq"]
+    assert [key["ending"] for key in groq] == ["12345", None]
+    assert long_key not in str(body)
+
+
+def test_a_non_admin_sees_no_key_endings():
+    """Any account may read the configuration, so the endings are for admins only."""
+    control = FakeControlStore(api_keys={"groq_api_keys": ["gsk_abcdefghijklmnopqrstuvwxyz12345"]})
+    with make_client(control, answer_provider="groq") as client:
+        viewer = headers_for(client, "viewer@example.com")
+        body = client.get("/v1/config/llm", headers=viewer).json()
+    assert [key["ending"] for key in body["keys"]["groq"]] == [None]
+    assert "12345" not in str(body["keys"])
+
+
 def test_a_key_can_be_added_and_removed_by_fingerprint():
     control = FakeControlStore()
     with make_client(control) as client:

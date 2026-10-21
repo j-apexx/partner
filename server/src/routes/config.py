@@ -68,7 +68,7 @@ async def get_llm_config(
     account: AccountDep,
 ) -> dict:
     """The configuration in force, where each value came from, and the keys' health."""
-    return await snapshot(request, control)
+    return await snapshot(request, control, endings=account.is_admin)
 
 
 @router.patch("/llm")
@@ -84,7 +84,7 @@ async def patch_llm_config(
         raise error(422, "empty_patch", "send at least one setting to change")
     stored = await control.patch_llm_config(values, by=admin.id)
     await apply(request, stored, reason=f"PATCH by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.delete("/llm")
@@ -99,7 +99,7 @@ async def clear_llm_config(
     """
     stored = await control.clear_llm_overrides(list(LLM_OVERRIDABLE), by=admin.id)
     await apply(request, stored, reason=f"DELETE by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.delete("/llm/{field}")
@@ -118,7 +118,7 @@ async def clear_llm_override(
         raise error(404, "unknown_field", f"{field} is not a setting this API manages")
     stored = await control.clear_llm_overrides([field], by=admin.id)
     await apply(request, stored, reason=f"DELETE {field} by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.post("/llm/keys/{provider}")
@@ -144,7 +144,7 @@ async def add_provider_key(
     keys.append(key)
     stored = await control.set_provider_keys(field, keys, by=admin.id)
     await apply(request, stored, reason=f"add {provider} key by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.put("/llm/keys/{provider}")
@@ -163,7 +163,7 @@ async def set_provider_keys(
     keys = [key.strip() for key in body.keys if key.strip()]
     stored = await control.set_provider_keys(_key_field(provider), keys, by=admin.id)
     await apply(request, stored, reason=f"replace {provider} keys by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.delete("/llm/keys/{provider}/{key_fingerprint}")
@@ -181,7 +181,7 @@ async def delete_provider_key(
         raise error(404, "unknown_key", f"no {provider} key with fingerprint {key_fingerprint}")
     stored = await control.set_provider_keys(field, keys, by=admin.id)
     await apply(request, stored, reason=f"remove {provider} key by {admin.email}")
-    return await snapshot(request, control, stored)
+    return await snapshot(request, control, stored, endings=True)
 
 
 @router.delete("/llm/keys/{provider}/{key_fingerprint}/cooldown")
@@ -203,7 +203,7 @@ async def clear_key_cooldown(
     if pool is None or not pool.clear_cooldown(key_fingerprint):
         raise error(404, "unknown_key", f"no {provider} key with fingerprint {key_fingerprint}")
     logger.info("%s key %s put back in rotation by %s", provider, key_fingerprint, admin.email)
-    return await snapshot(request, control)
+    return await snapshot(request, control, endings=True)
 
 
 # ------------------------------------------------------------------ whisper
@@ -347,12 +347,17 @@ async def apply(request: Request, stored: StoredLlmConfig, *, reason: str) -> No
 
 
 async def snapshot(
-    request: Request, control: ControlStore, stored: StoredLlmConfig | None = None
+    request: Request,
+    control: ControlStore,
+    stored: StoredLlmConfig | None = None,
+    *,
+    endings: bool = False,
 ) -> dict:
     """The one response shape every route here returns.
 
     One shape rather than several, so a caller does not have to learn what each verb gives
-    back, and so a write always answers with the state it produced.
+    back, and so a write always answers with the state it produced. ``endings`` adds each
+    key's last few characters, and is for an admin only: any account may read this.
     """
     if stored is None:
         stored = await control.load_llm_config()
@@ -373,7 +378,7 @@ async def snapshot(
         # kilobytes of prose -- still small against a payload that already holds every value
         # twice over, and it is what the Reset button and the "default:" line are rendered from.
         "fields": FIELD_DESCRIPTORS,
-        "keys": _keys(run, overrides),
+        "keys": _keys(run, overrides, endings=endings),
         "engines": {
             "answers": run.answer_engine.description if run.answer_engine else None,
             "answers_quick": (
@@ -393,8 +398,11 @@ async def snapshot(
     }
 
 
-def _keys(run: LlmRuntime, overrides: dict) -> dict[str, list[dict]]:
+def _keys(run: LlmRuntime, overrides: dict, *, endings: bool) -> dict[str, list[dict]]:
     """Per provider, each key's fingerprint and health -- never the key itself.
+
+    With ``endings``, also each key's last few characters (`keypool.key_ending`), so an admin
+    can match a key against the provider's console. Null otherwise.
 
     This is the diagnostic the rotation needs: "answers keep failing" is usually one key, and
     without this the only evidence is a log line.
@@ -407,6 +415,7 @@ def _keys(run: LlmRuntime, overrides: dict) -> dict[str, list[dict]]:
         out[provider] = [
             {
                 "fingerprint": key.fingerprint,
+                "ending": (key.ending or None) if endings else None,
                 "state": key.state,
                 "cooling_for_s": key.cooling_for_s,
                 "failures": key.failures,

@@ -517,8 +517,10 @@ VAD, echo, the bind address and the store URLs belong to the environment and are
 a 422 that says so, rather than accepted and ignored.
 
 **Keys are write-only and addressed by fingerprint.** `GET` returns
-`{"fingerprint": "ab12cd34", "state": "rate_limited", "cooling_for_s": 12.4, ...}` and never key
-material, so there are separate routes to add one, replace the list, or delete the one that
+`{"fingerprint": "ab12cd34", "ending": "x7Q2a", "state": "rate_limited", "cooling_for_s": 12.4, ...}`
+and never a whole key. `ending` is the key's last five characters, so an admin can match it
+against the provider's console; it is `null` for a non-admin (any account may read the
+configuration) and for a key shorter than 20 characters. There are separate routes to add one, replace the list, or delete the one that
 keeps 401ing — a GET-edit-PUT round trip would otherwise store the redaction token as somebody's
 API key. Adding a key to a provider whose keys came from the environment keeps those keys in
 rotation (the response says the `MS_*` variable is no longer the authority), because silently

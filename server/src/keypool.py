@@ -76,6 +76,22 @@ def fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
+#: How much of a key's end an admin is shown, so they can tell which key is which against the
+#: provider's console -- which shows the same few trailing characters.
+KEY_ENDING_CHARS = 5
+
+
+def key_ending(key: str) -> str:
+    """The last few characters of a key, or "" for a key too short to show any of safely.
+
+    Only ever sent to an admin (see `routes/config.py`). Not a name: two keys can share an
+    ending, so the fingerprint stays what addresses a key.
+    """
+    if len(key) < KEY_ENDING_CHARS * 4:
+        return ""
+    return key[-KEY_ENDING_CHARS:]
+
+
 def parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
     """``Retry-After`` as seconds from now, or ``None`` if it is absent or unusable.
 
@@ -112,6 +128,8 @@ class KeyHealth:
     failures: int
     #: The last failure's message, for the one question health answers: *why*.
     last_error: str | None
+    #: The key's last few characters (`key_ending`), for an admin to recognise it by.
+    ending: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +344,7 @@ class KeyPool:
                     else None,
                     failures=key.failures,
                     last_error=key.last_error,
+                    ending=key_ending(key.key),
                 )
             )
         return tuple(out)

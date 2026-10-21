@@ -9,7 +9,14 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
-from keypool import MAX_COOLDOWN_S, KeyPool, fingerprint, is_key_fault, parse_retry_after
+from keypool import (
+    MAX_COOLDOWN_S,
+    KeyPool,
+    fingerprint,
+    is_key_fault,
+    key_ending,
+    parse_retry_after,
+)
 
 
 class Clock:
@@ -253,3 +260,9 @@ def test_retry_after_absent_or_rubbish_is_none():
     assert parse_retry_after(None) is None
     assert parse_retry_after("") is None
     assert parse_retry_after("soon") is None
+
+
+def test_a_key_ending_is_its_last_five_characters_and_only_for_a_long_key():
+    assert key_ending("gsk_abcdefghijklmnopqrstuvwxyz12345") == "12345"
+    # A short key would give too much of itself away.
+    assert key_ending("short-key-123") == ""

@@ -196,9 +196,11 @@ export interface FieldDescriptor {
   editable: boolean
 }
 
-/** One provider key's health, from `routes/config.py:_keys`. Never key material. */
+/** One provider key's health, from `routes/config.py:_keys`. Never the whole key. */
 export interface KeyHealth {
   fingerprint: string
+  /** The key's last five characters, for admins only; null for anyone else or a short key. */
+  ending: string | null
   state: string
   cooling_for_s: number | null
   failures: number
