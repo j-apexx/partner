@@ -266,3 +266,67 @@ def test_the_screen_answer_keeps_the_pre_answers_rules_about_the_medium():
         "no backticks",
     ]:
         assert wanted in SCREEN_RULES
+
+
+# ---------------------------------------------------------------- from the interview review
+
+
+def test_the_full_answer_shapes_itself_to_the_kind_of_question():
+    """One shape for every question fitted none of a real interview's: see contracts.py."""
+    for kind in [
+        "Tell me about yourself",
+        "yes or no as the first word",
+        "A challenge to my background",
+        "the mechanics, not the benefits",
+        "Whether I have used something in practice",
+    ]:
+        assert kind in OUTPUT_CONTRACT
+
+
+@pytest.mark.parametrize("contract", [OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT])
+def test_a_new_question_replaces_the_one_before_it(contract):
+    """The pre-answer twice answered the previous question after a new one was asked."""
+    assert "the new question is the open" in " ".join(contract.split())
+
+
+def test_a_turn_with_no_question_gets_a_short_reply():
+    assert "do not answer a question\nnobody has asked yet" in OUTPUT_CONTRACT
+    assert "has asked nothing yet" in QUICK_OUTPUT_CONTRACT
+
+
+def test_the_brief_keeps_the_job_description_out_of_my_mouth():
+    assert "never as a script" in ANSWER_BRIEF
+    assert '"since" the year my notes give' in " ".join(ANSWER_BRIEF.split())
+
+
+def test_the_rules_name_no_particular_interview():
+    """The rules serve every interview and every profile; what is particular to one belongs in
+    its profile notes."""
+    for name in [
+        "Octopus",
+        "Datadog",
+        "Azure",
+        "LinkedIn",
+        "2022",
+        "contractor",
+        "Aviatrix",
+        "VDI",
+    ]:
+        for text in (ANSWER_BRIEF, OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT):
+            assert name not in text
+
+
+def test_every_part_of_a_question_is_answered_and_their_situation_noticed():
+    rules = " ".join(OUTPUT_CONTRACT.split())
+    assert "every part answered, in the order it was asked" in rules
+    assert "their own situation" in rules
+
+
+def test_my_role_keeps_the_level_my_notes_give_it():
+    assert "My role keeps the level my notes give it" in " ".join(ANSWER_BRIEF.split())
+
+
+def test_the_full_answer_reads_aloud_from_a_glance():
+    rules = " ".join(OUTPUT_CONTRACT.split())
+    assert "no more than one or two product names" in rules
+    assert "no bold labels" in rules
