@@ -399,6 +399,10 @@ class LlmSettings(BaseModel):
     #: turns at a time -- only to point it at the part of a busy screen the question is about.
     #: 0 sends the screenshot alone. ~600 covers the last couple of turns.
     screen_context_chars: int = 0
+    #: When `screen_context_chars` is 0: the interviewer's latest lines sent with the screenshot
+    #: instead, up to this many characters, so the vision model knows what they are asking
+    #: about. Only their lines, newest first. 0 sends none.
+    screen_interviewer_chars: int = 600
     screen_key_attempts: int = 2
     #: Also keep each reading in the transcript, at the point in the conversation it was taken,
     #: so later answers -- both stages -- can see what was on screen earlier. Needs the live

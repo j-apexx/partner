@@ -31,9 +31,10 @@ from typing import Protocol
 
 import httpx
 
-from contracts import NOTES_HEADING, SCREEN_CONTEXT_LABEL, SCREEN_NOTHING
+from contracts import NOTES_HEADING, SCREEN_CONTEXT_LABEL, SCREEN_NOTHING, SCREEN_QUESTION_LABEL
 from keypool import KeyPool, Lease, is_key_fault, parse_retry_after
-from transcript import OMISSION_MARKER, SCREEN_TURN_END, SCREEN_TURN_START
+from meeting_protocol import SOURCE_SPEAKER
+from transcript import OMISSION_MARKER, SCREEN_TURN_END, SCREEN_TURN_START, label
 
 logger = logging.getLogger(__name__)
 
@@ -106,17 +107,25 @@ def user_turn(
     return TRANSCRIPT_PREAMBLE + transcript + middle + suffix + after
 
 
-def screen_user_content(image: str, context: str | None = None) -> list[dict]:
-    """The vision request's user message: an optional transcript tail, then the screenshot.
+def screen_user_content(
+    image: str, context: str | None = None, question: str | None = None
+) -> list[dict]:
+    """The vision request's user message: an optional transcript tail, an optional typed
+    question, then the screenshot.
 
     ``image`` is a data URL. The transcript tail, when there is one, is labelled as a pointer to
     the right part of the screen (SCREEN_CONTEXT_LABEL) so the vision model does not take it as
-    a question to answer.
+    a question to answer. So is the question the candidate typed (SCREEN_QUESTION_LABEL).
     """
+    parts = []
     context = (context or "").strip()
-    text = (
-        f"{SCREEN_CONTEXT_LABEL}\n\n{context}\n\nThe screenshot:" if context else "The screenshot:"
-    )
+    if context:
+        parts.append(f"{SCREEN_CONTEXT_LABEL}\n\n{context}")
+    question = (question or "").strip()
+    if question:
+        parts.append(f"{SCREEN_QUESTION_LABEL}\n\n{question}")
+    parts.append("The screenshot:")
+    text = "\n\n".join(parts)
     return [
         {"type": "text", "text": text},
         {"type": "image_url", "image_url": {"url": image}},
@@ -228,6 +237,37 @@ def recent_transcript(transcript: str, *, max_chars: int) -> str:
         budget -= cost
         kept.extend(reversed(unit))
     return "\n".join([TRANSCRIPT_OMITTED_MARKER, *reversed(kept)])
+
+
+#: How the interviewer's lines start in a rendered transcript: "They: ..." for a finished turn,
+#: "They (still speaking): ..." for the live one.
+_INTERVIEWER_PREFIXES = (f"{label(SOURCE_SPEAKER)}:", f"{label(SOURCE_SPEAKER)} (still speaking):")
+
+
+def interviewer_lines(transcript: str, *, max_chars: int) -> str | None:
+    """The interviewer's latest lines, whole and in order, within ``max_chars`` -- or None.
+
+    For the vision model, to point it at the part of the screen the interviewer is talking
+    about. Only their lines: the candidate's own words and earlier screen readings say little
+    about which part of the screen matters now, and cost the vision model time. Newest first
+    until the budget runs out; a single line longer than the budget keeps its end, where the
+    question is.
+    """
+    if max_chars <= 0:
+        return None
+    kept: list[str] = []
+    budget = max_chars
+    for unit in reversed(_transcript_units(transcript.split("\n"))):
+        line = unit[0]
+        if len(unit) != 1 or not line.startswith(_INTERVIEWER_PREFIXES):
+            continue
+        if len(line) + 1 > budget:
+            if not kept:
+                kept.append(line[-max_chars:])
+            break
+        budget -= len(line) + 1
+        kept.append(line)
+    return "\n".join(reversed(kept)) or None
 
 
 def _transcript_units(lines: list[str]) -> list[list[str]]:
@@ -366,6 +406,7 @@ class ScreenEngine(Protocol):
         system_prompt: str,
         image: str,
         context: str | None = None,
+        question: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]: ...
 
@@ -538,10 +579,11 @@ class OpenAICompatibleAnswerEngine:
         system_prompt: str,
         image: str,
         context: str | None = None,
+        question: str | None = None,
         outcome: dict | None = None,
     ) -> AsyncIterator[str]:
         """Stream what the model reads off one screenshot (a data URL). See ScreenEngine."""
-        body = self._body(system_prompt, screen_user_content(image, context))
+        body = self._body(system_prompt, screen_user_content(image, context, question))
         return self._stream_body(body, outcome)
 
     async def _stream_body(self, body: dict, outcome: dict | None) -> AsyncIterator[str]:

@@ -386,9 +386,16 @@ the screen-answer rules.
 The pre-answer never sees the screenshot and never waits for it. The ask goes out first and the
 screenshot follows as its own message, so only the full answer waits for it. That wait is mostly
 hidden, because the full answer is held behind the pre-answer anyway. If no screenshot arrives
-within `screen_wait_s`, or the vision model fails or takes longer than `screen_timeout_s`, the
-full answer goes ahead from the transcript alone. `screen_context_chars` also sends the vision
-model the last few turns, to point it at the right part of a busy screen. It is off by default.
+within `screen_wait_s`, or the vision model fails, takes longer than `screen_timeout_s` or
+finds nothing relevant, the full answer goes ahead from the transcript alone. A screen ask is
+then told, next to the question, that nothing was read, so it does not describe a screen it
+never saw.
+
+The vision model is told what the screen is for. It gets the interviewer's latest lines (up to
+`screen_interviewer_chars`, 600 by default; 0 sends none) and any question you typed with the
+ask. It then copies what those are about, even when that is not interview material, such as a
+web page. Setting `screen_context_chars` above 0 sends the last few turns of both sides instead
+of the interviewer's lines alone.
 
 Each complete reading is also kept **in the transcript**, at the point in the conversation where
 it was taken, between `[My screen at this point:]` and `[End of screen]`. Every later answer

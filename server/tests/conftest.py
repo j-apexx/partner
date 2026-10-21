@@ -278,9 +278,14 @@ class FakeScreenEngine:
         self.stall = stall
         #: (system_prompt, image, context) per call.
         self.calls: list[tuple[str, str, str | None]] = []
+        #: The typed question each read carried, in step with `calls`.
+        self.questions: list[str | None] = []
 
-    def read_image(self, *, system_prompt: str, image: str, context=None, outcome=None):
+    def read_image(
+        self, *, system_prompt: str, image: str, context=None, question=None, outcome=None
+    ):
         self.calls.append((system_prompt, image, context))
+        self.questions.append(question)
 
         async def gen():
             if self.delay:

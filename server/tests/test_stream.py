@@ -2018,16 +2018,19 @@ def test_a_typed_question_is_recorded():
 SHOT = "data:image/jpeg;base64,/9j/AAAA"
 
 
-def ask_with_screen(ws, *, ask_id="a1", transcript="They: solve the problem on screen") -> None:
-    ws.send_json(
-        {
-            "type": "ask",
-            "ask_id": ask_id,
-            "system_prompt": "help me",
-            "transcript": transcript,
-            "screen": True,
-        }
-    )
+def ask_with_screen(
+    ws, *, ask_id="a1", transcript="They: solve the problem on screen", question=None
+) -> None:
+    message = {
+        "type": "ask",
+        "ask_id": ask_id,
+        "system_prompt": "help me",
+        "transcript": transcript,
+        "screen": True,
+    }
+    if question is not None:
+        message["question"] = question
+    ws.send_json(message)
 
 
 def send_screen(ws, *, ask_id="a1", image: object | None = SHOT) -> None:
@@ -2065,8 +2068,8 @@ def test_the_screen_reaches_the_full_answer_and_not_the_pre_answer():
     assert staged_text(deltas, "quick") == "bridge"
     assert staged_text(deltas, "primary") == "answer"
     assert screen.calls[0][1] == SHOT
-    # No transcript with the image unless screen_context_chars asks for it.
-    assert screen.calls[0][2] is None
+    # The interviewer's latest lines go with the image, to say what on screen matters.
+    assert screen.calls[0][2] == "They: solve the problem on screen"
     assert primary.screens == ["Reverse a linked list."]
     assert quick.screens == [None]
     # The pre-answer cannot see the screen, so it is told not to guess at it -- and the
@@ -2187,6 +2190,107 @@ def test_a_screen_with_nothing_about_the_interview_adds_nothing():
     assert primary.screens == [None]
     record = next(s for s in persistence.recorder.asks[0].stages if s.stage == "screen")
     assert (record.reason, record.shown) == ("nothing", False)
+
+
+def test_a_screen_ask_with_nothing_read_tells_the_answer_not_to_invent_one():
+    """Session d0361649: the reading was NOTHING and the answer described a dashboard anyway."""
+    from contracts import SCREEN_UNREAD_NOTE
+
+    primary = FakeAnswerEngine(["answer"])
+    with make_client(answer_engine=primary, screen_engine=FakeScreenEngine(["NOTHING"])) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, transcript="", question="analyze the current web page")
+            send_screen(ws)
+            drain_answer(ws)
+    assert primary.screens == [None]
+    assert primary.questions == ["analyze the current web page"]
+    assert primary.notes == [SCREEN_UNREAD_NOTE]
+
+
+@pytest.mark.parametrize("image", [None, SHOT])
+def test_a_screen_ask_without_a_reading_gets_the_note_however_the_reading_failed(image):
+    from contracts import SCREEN_UNREAD_NOTE
+
+    primary = FakeAnswerEngine(["answer"])
+    screen = FakeScreenEngine(error=AnswerError("answer_rate_limited", "slow down"))
+    with make_client(answer_engine=primary, screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws, image=image)
+            drain_answer(ws)
+    assert primary.notes == [SCREEN_UNREAD_NOTE]
+
+
+def test_a_screen_ask_without_a_screen_engine_gets_the_note():
+    from contracts import SCREEN_UNREAD_NOTE
+
+    primary = FakeAnswerEngine(["answer"])
+    with make_client(answer_engine=primary) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            drain_answer(ws)
+    assert primary.notes == [SCREEN_UNREAD_NOTE]
+
+
+def test_an_ordinary_ask_gets_no_screen_note():
+    primary = FakeAnswerEngine(["answer"])
+    with make_client(answer_engine=primary, screen_engine=FakeScreenEngine(["NOTHING"])) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask(ws)
+            drain_answer(ws)
+    assert primary.notes == [None]
+
+
+def test_the_typed_question_goes_to_the_screen_model():
+    """Without it the vision model judged a web page against "the interview" alone."""
+    screen = FakeScreenEngine(["ok"])
+    with make_client(answer_engine=FakeAnswerEngine(["answer"]), screen_engine=screen) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws, transcript="", question="analyze the current web page")
+            send_screen(ws)
+            drain_answer(ws)
+    assert screen.questions == ["analyze the current web page"]
+
+
+def test_only_the_interviewers_lines_go_to_the_screen_model_by_default():
+    screen = FakeScreenEngine(["ok"])
+    persistence = FakePersistence(turns=[])
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]), screen_engine=screen, persistence=persistence
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(
+                ws,
+                transcript="They: look at the page I shared\nYou: sure\nThey: what stands out",
+                question="analyze the current web page",
+            )
+            send_screen(ws)
+            drain_answer(ws)
+    assert screen.calls[0][2] == "They: look at the page I shared\nThey: what stands out"
+    assert screen.questions == ["analyze the current web page"]
+    record = next(s for s in persistence.recorder.asks[0].stages if s.stage == "screen")
+    assert record.context_chars == len(screen.calls[0][2])
+
+
+def test_the_interviewers_lines_can_be_turned_off():
+    screen = FakeScreenEngine(["ok"])
+    with make_client(
+        answer_engine=FakeAnswerEngine(["answer"]),
+        screen_engine=screen,
+        screen_interviewer_chars=0,
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            hello(ws)
+            ask_with_screen(ws)
+            send_screen(ws)
+            drain_answer(ws)
+    assert screen.calls[0][2] is None
 
 
 def test_a_failing_screen_analysis_is_silent_and_the_answer_goes_ahead():

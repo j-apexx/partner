@@ -61,6 +61,7 @@ from answers import (
     AnswerError,
     ScreenEngine,
     compose_system_prompt,
+    interviewer_lines,
     recent_transcript,
     screen_text,
     take_quick_verdict,
@@ -68,7 +69,7 @@ from answers import (
 from audio_health import SLOW_RATIO, AudioClock
 from captions import CaptionEngine, CaptionStream
 from config import LlmSettings, Settings
-from contracts import quick_note
+from contracts import SCREEN_UNREAD_NOTE, quick_note
 from echo import EchoGate, EchoSuppressor, EnergyTrack, EnvelopeMatch, envelope_correlation
 from filters import HallucinationFilter, normalize_text
 from meeting_protocol import SAMPLE_RATE, SOURCE_MIC, SOURCE_NAMES, SOURCE_SPEAKER
@@ -1975,7 +1976,7 @@ class Session:
             # First, and only here: the screenshot, read into text. The pre-answer is already
             # streaming by now and never waits for this; the time it takes comes out of the
             # hold behind the pre-answer before it costs the candidate anything.
-            seen = await self._analyse_screen(ask_id, screen, transcript, run)
+            seen = await self._analyse_screen(ask_id, screen, transcript, run, question=question)
             primary.started_at = datetime.now(UTC)
             stream = self._stream_answer(
                 ask_id,
@@ -1985,6 +1986,11 @@ class Session:
                 transcript=transcript,
                 question=question,
                 screen=seen,
+                # A screen ask with nothing read off the screen: say so next to the question,
+                # or the screen-answer rules lead the model to describe a screen it never saw.
+                note=SCREEN_UNREAD_NOTE
+                if screen is not None and screen.requested and seen is None
+                else None,
                 recording=recording,
             )
             async with (
@@ -2074,6 +2080,7 @@ class Session:
         question: str | None,
         screen: str | None,
         recording: bool,
+        note: str | None = None,
     ) -> AsyncIterator[str]:
         """The answer proper's text, from its own provider or from the fallback.
 
@@ -2107,6 +2114,7 @@ class Session:
                     transcript=transcript,
                     question=question,
                     screen=screen,
+                    note=note,
                     outcome=outcomes[name],
                 ):
                     queue.put_nowait((name, "piece", piece))
@@ -2244,8 +2252,13 @@ class Session:
         screen: _ScreenStage | None,
         transcript: str,
         run: LlmRuntime,
+        *,
+        question: str | None = None,
     ) -> str | None:
         """What is on the candidate's screen, as text for the answer proper -- or None.
+
+        ``question`` is what the candidate typed, if anything: it tells the vision model what on
+        the screen matters, which an empty transcript cannot.
 
         **Cannot raise, except to be cancelled.** Like the pre-answer, this is a bonus: no
         screenshot, a slow or failing vision model and a screen with nothing about the
@@ -2277,9 +2290,14 @@ class Session:
                 return None
             screen.captured_at = datetime.now(UTC)
 
+            # What the conversation says the screen is for: the whole recent tail when
+            # `screen_context_chars` asks for it, otherwise the interviewer's latest lines.
             context = None
             if settings.screen_context_chars > 0 and transcript.strip():
                 context = recent_transcript(transcript, max_chars=settings.screen_context_chars)
+            elif settings.screen_interviewer_chars > 0:
+                context = interviewer_lines(transcript, max_chars=settings.screen_interviewer_chars)
+            if context:
                 screen.context_chars = len(context)
             outcome: dict = {}
             screen.model = getattr(engine, "model", None) or engine.description
@@ -2290,6 +2308,7 @@ class Session:
                         system_prompt=settings.screen_prompt,
                         image=image,
                         context=context,
+                        question=question,
                         outcome=outcome,
                     ):
                         if screen.first_token_at is None:

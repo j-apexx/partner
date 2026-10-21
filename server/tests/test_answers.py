@@ -24,6 +24,7 @@ from answers import (
     parse_sse_delta,
     recent_transcript,
     screen_text,
+    screen_user_content,
     take_quick_verdict,
     user_turn,
 )
@@ -1038,6 +1039,62 @@ async def test_the_transcript_tail_goes_with_the_screenshot_when_given():
     text = seen["body"]["messages"][1]["content"][0]["text"]
     assert text.startswith(SCREEN_CONTEXT_LABEL)
     assert "They: look at part two" in text
+
+
+def test_the_typed_question_goes_with_the_screenshot_when_given():
+    from contracts import SCREEN_QUESTION_LABEL
+
+    content = screen_user_content(IMAGE, "They: look at part two", "analyze this page")
+    text = content[0]["text"]
+    assert text.index(SCREEN_CONTEXT_LABEL) < text.index(SCREEN_QUESTION_LABEL)
+    assert f"{SCREEN_QUESTION_LABEL}\n\nanalyze this page" in text
+    assert text.endswith("The screenshot:")
+    assert content[1] == {"type": "image_url", "image_url": {"url": IMAGE}}
+    assert SCREEN_QUESTION_LABEL not in screen_user_content(IMAGE)[0]["text"]
+    assert screen_user_content(IMAGE)[0]["text"] == "The screenshot:"
+
+
+def test_the_screen_prompt_reads_what_a_typed_question_is_about():
+    prompt = " ".join(SCREEN_PROMPT.split())
+    assert "what the interviewer said last, and what the candidate typed" in prompt
+    assert "even when it does not look like part of an interview" in prompt
+    assert "to what the interviewer said or to what the candidate typed, reply with" in prompt
+
+
+def test_the_interviewers_latest_lines_are_picked_out_for_the_screen():
+    from answers import interviewer_lines
+
+    transcript = "\n".join(
+        [
+            "They: tell me about yourself",
+            "You: I have ten years in networking",
+            "[My screen at this point:]",
+            "They: not a real line, inside a screen reading",
+            "[End of screen]",
+            "They: look at the page I shared",
+            "You: sure",
+            "They (still speaking): what stands out in the second chart",
+        ]
+    )
+    assert interviewer_lines(transcript, max_chars=600) == "\n".join(
+        [
+            "They: tell me about yourself",
+            "They: look at the page I shared",
+            "They (still speaking): what stands out in the second chart",
+        ]
+    )
+    # Newest first: the budget drops the oldest line, never a newer one.
+    assert interviewer_lines(transcript, max_chars=100) == "\n".join(
+        [
+            "They: look at the page I shared",
+            "They (still speaking): what stands out in the second chart",
+        ]
+    )
+    # One line over the budget keeps its end, where the question is.
+    assert interviewer_lines(transcript, max_chars=20) == " in the second chart"
+    assert interviewer_lines("You: only me", max_chars=600) is None
+    assert interviewer_lines("", max_chars=600) is None
+    assert interviewer_lines(transcript, max_chars=0) is None
 
 
 def test_the_screen_engine_defaults_to_gemini_flash():

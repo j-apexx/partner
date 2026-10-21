@@ -548,11 +548,16 @@ Leave out everything else: the meeting app itself and its video tiles, names and
 taskbar, the clock, notifications, browser tabs and menus, and any app unrelated to the
 interview.
 
+You may be given what the interviewer said last, and what the candidate typed about the
+screen. Those decide what matters: copy what on the screen they are about -- a web page, a
+document, a dashboard, a form -- even when it does not look like part of an interview.
+
 Do not answer the question, solve the problem, explain the code or add any opinion. Do not
 describe the screen's layout, colours or the windows on it. Write plain text, with code as
 plain lines and no markdown fences.
 
-If nothing on the screen relates to the interview, reply with exactly the word NOTHING."""
+If nothing on the screen relates to the interview, to what the interviewer said or to what
+the candidate typed, reply with exactly the word NOTHING."""
 
 #: The analysis that means "nothing on screen is about the interview". Matched after trimming
 #: whitespace and trailing punctuation, case-insensitively.
@@ -585,15 +590,37 @@ QUICK_NOTE = (
 )
 
 
+#: Added after the question in the answer's user turn for a screen ask that got no screen
+#: reading -- the vision model said NOTHING, failed, timed out empty or got no screenshot. The
+#: screen-answer rules speak of what is on the screen, and without a reading the model invented
+#: one: session d0361649 typed "analyze the current web page", the reading was NOTHING, and the
+#: answer described a monitoring dashboard with a routing fault and a latency figure that no
+#: one had seen. Placed next to the question for the reason QUICK_SCREEN_NOTE is.
+SCREEN_UNREAD_NOTE = (
+    "(Nothing could be read off my screen for this. Do not describe, guess or invent what is "
+    "on it: no names, numbers, findings or details from it. Say how I would go about it, in "
+    "words that are true whatever the screen shows, and use only the transcript and my notes "
+    "for anything specific.)"
+)
+
+
 def quick_note(*, screen_coming: bool) -> str:
     """The reminder that follows the question in the pre-answer's user turn."""
     return f"{QUICK_NOTE}\n\n{QUICK_SCREEN_NOTE}" if screen_coming else QUICK_NOTE
 
 
-#: Introduces the transcript tail the vision model may also be given (`screen_context_chars`),
-#: worded so it reads as a pointer to the right part of the screen rather than as a question to
-#: answer.
+#: Introduces the conversation the vision model is also given -- the interviewer's latest lines
+#: (`screen_interviewer_chars`) or the whole recent tail (`screen_context_chars`) -- worded so
+#: it reads as a pointer to the right part of the screen rather than as a question to answer.
 SCREEN_CONTEXT_LABEL = (
     "The latest part of the conversation, only to tell you which part of the screen matters. "
     "Do not answer it."
+)
+
+#: Introduces the question the candidate typed with a screen ask, in the vision request. Without
+#: it the vision model judged the screen against "the interview" alone and, in session d0361649,
+#: answered NOTHING to a typed "analyze the current web page" over a web page.
+SCREEN_QUESTION_LABEL = (
+    "What the candidate typed just now, about the screen. Do not answer it: copy what on the "
+    "screen it is about."
 )
