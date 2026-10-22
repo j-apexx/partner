@@ -74,6 +74,8 @@ const bridge = {
     minimize: () => ipcRenderer.send('ms:window:minimize'),
     toggleMaximize: () => ipcRenderer.send('ms:window:toggleMaximize'),
     close: () => ipcRenderer.send('ms:window:close'),
+    /** The main window only: its first screen has rendered, so it can replace the splash. */
+    ready: () => ipcRenderer.send('ms:window:ready'),
     /** Keep the session, caption and chat windows out of screen sharing and recordings, or not. Remembered. */
     setHiddenFromSharing: (hidden: boolean) => invoke<boolean>('ms:window:setHiddenFromSharing', hidden),
     /** The overlay only: shrink to the header, or open back up. */

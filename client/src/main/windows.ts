@@ -7,6 +7,9 @@
  * what it shows is something you read *while talking to someone else*, and a normal window
  * disappears behind Teams the moment you click back into it.
  *
+ * At launch a small splash window (`splash.ts`) shows first, while the main window loads hidden;
+ * the main window is shown, and the splash closed, once its first screen has rendered.
+ *
  * Starting a session closes the main window and opens the overlay; ending one does the reverse.
  * The new window is always created *before* the old one closes, so `window-all-closed` never
  * fires in the middle of a handover and quits the app.
@@ -16,6 +19,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { BrowserWindow, screen, shell } from 'electron'
+
+import { SPLASH_HEIGHT, SPLASH_WIDTH, splashUrl } from './splash'
 
 /**
  * This file's own directory, `out/main/` in a build.
@@ -65,6 +70,15 @@ let main: BrowserWindow | null = null
 let session: BrowserWindow | null = null
 let captions: BrowserWindow | null = null
 let chat: BrowserWindow | null = null
+let splash: BrowserWindow | null = null
+
+/**
+ * The longest the splash waits for the main window to say it has rendered. Past it the main
+ * window is shown anyway, as it is: a renderer that failed to load is better seen than hidden.
+ */
+const SPLASH_MAX_MS = 12_000
+/** What the main window is waiting on while the splash shows: its first paint, and its page. */
+const reveal = { painted: false, rendered: false, timer: null as ReturnType<typeof setTimeout> | null }
 
 /** Collapsing shrinks the overlay to its header and remembers the height to come back to. */
 const overlay = { collapsed: false, expandedHeight: 0 }
@@ -173,6 +187,51 @@ function externalLinksOutside(window: BrowserWindow): void {
   })
 }
 
+/**
+ * The splash, at launch, before the main window: it opens at once, where the main window takes a
+ * while to load. Frameless, centred, and closed by `revealMain` rather than by the user.
+ */
+export function openSplash(): void {
+  if (splash && !splash.isDestroyed()) return
+  splash = new BrowserWindow({
+    width: SPLASH_WIDTH,
+    height: SPLASH_HEIGHT,
+    center: true,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    show: false,
+    backgroundColor: '#09090b',
+    title: 'meeting-support',
+    // A static page: nothing for a preload or for script to do.
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false },
+  })
+  splash.once('ready-to-show', () => splash?.show())
+  splash.on('closed', () => {
+    splash = null
+  })
+  void splash.loadURL(splashUrl())
+  reveal.timer = setTimeout(revealMain, SPLASH_MAX_MS)
+}
+
+/** The main window's page has rendered its first screen (`ms:window:ready`). */
+export function mainRendered(): void {
+  reveal.rendered = true
+  if (reveal.painted) revealMain()
+}
+
+/** Show the main window and close the splash. Once; later calls do nothing. */
+function revealMain(): void {
+  if (reveal.timer) clearTimeout(reveal.timer)
+  reveal.timer = null
+  if (main && !main.isDestroyed() && !main.isVisible()) main.show()
+  // The main window exists by now, so closing the splash never leaves the app with no window.
+  if (splash && !splash.isDestroyed()) splash.destroy()
+  splash = null
+}
+
 export function openMain(): BrowserWindow {
   if (main && !main.isDestroyed()) {
     main.show()
@@ -190,7 +249,13 @@ export function openMain(): BrowserWindow {
   })
   externalLinksOutside(main)
   applyCaptureState(main)
-  main.once('ready-to-show', () => main?.show())
+  main.once('ready-to-show', () => {
+    // While the splash shows, wait for the page to say it has its first screen as well: the
+    // first paint alone may be the "Starting up" placeholder.
+    if (!splash) return main?.show()
+    reveal.painted = true
+    if (reveal.rendered) revealMain()
+  })
   main.on('closed', () => {
     main = null
   })

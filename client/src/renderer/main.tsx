@@ -31,6 +31,12 @@ function MainWindow() {
     return window.ms.onSignedOut(() => setUser(null))
   }, [])
 
+  // Sign-in or the dashboard is on screen: the main process swaps the splash for this window.
+  const starting = user === undefined
+  useEffect(() => {
+    if (!starting) requestAnimationFrame(() => window.ms.window.ready())
+  }, [starting])
+
   if (user === undefined) {
     return (
       <div className="flex h-full flex-col">
