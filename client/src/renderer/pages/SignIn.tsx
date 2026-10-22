@@ -5,6 +5,10 @@
  * (`MS_SIGNUP_ENABLED`), and reading it up front is the difference between not offering a tab
  * and offering one that 403s after somebody has typed their password into it.
  *
+ * When the server has an admin approve new accounts, signing up does not sign you in: the page
+ * says the account is waiting and goes back to the sign-in tab, where signing in before the
+ * approval says so too (the server's `pending_approval` message, shown as it is).
+ *
  * "Remember me", unticked by default, is what keeps you signed in across launches. Without it
  * the sign-in lasts until the app quits, and the next launch comes back here.
  */
@@ -27,6 +31,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
   // Only for the status line: a failed health check gets no banner.
   const [healthFailed, setHealthFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Set after a sign-up that has to be approved before it can sign in.
+  const [pending, setPending] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -51,12 +57,20 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
     event.preventDefault()
     setBusy(true)
     setError(null)
+    setPending(null)
     try {
-      const user =
-        tab === 'signin'
-          ? await window.ms.auth.signIn(email, password, remember)
-          : await window.ms.auth.signUp(email, name, password, remember)
-      onSignedIn(user)
+      if (tab === 'signin') {
+        onSignedIn(await window.ms.auth.signIn(email, password, remember))
+        return
+      }
+      const result = await window.ms.auth.signUp(email, name, password, remember)
+      if (!result.approvalRequired) {
+        onSignedIn(result.user)
+        return
+      }
+      setPending(result.user.email)
+      setTab('signin')
+      setPassword('')
     } catch (cause) {
       setError(messageOf(cause))
     } finally {
@@ -93,6 +107,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
                   onClick={() => {
                     setTab(candidate)
                     setError(null)
+                    setPending(null)
                   }}
                   className={`h-8 rounded-md text-[13px] font-medium transition-colors ${
                     tab === candidate
@@ -167,7 +182,18 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
             </label>
           </div>
 
+          {pending ? (
+            <Banner kind="info">
+              Your account <span className="font-medium text-zinc-100">{pending}</span> has been
+              created. An administrator has to approve it before you can sign in.
+            </Banner>
+          ) : null}
           {error ? <Banner kind="error">{error}</Banner> : null}
+          {tab === 'signup' && health?.signup_approval ? (
+            <p className="text-center text-xs text-zinc-500">
+              New accounts are approved by an administrator before they can sign in.
+            </p>
+          ) : null}
           {!signupOffered ? (
             <Banner kind="info">
               Sign-ups are closed. Ask an administrator to create an account for you.

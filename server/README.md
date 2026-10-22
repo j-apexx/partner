@@ -24,7 +24,8 @@ not exposed.
   The hello may carry a `token`, which attributes the meeting to that account; see **Whose
   meeting it is** below.
 - `POST /v1/auth/signup` — create a `user` account and sign it in. Unauthenticated, and off when
-  `MS_SIGNUP_ENABLED=false`. Never mints an admin.
+  `MS_SIGNUP_ENABLED=false`. Never mints an admin. The account waits for an admin's approval
+  and no token comes back (`approval_required: true`), unless `MS_SIGNUP_REQUIRES_APPROVAL=false`.
 
 The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Admin API** below.
 
@@ -577,9 +578,16 @@ keys, and the only thing a non-admin could do with it is pick a target.
 that this API is how accounts are managed.
 
 `POST /v1/auth/signup` is the one account route that is not an admin operation: it is how
-somebody installing the desktop client gets an account at all. It creates `role = 'user'` and
-returns a token, so signing up signs you in — being asked to log in with the password you just
-typed is two round trips for one intention. It is unauthenticated and it burns a core, so the
+somebody installing the desktop client gets an account at all. It creates `role = 'user'`
+**waiting for approval** (`users.approved_at` is NULL) and returns no token. Logging in before an
+admin approves it is `403 pending_approval`, said only after the password checks out, so a wrong
+password still reads exactly like an unknown email. An admin approves it with
+`PATCH /v1/users/{id}` `{"approved": true}` (the dashboard's Approve), and `{"approved": false}`
+puts an account back to waiting and revokes its tokens. An admin account is always approved:
+promoting a waiting account approves it, and withdrawing an admin's approval is a 409. Accounts
+made by `POST /v1/users` or `adduser.py` are approved as they are made. With
+`MS_SIGNUP_REQUIRES_APPROVAL=false` a sign-up is approved at once and returns a token, so
+signing up signs you in. It is unauthenticated and it burns a core, so the
 argon2 hash runs behind the same semaphore as a login, for the same denial-of-service reason;
 `extra="forbid"` on the body is what makes `{"role": "admin"}` a 422 rather than a field quietly
 ignored. `MS_SIGNUP_ENABLED=false` turns it off, answering `403 signup_disabled` and naming this

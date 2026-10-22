@@ -25,6 +25,7 @@ import type {
   SessionConfig,
   SessionDetail,
   SessionsPage,
+  SignUpResult,
   StartSessionOptions,
   TranscriptPage,
 } from '@shared/types'
@@ -84,8 +85,9 @@ const bridge = {
     /** `remember`: stay signed in across launches. Otherwise until the app quits. */
     signIn: (email: string, password: string, remember: boolean) =>
       invoke<Account>('ms:auth:signIn', email, password, remember),
+    /** Signed in, or `approvalRequired` with no session when an admin has to approve it first. */
     signUp: (email: string, name: string, password: string, remember: boolean) =>
-      invoke<Account>('ms:auth:signUp', email, name, password, remember),
+      invoke<SignUpResult>('ms:auth:signUp', email, name, password, remember),
     signOut: () => invoke<void>('ms:auth:signOut'),
     /** Whoever this install is signed in as, from the stored (unexpired) token. */
     current: () => invoke<Account | null>('ms:auth:session'),

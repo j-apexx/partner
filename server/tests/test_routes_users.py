@@ -369,3 +369,78 @@ def test_an_unmigrated_database_says_which_command_to_run():
         response = client.get("/v1/users", headers={"authorization": "Bearer x"})
     assert response.status_code == 503
     assert "alembic" in response.json()["detail"]["message"]
+
+
+# ---------------------------------------------------------------- approval
+
+
+def test_the_list_says_who_is_approved():
+    with make_client(FakeControlStore()) as client:
+        users = client.get("/v1/users", headers=headers_for(client)).json()["users"]
+    assert all(user["approved"] for user in users)
+
+
+def test_an_account_an_admin_creates_is_approved():
+    with make_client(FakeControlStore()) as client:
+        headers = headers_for(client)
+        created = client.post(
+            "/v1/users",
+            headers=headers,
+            json={
+                "email": "made@example.com",
+                "name": "Made",
+                "role": "user",
+                "password": "a-long-enough-1",
+            },
+        ).json()
+        assert created["approved"] is True
+        login = client.post(
+            "/v1/auth/login", json={"email": "made@example.com", "password": "a-long-enough-1"}
+        )
+        assert login.status_code == 200
+
+
+def test_withdrawing_approval_signs_the_account_out_and_blocks_login():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        admin = headers_for(client)
+        viewer = headers_for(client, email="viewer@example.com")
+        viewer_id = id_of(control, "viewer@example.com")
+        response = client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"approved": False})
+        assert response.status_code == 200, response.text
+        assert response.json()["approved"] is False
+        assert client.get("/v1/auth/me", headers=viewer).status_code == 401
+        login = client.post(
+            "/v1/auth/login", json={"email": "viewer@example.com", "password": FAKE_PASSWORD}
+        )
+        assert login.status_code == 403
+        assert login.json()["detail"]["code"] == "pending_approval"
+
+
+def test_an_admin_cannot_be_left_waiting_for_approval():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        admin = headers_for(client)
+        own = client.patch(
+            f"/v1/users/{id_of(control, 'admin@example.com')}",
+            headers=admin,
+            json={"approved": False},
+        )
+        assert own.status_code == 409
+        viewer_id = id_of(control, "viewer@example.com")
+        both = client.patch(
+            f"/v1/users/{viewer_id}", headers=admin, json={"role": "admin", "approved": False}
+        )
+        assert both.status_code == 409
+        assert both.json()["detail"]["code"] == "admin_unapproved"
+
+
+def test_making_a_pending_account_an_admin_approves_it():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        admin = headers_for(client)
+        viewer_id = id_of(control, "viewer@example.com")
+        client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"approved": False})
+        promoted = client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"role": "admin"})
+        assert promoted.status_code == 200, promoted.text
+        assert promoted.json()["approved"] is True

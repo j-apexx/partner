@@ -49,6 +49,9 @@ async def healthz(request: Request) -> JSONResponse:
         # rather than the null-means-unconfigured convention above: this one is a setting with
         # two states, not a capability that may be missing.
         "signup": state.settings.signup_enabled,
+        # Whether a new account waits for an admin before it can log in, so the client can say
+        # so on the sign-up form rather than after it.
+        "signup_approval": state.settings.signup_requires_approval,
         # Cached by the persistence layer, never measured here: /healthz is polled, and a
         # blackholed Redis must not hang it. `null` means "not configured on this server",
         # the same convention as `captions` and `answers` above.

@@ -14,6 +14,15 @@ export interface Account {
   role: 'admin' | 'user'
 }
 
+/**
+ * What signing up gave: signed in, or -- when the server wants an admin to approve new
+ * accounts -- an account that cannot sign in yet, and no session.
+ */
+export interface SignUpResult {
+  user: Account
+  approvalRequired: boolean
+}
+
 /** What `/healthz` says, as far as this client cares. Read before sign-in, so unauthenticated. */
 export interface Health {
   status: 'ok' | 'loading'
@@ -23,6 +32,8 @@ export interface Health {
   answers_quick: string | null
   /** Whether `POST /v1/auth/signup` works on this server; the sign-up tab is hidden if not. */
   signup: boolean
+  /** Whether a new account waits for an admin's approval before it can sign in. */
+  signup_approval?: boolean
   database: string | null
   transcript_store: string | null
 }

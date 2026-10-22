@@ -1,6 +1,6 @@
 import { NavLink, Outlet } from 'react-router-dom'
 
-import { useHealth } from '../api/hooks'
+import { useHealth, useUsers } from '../api/hooks'
 import type { Health } from '../api/types'
 import { useAuth } from '../auth/session'
 import { Badge } from './ui'
@@ -13,6 +13,9 @@ const NAV = [
 
 export default function Layout() {
   const { user, signOut } = useAuth()
+  // Sign-ups waiting for approval, counted on the Users tab so they are seen from any page.
+  const users = useUsers()
+  const pending = (users.data ?? []).filter((account) => !account.approved).length
 
   return (
     <div className="flex min-h-full flex-col">
@@ -33,6 +36,14 @@ export default function Layout() {
                 }
               >
                 {item.label}
+                {item.to === '/users' && pending > 0 ? (
+                  <span
+                    className="ml-1.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300"
+                    title={`${pending} waiting for approval`}
+                  >
+                    {pending}
+                  </span>
+                ) : null}
               </NavLink>
             ))}
           </nav>

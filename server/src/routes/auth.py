@@ -103,7 +103,9 @@ async def post_login(body: LoginBody, request: Request, control: ControlDep) -> 
 
 @router.post("/signup", status_code=201)
 async def post_signup(body: SignupBody, request: Request, control: ControlDep) -> dict:
-    """Create a `user` account and sign it in. The second unauthenticated route.
+    """Create a `user` account and sign it in -- or, when `signup_requires_approval` is on (the
+    default), create it waiting for an admin and return no token: ``approval_required: true``.
+    The second unauthenticated route.
 
     Unauthenticated *and* it burns a core, like the login above, so the argon2 hash runs behind
     the same semaphore -- `LoginThrottle.gate`, two at a time, so a burst of signups cannot
@@ -125,14 +127,25 @@ async def post_signup(body: SignupBody, request: Request, control: ControlDep) -
     async with request.app.state.login_throttle.gate:
         password_hash = await hash_password_async(body.password)
 
+    needs_approval = settings.signup_requires_approval
     user = await control.create_user(
-        email=body.email, name=body.name, role="user", password_hash=password_hash
+        email=body.email,
+        name=body.name,
+        role="user",
+        password_hash=password_hash,
+        approved=not needs_approval,
     )
     if user is None:
         # The one place this server does tell you an address is taken. It has to: the
         # alternative is an unresolvable error on the only screen a new user has, and an
         # attacker learns the same thing from a login attempt anyway.
         raise error(409, "duplicate_email", f"{body.email} already has an account")
+
+    account = {"id": str(user.id), "email": user.email, "name": user.name, "role": user.role}
+    if needs_approval:
+        # No token: the account cannot log in until an admin approves it on the Users page.
+        logger.info("signup: %s, waiting for approval", user.email)
+        return {"user": account, "approval_required": True}
 
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=settings.auth_token_ttl_s)
@@ -143,7 +156,8 @@ async def post_signup(body: SignupBody, request: Request, control: ControlDep) -
         "token": token,
         "token_type": "bearer",
         "expires_at": expires_at,
-        "user": {"id": str(user.id), "email": user.email, "name": user.name, "role": user.role},
+        "user": account,
+        "approval_required": False,
     }
 
 

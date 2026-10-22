@@ -123,6 +123,8 @@ async def _upsert(sessions: async_sessionmaker, args: argparse.Namespace) -> int
                 name=args.name or email,
                 password_hash=password_hash,
                 role=args.role,
+                # Made by an operator, so approved as it is made.
+                approved_at=now,
                 created_at=now,
                 updated_at=now,
             )

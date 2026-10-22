@@ -86,6 +86,8 @@ class Account:
     email: str
     name: str
     role: str
+    #: An admin has approved the account. A pending one is refused at login.
+    approved: bool = True
 
     @property
     def is_admin(self) -> bool:
@@ -130,6 +132,8 @@ class UserRow:
     last_login_at: datetime | None = None
     #: Unexpired tokens. Non-zero means somebody is signed in right now.
     active_tokens: int = 0
+    #: When an admin approved the account; ``None`` while it waits (see ``User.approved_at``).
+    approved_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,9 +389,11 @@ class ControlStore(Protocol):
         name: str,
         role: str,
         password_hash: str,
+        approved: bool = True,
         now: datetime | None = None,
     ) -> UserRow | None:
-        """Create an account, or ``None`` when that email already has one.
+        """Create an account, or ``None`` when that email already has one. ``approved=False``
+        makes one that waits for an admin before it can log in.
 
         ``None`` rather than an exception because "already exists" is a 409 the caller writes,
         not a failure of this layer -- and the check has to be the unique index rather than a
@@ -401,9 +407,13 @@ class ControlStore(Protocol):
         name: str | None = None,
         role: str | None = None,
         password_hash: str | None = None,
+        approved: bool | None = None,
         now: datetime | None = None,
     ) -> UserRow | None:
         """Change what was named and nothing else. ``None`` when there is no such account.
+
+        ``approved=True`` approves a pending account (an approved one keeps its first
+        approval time); ``False`` puts it back to waiting.
 
         Raises :class:`LastAdmin` when demoting this account would leave none.
         """
@@ -574,10 +584,12 @@ class NullControlStore:
     async def list_users(self):
         self._fail()
 
-    async def create_user(self, *, email, name, role, password_hash, now=None):
+    async def create_user(self, *, email, name, role, password_hash, approved=True, now=None):
         self._fail()
 
-    async def update_user(self, user_id, *, name=None, role=None, password_hash=None, now=None):
+    async def update_user(
+        self, user_id, *, name=None, role=None, password_hash=None, approved=None, now=None
+    ):
         self._fail()
 
     async def delete_user(self, user_id):

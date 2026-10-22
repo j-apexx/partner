@@ -73,6 +73,9 @@ class UpdateBody(BaseModel):
     name: Name | None = None
     role: Literal["admin", "user"] | None = None
     password: Password | None = None
+    #: Approve a sign-up that is waiting (``true``), or put an account back to waiting
+    #: (``false``), which signs it out everywhere.
+    approved: bool | None = None
 
 
 def user_json(user: UserRow) -> dict:
@@ -85,6 +88,8 @@ def user_json(user: UserRow) -> dict:
         "updated_at": user.updated_at,
         "last_login_at": user.last_login_at,
         "active_tokens": user.active_tokens,
+        "approved": user.approved_at is not None,
+        "approved_at": user.approved_at,
     }
 
 
@@ -111,10 +116,27 @@ async def create_user(body: CreateBody, control: ControlDep, admin: AdminDep) ->
 async def update_user(
     user_id: uuid.UUID, body: UpdateBody, control: ControlDep, admin: AdminDep
 ) -> dict:
-    """Change a name, a role, a password, or any combination. Anything unnamed is left alone."""
+    """Change a name, a role, a password, approval, or any combination. Anything unnamed is
+    left alone. Making an account an admin approves it too: an admin that cannot log in is
+    nobody's intention."""
     values = body.model_dump(exclude_unset=True)
     if not values:
         raise error(422, "empty_patch", "send at least one field to change")
+    approved = values.get("approved")
+    if values.get("role") == "admin":
+        if approved is False:
+            raise error(409, "admin_unapproved", "an admin account cannot be waiting for approval")
+        approved = True
+    if approved is False:
+        if user_id == admin.id:
+            raise error(409, "self_unapprove", "that is the account you are signed in as.")
+        target = next((u for u in await control.list_users() if u.id == user_id), None)
+        if target is not None and target.role == "admin" and values.get("role") != "user":
+            raise error(
+                409,
+                "admin_unapproved",
+                "an admin account cannot be waiting for approval. Make it a user first.",
+            )
 
     # The field names, for the log line below -- taken before the password is removed from
     # them, since "somebody changed this account's password" is the entry worth having.
@@ -127,6 +149,7 @@ async def update_user(
             name=values.get("name"),
             role=values.get("role"),
             password_hash=password_hash,
+            approved=approved,
         )
     except LastAdmin:
         raise error(
@@ -140,13 +163,17 @@ async def update_user(
 
     # After the row, never before: a revoked token with a failed write behind it would log
     # somebody out and change nothing.
-    if password_hash is not None or values.get("role") == "user":
+    if password_hash is not None or values.get("role") == "user" or approved is False:
         revoked = await control.revoke_tokens_for(user_id)
         logger.info(
             "revoked %d token(s) for %s after a %s by %s",
             revoked,
             user.email,
-            "password change" if password_hash is not None else "demotion",
+            "password change"
+            if password_hash is not None
+            else "demotion"
+            if values.get("role") == "user"
+            else "withdrawn approval",
             admin.email,
         )
     logger.info("updated account %s (%s) by %s", user.email, changed, admin.email)

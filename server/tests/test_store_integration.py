@@ -886,6 +886,7 @@ async def _an_admin(engine) -> uuid.UUID:
             name="Admin",
             password_hash=hash_password("correct-horse-battery-staple"),
             role="admin",
+            approved_at=datetime.now(UTC),
             created_at=datetime.now(UTC),
             updated_at=datetime.now(UTC),
         )
@@ -1186,6 +1187,42 @@ async def test_the_users_list_reports_live_tokens_only():
         assert row.active_tokens == 1
         assert row.last_login_at is not None
         assert (now - row.last_login_at) < timedelta(minutes=1)
+    finally:
+        await engine.dispose()
+
+
+async def test_a_pending_account_is_approved_once_and_its_tokens_stop_when_withdrawn():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        pending = await control.create_user(
+            email=f"pending-{uuid.uuid4().hex[:8]}@example.com",
+            name="Pending",
+            role="user",
+            password_hash=hash_password("correct-horse-battery-staple"),
+            approved=False,
+        )
+        assert pending is not None and pending.approved_at is None
+        credentials = await control.credentials_for(pending.email)
+        assert credentials is not None and credentials.account.approved is False
+
+        approved = await control.update_user(pending.id, approved=True)
+        assert approved is not None and approved.approved_at is not None
+        # Approving again keeps the first approval's time.
+        again = await control.update_user(pending.id, approved=True)
+        assert again is not None and again.approved_at == approved.approved_at
+
+        now = datetime.now(UTC)
+        token = f"tok-{uuid.uuid4().hex}"
+        await control.issue_token(
+            pending.id, token_hash=token, expires_at=now + timedelta(hours=1), now=now
+        )
+        assert await control.account_for_token(token) is not None
+        withdrawn = await control.update_user(pending.id, approved=False)
+        assert withdrawn is not None and withdrawn.approved_at is None
+        assert await control.account_for_token(token) is None
+        # Made the ordinary way, an account is approved as it is created.
+        assert (await _a_user(control)).approved_at is not None
     finally:
         await engine.dispose()
 

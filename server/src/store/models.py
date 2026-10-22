@@ -115,6 +115,11 @@ class User(Base):
     #: Text plus a CHECK rather than a native enum: widening this later is a one-line
     #: migration, whereas `ALTER TYPE ... ADD VALUE` cannot run inside Alembic's transaction.
     role: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'user'"))
+    #: When an admin approved the account, or NULL while it waits: a pending account cannot log
+    #: in. A self-service sign-up starts pending; an account an admin or `adduser.py` creates
+    #: is approved as it is made. No server default, on purpose: whatever forgets to set it
+    #: makes an account that cannot log in, which is the safe way round.
+    approved_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         _TS, nullable=False, server_default=func.now(), onupdate=func.now()

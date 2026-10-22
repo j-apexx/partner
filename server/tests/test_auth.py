@@ -227,11 +227,11 @@ def signup(client: TestClient, **changes):
     return client.post("/v1/auth/signup", json={**NEW_ACCOUNT, **changes})
 
 
-def test_signup_creates_a_user_and_signs_it_in():
-    """One round trip, because being asked to log in with the password you just typed is the
-    first thing a new account could get wrong."""
+def test_signup_without_approval_creates_a_user_and_signs_it_in():
+    """With approval off: one round trip, because being asked to log in with the password you
+    just typed is the first thing a new account could get wrong."""
     control = FakeControlStore()
-    with make_client(control) as client:
+    with make_client(control, signup_requires_approval=False) as client:
         body = signup(client).json()
         assert body["user"]["role"] == "user"
         assert body["user"]["email"] == "candidate@example.com"
@@ -240,7 +240,7 @@ def test_signup_creates_a_user_and_signs_it_in():
     assert me.status_code == 200
     assert me.json()["email"] == "candidate@example.com"
     # And the password really was stored, so the next launch can log in with it.
-    with make_client(control) as client:
+    with make_client(control, signup_requires_approval=False) as client:
         again = login(client, email="candidate@example.com", password=NEW_ACCOUNT["password"])
     assert again.status_code == 200
 
@@ -401,3 +401,45 @@ def test_guessing_the_current_password_is_throttled_like_a_login():
         ]
     assert codes[0] == 403
     assert 429 in codes
+
+
+# ---------------------------------------------------------------- approval
+
+
+def test_a_signup_waits_for_approval_and_gets_no_token():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        response = signup(client)
+        assert response.status_code == 201
+        body = response.json()
+        assert body["approval_required"] is True
+        assert "token" not in body
+        assert body["user"]["email"] == "candidate@example.com"
+        assert client.get("/healthz").json()["signup_approval"] is True
+
+
+def test_a_pending_account_cannot_log_in_and_is_told_why_only_with_the_right_password():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        signup(client)
+        right = login(client, email="candidate@example.com", password=NEW_ACCOUNT["password"])
+        assert right.status_code == 403
+        assert right.json()["detail"]["code"] == "pending_approval"
+        # A wrong password still reads exactly like an unknown email.
+        wrong = login(client, email="candidate@example.com", password="not-the-password")
+        assert wrong.status_code == 401
+        assert wrong.json()["detail"]["code"] == "bad_credentials"
+    assert control.tokens == {}
+
+
+def test_an_approved_signup_can_log_in():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        user_id = signup(client).json()["user"]["id"]
+        admin = bearer(client)
+        approved = client.patch(f"/v1/users/{user_id}", headers=admin, json={"approved": True})
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["approved"] is True
+        assert approved.json()["approved_at"] is not None
+        again = login(client, email="candidate@example.com", password=NEW_ACCOUNT["password"])
+        assert again.status_code == 200

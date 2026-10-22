@@ -482,6 +482,7 @@ def _row_for(account: Account, *, created_at=None, updated_at=None) -> UserRow:
         role=account.role,
         created_at=moment,
         updated_at=updated_at or moment,
+        approved_at=moment if account.approved else None,
     )
 
 
@@ -703,7 +704,7 @@ class FakeControlStore:
             return None
         for credentials in self.accounts.values():
             if credentials.account.id == user_id:
-                return credentials.account
+                return credentials.account if credentials.account.approved else None
         return None
 
     async def revoke_token(self, token_hash) -> None:
@@ -741,26 +742,33 @@ class FakeControlStore:
             for user in sorted(self.users.values(), key=lambda u: (u.created_at, u.email))
         ]
 
-    async def create_user(self, *, email, name, role, password_hash, now=None):
+    async def create_user(self, *, email, name, role, password_hash, approved=True, now=None):
         if email in self.accounts:
             return None
         now = now or datetime.now(UTC)
-        account = Account(id=uuid.uuid4(), email=email, name=name, role=role)
+        account = Account(id=uuid.uuid4(), email=email, name=name, role=role, approved=approved)
         self.accounts[email] = Credentials(account=account, password_hash=password_hash)
         self.users[account.id] = _row_for(account, created_at=now, updated_at=now)
         return self.users[account.id]
 
-    async def update_user(self, user_id, *, name=None, role=None, password_hash=None, now=None):
+    async def update_user(
+        self, user_id, *, name=None, role=None, password_hash=None, approved=None, now=None
+    ):
         user = self.users.get(user_id)
         if user is None:
             return None
         if role == "user":
             self._refuse_to_strand_the_server(user_id)
-        changes = {"updated_at": now or datetime.now(UTC)}
+        now = now or datetime.now(UTC)
+        changes = {"updated_at": now}
         if name is not None:
             changes["name"] = name
         if role is not None:
             changes["role"] = role
+        if approved is True:
+            changes["approved_at"] = user.approved_at or now
+        elif approved is False:
+            changes["approved_at"] = None
         self.users[user_id] = replace(user, **changes)
         credentials = self.accounts[user.email]
         self.accounts[user.email] = Credentials(
@@ -769,6 +777,7 @@ class FakeControlStore:
                 email=user.email,
                 name=self.users[user_id].name,
                 role=self.users[user_id].role,
+                approved=self.users[user_id].approved_at is not None,
             ),
             password_hash=password_hash or credentials.password_hash,
         )

@@ -18,6 +18,9 @@ import {
 /**
  * Accounts: who may sign in here, and who may only read the configuration over the API.
  *
+ * Sign-ups from the desktop client wait here for approval: they cannot log in until an admin
+ * presses Approve, and Reject deletes them. Accounts made with New user are approved already.
+ *
  * The page mirrors the server's refusals rather than pre-empting them. Your own row cannot be
  * deleted and the last admin cannot be demoted -- both are enforced in the database, inside the
  * transaction that would make the change, so the button is disabled *and* the 409 is displayed
@@ -27,11 +30,13 @@ import {
 export default function UsersPage() {
   const { user: me } = useAuth()
   const users = useUsers()
+  const approve = useUpdateUser()
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<User | null>(null)
   const [deleting, setDeleting] = useState<User | null>(null)
 
   const admins = (users.data ?? []).filter((user) => user.role === 'admin').length
+  const pending = (users.data ?? []).filter((user) => !user.approved).length
 
   return (
     <div className="space-y-5">
@@ -45,6 +50,13 @@ export default function UsersPage() {
       </PageHeader>
 
       <ErrorNote error={users.error} />
+      <ErrorNote error={approve.error} />
+      {pending > 0 ? (
+        <p className="rounded-md border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+          {pending === 1 ? '1 account is' : `${pending} accounts are`} waiting for approval. They
+          cannot sign in until you approve them.
+        </p>
+      ) : null}
 
       <div className="panel overflow-hidden">
         <table className="w-full border-collapse">
@@ -69,7 +81,10 @@ export default function UsersPage() {
                 </td>
                 <td className="td text-zinc-300">{user.name}</td>
                 <td className="td">
-                  <Badge tone={user.role === 'admin' ? 'good' : 'neutral'}>{user.role}</Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone={user.role === 'admin' ? 'good' : 'neutral'}>{user.role}</Badge>
+                    {user.approved ? null : <Badge tone="warn">waiting for approval</Badge>}
+                  </div>
                 </td>
                 <td className="td text-zinc-400">
                   {user.last_login_at ? (
@@ -90,6 +105,16 @@ export default function UsersPage() {
                 </td>
                 <td className="td text-right">
                   <div className="flex justify-end gap-3">
+                    {user.approved ? null : (
+                      <button
+                        type="button"
+                        className="btn-link text-emerald-300 hover:text-emerald-200"
+                        disabled={approve.isPending}
+                        onClick={() => approve.mutate({ id: user.id, body: { approved: true } })}
+                      >
+                        Approve
+                      </button>
+                    )}
                     <button type="button" className="btn-link" onClick={() => setEditing(user)}>
                       Edit
                     </button>
@@ -104,7 +129,7 @@ export default function UsersPage() {
                           : undefined
                       }
                     >
-                      Delete
+                      {user.approved ? 'Delete' : 'Reject'}
                     </button>
                   </div>
                 </td>
@@ -229,12 +254,16 @@ function EditDialog({
   const [name, setName] = useState(user.name)
   const [role, setRole] = useState(user.role)
   const [password, setPassword] = useState('')
+  const [approved, setApproved] = useState(user.approved)
 
   // Only what changed, which is what PATCH means here: anything not named is left alone.
   const body: UpdateUser = {}
   if (name !== user.name) body.name = name
   if (role !== user.role) body.role = role
   if (password) body.password = password
+  if (approved !== user.approved) body.approved = approved
+  // An admin is always approved; the server refuses otherwise, and approves on promotion.
+  const approvalLocked = isSelf || role === 'admin'
   const nothingToDo = Object.keys(body).length === 0
   const willSignOut = isSelf && (password !== '' || role === 'user')
 
@@ -271,6 +300,24 @@ function EditDialog({
           >
             <option value="user">user</option>
             <option value="admin">admin</option>
+          </select>
+        </Field>
+        <Field
+          label="Access"
+          hint={
+            approvalLocked
+              ? 'An admin account is always approved.'
+              : 'A waiting account cannot sign in. Putting an approved one back to waiting signs it out.'
+          }
+        >
+          <select
+            className="input"
+            value={approvalLocked ? 'approved' : approved ? 'approved' : 'waiting'}
+            disabled={approvalLocked}
+            onChange={(event) => setApproved(event.target.value === 'approved')}
+          >
+            <option value="approved">approved — can sign in</option>
+            <option value="waiting">waiting for approval</option>
           </select>
         </Field>
         <Field
@@ -314,6 +361,23 @@ function EditDialog({
 
 function DeleteDialog({ user, onClose }: { user: User; onClose: () => void }) {
   const remove = useDeleteUser()
+  if (!user.approved) {
+    return (
+      <Confirm
+        title="Reject sign-up"
+        confirmLabel="Reject and delete"
+        pending={remove.isPending}
+        error={remove.error}
+        onConfirm={() => remove.mutate(user.id, { onSuccess: onClose })}
+        onClose={onClose}
+      >
+        <p>
+          <span className="font-mono">{user.email}</span> will be deleted. They can sign up
+          again, and will wait for approval again.
+        </p>
+      </Confirm>
+    )
+  }
   return (
     <Confirm
       title="Delete account"

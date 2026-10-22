@@ -29,6 +29,9 @@ export interface User extends Account {
   /** Most recent login that still has a live token, or null if nobody is signed in. */
   last_login_at: string | null
   active_tokens: number
+  /** False for a sign-up waiting for an admin; it cannot log in until approved. */
+  approved: boolean
+  approved_at: string | null
 }
 
 export interface UserList {
@@ -46,6 +49,8 @@ export interface UpdateUser {
   name?: string
   role?: 'admin' | 'user'
   password?: string
+  /** Approve a waiting sign-up, or put an account back to waiting (which signs it out). */
+  approved?: boolean
 }
 
 /** `routes/sessions.py:session_json`. A "session" is a meeting, across every reconnect. */

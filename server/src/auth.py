@@ -193,6 +193,15 @@ async def login(
 
     if throttle is not None:
         throttle.clear(key)
+    if not credentials.account.approved:
+        # After the password, never before: only someone who knows it learns that the account
+        # exists and is waiting. Not 401 either -- the credentials are right.
+        raise error(
+            403,
+            "pending_approval",
+            "your account is waiting for an administrator to approve it. You can sign in once "
+            "they have.",
+        )
     if upgraded is not None:
         # Best effort: a failure here costs an upgrade, not a login.
         with contextlib.suppress(Exception):

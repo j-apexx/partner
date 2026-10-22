@@ -21,6 +21,7 @@ import type {
   SessionDetail,
   SessionConfig,
   SessionsPage,
+  SignUpResult,
   StartSessionOptions,
   TranscriptPage,
 } from '@shared/types'
@@ -107,16 +108,30 @@ function register(): void {
     ),
   )
 
-  handle('ms:auth:signUp', async (email: string, name: string, password: string, remember: boolean) =>
-    accountOf(
-      await api('/v1/auth/signup', {
+  handle(
+    'ms:auth:signUp',
+    async (email: string, name: string, password: string, remember: boolean): Promise<SignUpResult> => {
+      const response = await api<{
+        token?: string
+        expires_at?: string
+        user: Account
+        approval_required?: boolean
+      }>('/v1/auth/signup', {
         method: 'POST',
         body: { email, name, password },
         token: null,
         anonymous: true,
-      }),
-      remember === true,
-    ),
+      })
+      // Waiting for an admin: no token came back, so there is nothing to sign in with yet.
+      if (response.approval_required || !response.token || !response.expires_at) {
+        return { user: response.user, approvalRequired: true }
+      }
+      const user = accountOf(
+        { token: response.token, expires_at: response.expires_at, user: response.user },
+        remember === true,
+      )
+      return { user, approvalRequired: false }
+    },
   )
 
   handle('ms:auth:signOut', async () => {

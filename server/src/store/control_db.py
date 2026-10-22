@@ -215,7 +215,13 @@ class PostgresControlStore:
             user = await session.scalar(
                 select(User)
                 .join(AuthToken, AuthToken.user_id == User.id)
-                .where(AuthToken.token_hash == token_hash, AuthToken.expires_at > now)
+                .where(
+                    AuthToken.token_hash == token_hash,
+                    AuthToken.expires_at > now,
+                    # A pending account is never issued a token; this keeps one that was put
+                    # back to waiting from using a token it had.
+                    User.approved_at.is_not(None),
+                )
             )
             if user is None:
                 return None
@@ -257,6 +263,7 @@ class PostgresControlStore:
         name: str,
         role: str,
         password_hash: str,
+        approved: bool = True,
         now: datetime | None = None,
     ) -> UserRow | None:
         now = now or datetime.now(UTC)
@@ -267,6 +274,7 @@ class PostgresControlStore:
                 name=name,
                 password_hash=password_hash,
                 role=role,
+                approved_at=now if approved else None,
                 created_at=now,
                 updated_at=now,
             )
@@ -290,10 +298,16 @@ class PostgresControlStore:
         name: str | None = None,
         role: str | None = None,
         password_hash: str | None = None,
+        approved: bool | None = None,
         now: datetime | None = None,
     ) -> UserRow | None:
         now = now or datetime.now(UTC)
         values: dict[str, object] = {"updated_at": now}
+        if approved is True:
+            # The first approval is the one worth keeping: approving twice is not news.
+            values["approved_at"] = func.coalesce(User.approved_at, now)
+        elif approved is False:
+            values["approved_at"] = None
         if name is not None:
             values["name"] = name
         if role is not None:
@@ -595,6 +609,7 @@ def _user_row(user: User, last_login_at: datetime | None, active_tokens: int | N
         updated_at=user.updated_at,
         last_login_at=last_login_at,
         active_tokens=int(active_tokens or 0),
+        approved_at=user.approved_at,
     )
 
 
@@ -706,4 +721,10 @@ def _stored(config: LlmConfig, email: str | None) -> StoredLlmConfig:
 
 
 def _account(user: User) -> Account:
-    return Account(id=user.id, email=user.email, name=user.name, role=user.role)
+    return Account(
+        id=user.id,
+        email=user.email,
+        name=user.name,
+        role=user.role,
+        approved=user.approved_at is not None,
+    )

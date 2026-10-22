@@ -943,6 +943,10 @@ class Settings(BaseSettings):
     #: client hides the tab -- it reads this off `/healthz` rather than discovering it by being
     #: refused.
     signup_enabled: bool = True
+    #: Whether an account made by signing up waits for an admin to approve it before it can log
+    #: in (the dashboard's Users page). On by default: with it, an open sign-up page lets anyone
+    #: ask for an account rather than have one. Accounts an admin creates are approved anyway.
+    signup_requires_approval: bool = True
 
     #: Where the built dashboard lives -- `dashboard/dist` after `npm run build`. Unset means
     #: this process serves the API only, which is also what a development setup wants: Vite
