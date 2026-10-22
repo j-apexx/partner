@@ -99,6 +99,8 @@ export function Session() {
   // Whether this window and the caption window are kept out of the meeting's screen share.
   // Remembered across sessions; read from the settings on open.
   const [hiddenFromSharing, setHiddenFromSharing] = useState(false)
+  // The same, for the hotkey's listener, which is registered once.
+  const hiddenRef = useRef(false)
   // The answers' text size; see FONT_KEY.
   const [fontSize, setFontSize] = useState(storedFontSize)
   // A question typed at the bottom of the window, sent in place of "What should I say?".
@@ -115,12 +117,19 @@ export function Session() {
   const scroller = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    void window.ms.settings.get().then((settings) => setHiddenFromSharing(settings.hideFromSharing))
+    void window.ms.settings.get().then((settings) => {
+      hiddenRef.current = settings.hideFromSharing
+      setHiddenFromSharing(settings.hideFromSharing)
+    })
   }, [])
 
-  const toggleHiddenFromSharing = () => {
-    void window.ms.window.setHiddenFromSharing(!hiddenFromSharing).then(setHiddenFromSharing)
-  }
+  const toggleHiddenFromSharing = useCallback(() => {
+    hiddenRef.current = !hiddenRef.current
+    void window.ms.window.setHiddenFromSharing(hiddenRef.current).then((hidden) => {
+      hiddenRef.current = hidden
+      setHiddenFromSharing(hidden)
+    })
+  }, [])
 
   useLayoutEffect(() => {
     window.ms.window.setCollapsed(collapsed)
@@ -317,6 +326,9 @@ export function Session() {
         case 'collapse':
           setCollapsed((previous) => !previous)
           break
+        case 'hideFromSharing':
+          toggleHiddenFromSharing()
+          break
       }
     })
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
@@ -337,7 +349,7 @@ export function Session() {
       offShortcut()
       window.removeEventListener('keydown', onKey)
     }
-  }, [ask, captureShot, resize])
+  }, [ask, captureShot, resize, toggleHiddenFromSharing])
 
   const end = async () => {
     await capture.current?.stop()
@@ -449,11 +461,12 @@ export function Session() {
             <path d="M7 6.4a1.7 1.7 0 1 0 0 3.2M11.5 6.4a1.7 1.7 0 1 0 0 3.2" />
           </IconButton>
           <IconButton
-            label={
+            label={withKey(
               hiddenFromSharing
                 ? 'Session and caption windows hidden from screen sharing and the taskbar. Click to show them'
-                : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them'
-            }
+                : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them',
+              'hideFromSharing',
+            )}
             pressed={hiddenFromSharing}
             onClick={toggleHiddenFromSharing}
           >

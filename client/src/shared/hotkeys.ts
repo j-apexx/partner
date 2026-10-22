@@ -17,6 +17,7 @@ export type HotkeyAction =
   | 'fontSmaller'
   | 'captions'
   | 'collapse'
+  | 'hideFromSharing'
 
 export type Hotkeys = Record<HotkeyAction, string>
 
@@ -44,6 +45,11 @@ export const HOTKEY_ACTIONS: readonly HotkeyInfo[] = [
   { action: 'fontSmaller', label: 'Smaller text', description: "Make the answers' text one size smaller." },
   { action: 'captions', label: 'Live captions', description: 'Open or close the live caption window.' },
   { action: 'collapse', label: 'Minimize the session window', description: 'Shrink the session window to its header, or open it back up.' },
+  {
+    action: 'hideFromSharing',
+    label: 'Hide from screen sharing',
+    description: 'Keep the session and caption windows out of screen shares and recordings, or show them again.',
+  },
 ]
 
 export const DEFAULT_HOTKEYS: Hotkeys = {
@@ -55,6 +61,7 @@ export const DEFAULT_HOTKEYS: Hotkeys = {
   fontSmaller: 'Control+Alt+-',
   captions: 'Control+Alt+C',
   collapse: 'Control+Alt+M',
+  hideFromSharing: 'Control+Alt+H',
 }
 
 /** Every action, with any missing from `stored` filled in from the defaults. */
