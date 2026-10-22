@@ -117,11 +117,16 @@ async function asError(response: Response): Promise<ApiError> {
   )
 }
 
-/** `http://host:8000` -> `ws://host:8000/v1/stream`, which is the only URL the renderer gets. */
-export function streamUrlFor(url: string = origin): string {
+/** `http://host:8000` -> `ws://host:8000/v1/stream`, one of the two URLs the renderer gets. */
+export function streamUrlFor(url: string = origin, path = '/v1/stream'): string {
   const parsed = new URL(url)
   parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
-  parsed.pathname = '/v1/stream'
+  parsed.pathname = path
   parsed.search = ''
   return parsed.toString()
+}
+
+/** `ws://host:8000/v1/join`, where a guest joins a shared session. */
+export function joinUrlFor(url: string = origin): string {
+  return streamUrlFor(url, '/v1/join')
 }

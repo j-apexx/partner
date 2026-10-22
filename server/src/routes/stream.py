@@ -18,8 +18,9 @@ from meeting_protocol import (
     ProtocolError,
     decode_audio_frame,
 )
+from rooms import Room
 from session import Session
-from store.control import ProfileSnapshot
+from store.control import Account, ProfileSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +78,8 @@ async def stream(ws: WebSocket) -> None:
     # Who this meeting belongs to, if the client said. Resolved before the model wait below, so
     # a client with a dead token is told now rather than after a 480 MB download.
     try:
-        user_id = await _account_id(state, hello.get("token"))
-    except _BadToken:
+        account = await account_for(state, hello.get("token"))
+    except BadToken:
         await _close_with_error(
             ws,
             "bad_token",
@@ -87,6 +88,7 @@ async def stream(ws: WebSocket) -> None:
             status=1008,
         )
         return
+    user_id = account.id if account is not None else None
     profile = await _profile_for(state, user_id, hello.get("profile_id"))
 
     # Wait for the model rather than failing: the first run of a fresh install downloads
@@ -141,10 +143,22 @@ async def stream(ws: WebSocket) -> None:
         recorder=recorder,
     )
     await session.start()
+    # A session other clients can join by its id (see `rooms.py`): only when the client asks
+    # for it, since only a client that can do a guest's actions should be offered them, and
+    # only for an account, since a guest has to know whose session it is joining.
+    room: Room | None = None
+    if hello.get("share") is True and account is not None:
+        room = state.rooms.host(
+            session_id,
+            owner_id=account.id,
+            host_name=account.name or account.email,
+            host_key=session,
+            send=session.deliver,
+        )
     # Loading this meeting's existing turns, if it has any. Off the critical path: a reconnect
     # must not wait for it, and the first ask is bounded separately.
     prime = asyncio.create_task(recorder.prime(), name=f"prime-{session_id[:8]}")
-    writer = asyncio.create_task(_writer(ws, session), name=f"writer-{session_id[:8]}")
+    writer = asyncio.create_task(_writer(ws, session, room), name=f"writer-{session_id[:8]}")
 
     await ws.send_json(
         {
@@ -178,8 +192,12 @@ async def stream(ws: WebSocket) -> None:
             # kept nothing" and "the server kept it and will use it" look identical, and
             # guessing wrong in either direction fails an interview rather than a request.
             "transcript_owner": "server" if recorder.owns_transcript else "client",
+            # Whether other clients can join this session by its id. Absent when it cannot.
+            **({"share": True} if room is not None else {}),
         }
     )
+    if room is not None:
+        room.host_ready(session)
     logger.info(
         "session %s started (sources=%s, client=%s, account=%s)",
         session_id,
@@ -190,7 +208,7 @@ async def stream(ws: WebSocket) -> None:
 
     close_reason = "disconnected"
     try:
-        close_reason = await _receive_loop(ws, session)
+        close_reason = await _receive_loop(ws, session, room)
     except _DISCONNECTS:
         logger.info("session %s disconnected", session_id)
     except Exception:
@@ -211,6 +229,10 @@ async def stream(ws: WebSocket) -> None:
         writer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await writer
+        # After the writer, so the meeting's last finals have reached the guests too. A goodbye
+        # ends the shared session; anything else waits for the host to reconnect.
+        if room is not None:
+            room.detach(session, said_bye=close_reason == "bye")
         # Starlette does not close the socket when the handler returns, so say goodbye
         # explicitly; otherwise a client that keeps reading waits forever.
         with contextlib.suppress(Exception):
@@ -218,11 +240,11 @@ async def stream(ws: WebSocket) -> None:
         logger.info("session %s closed", session_id)
 
 
-class _BadToken(Exception):
+class BadToken(Exception):
     """The hello carried a token this server does not recognise."""
 
 
-async def _account_id(state, token: object) -> uuid.UUID | None:
+async def account_for(state, token: object) -> Account | None:
     """Whose meeting this is, from the hello's optional token.
 
     ``None`` for a stream that sent no token -- the anonymous case, which is every ``client_cli``
@@ -246,7 +268,7 @@ async def _account_id(state, token: object) -> uuid.UUID | None:
     if not isinstance(token, str) or not token.strip():
         # Present and unusable is a client bug, not a server condition, and it is the one shape
         # of this that is worth reporting rather than ignoring.
-        raise _BadToken
+        raise BadToken
     control = state.control
     if not control.available:
         logger.warning(
@@ -261,8 +283,8 @@ async def _account_id(state, token: object) -> uuid.UUID | None:
         logger.exception("could not resolve the token on a stream hello; continuing anonymously")
         return None
     if account is None:
-        raise _BadToken
-    return account.id
+        raise BadToken
+    return account
 
 
 async def _profile_for(state, user_id: uuid.UUID | None, raw: object) -> ProfileSnapshot | None:
@@ -294,7 +316,7 @@ async def _profile_for(state, user_id: uuid.UUID | None, raw: object) -> Profile
     return ProfileSnapshot(id=row.id, title=row.title, content=row.content)
 
 
-async def _receive_loop(ws: WebSocket, session: Session) -> str:
+async def _receive_loop(ws: WebSocket, session: Session, room: Room | None = None) -> str:
     """Read frames until the client goes away, and say how it went.
 
     Uses the raw ASGI message rather than ``receive_bytes``/``receive_json``: those assume
@@ -326,11 +348,13 @@ async def _receive_loop(ws: WebSocket, session: Session) -> str:
         text = message.get("text")
         if text is None:
             continue
-        if not await _handle_control(ws, session, text):
+        if not await _handle_control(ws, session, text, room):
             return "bye"
 
 
-async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
+async def _handle_control(
+    ws: WebSocket, session: Session, text: str, room: Room | None = None
+) -> bool:
     """Returns False when the client said goodbye."""
     try:
         msg = json.loads(text)
@@ -359,11 +383,18 @@ async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
             # Sync, and it only spawns a task: a 12 KB ask must not stall the audio receive
             # loop. Validation lives in on_ask, which is the single place that guarantees
             # every ask ends with an answer_end.
+            if room is not None:
+                # First, so the guests have the answer open before its first delta.
+                room.on_host_ask(session, msg)
             session.on_ask(msg)
         case "screen":
             # The screenshot for an ask that said one was coming. Sync, like the ask: it only
             # hands the image to the task already waiting for it.
             session.on_screen(msg)
+        case "share_state":
+            # The host's text size and capture queue, shown to its guests as they are.
+            if room is not None:
+                room.on_host_state(session, msg.get("state"))
         case "hello":
             # Re-hello on a live socket: still nothing to do, but no longer a pure no-op
             # decision. The session_id now selects which meeting's transcript this connection
@@ -385,10 +416,14 @@ async def _handle_control(ws: WebSocket, session: Session, text: str) -> bool:
     return True
 
 
-async def _writer(ws: WebSocket, session: Session) -> None:
+async def _writer(ws: WebSocket, session: Session, room: Room | None = None) -> None:
     """The only coroutine allowed to send on this socket."""
     while True:
         message = await session.out.get()
+        if room is not None:
+            # A copy for the guests, of the parts they see. Before the send, so a slow host
+            # does not hold them up.
+            room.from_host(session, message)
         try:
             await ws.send_json(message)
         except _DISCONNECTS:

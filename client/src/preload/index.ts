@@ -63,6 +63,8 @@ const bridge = {
   health: () => invoke<Health>('ms:health'),
   /** The fixed API origin, for display. */
   serverUrl: () => invoke<string>('ms:serverUrl'),
+  /** Put text on the clipboard, focused or not. */
+  copy: (text: string) => invoke<void>('ms:clipboard:write', text),
 
   /** For the renderer-drawn title bar: every window is frameless. */
   window: {
@@ -131,6 +133,11 @@ const bridge = {
 
   session: {
     start: (options: StartSessionOptions) => invoke<void>('ms:session:start', options),
+    /**
+     * Join somebody else's session by its id: see what they see, and have their window do what
+     * you press. `unknown_session` when there is no live one with that id.
+     */
+    join: (sessionId: string) => invoke<void>('ms:session:join', sessionId),
     end: () => invoke<void>('ms:session:end'),
     config: () => invoke<SessionConfig>('ms:session:config'),
     /** The `session_id` of the session that just ended, once, so the main window can wait for it. */

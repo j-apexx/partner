@@ -849,6 +849,11 @@ class Session:
         except asyncio.QueueFull:
             logger.warning("session %s: outbound queue full, dropping message", self.session_id)
 
+    def deliver(self, message: dict) -> None:
+        """Send this client something from outside the session: a shared session's guests and
+        their actions (see ``rooms.py``). Dropped when the queue is full, like a caption."""
+        self._send(message)
+
     async def _send_async(self, message: dict) -> None:
         """Send with backpressure instead of dropping.
 

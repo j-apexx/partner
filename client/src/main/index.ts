@@ -9,7 +9,7 @@
 import { readFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 
-import { BrowserWindow, app, desktopCapturer, dialog, globalShortcut, ipcMain, session } from 'electron'
+import { BrowserWindow, app, clipboard, desktopCapturer, dialog, globalShortcut, ipcMain, session } from 'electron'
 
 import type {
   Account,
@@ -18,6 +18,7 @@ import type {
   Health,
   Profile,
   ProfileInput,
+  RoomInfo,
   SessionDetail,
   SessionConfig,
   SessionsPage,
@@ -26,8 +27,9 @@ import type {
   TranscriptPage,
 } from '@shared/types'
 import { HOTKEY_ACTIONS, type HotkeyAction, type Hotkeys } from '@shared/hotkeys'
+import { looksLikeSessionId, normaliseSessionId } from '@shared/share'
 
-import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
+import { ApiError, api, getOrigin, joinUrlFor, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
 import * as captions from './captions'
 import { captureScreen } from './screenshot'
@@ -46,8 +48,17 @@ import {
   toSession,
 } from './windows'
 
-/** What `startSession` minted, or null between sessions. */
-let current: { sessionId: string; systemPrompt: string; profileId: string | null } | null = null
+/**
+ * What `startSession` minted, or what `joinSession` joined, or null between sessions. A guest's
+ * session id is somebody else's, and it has no prompt or profile of its own.
+ */
+let current: {
+  role: 'host' | 'guest'
+  sessionId: string
+  systemPrompt: string
+  profileId: string | null
+  hostName: string | null
+} | null = null
 /**
  * The session that has just ended, for the main window it hands over to. The server takes a few
  * seconds after that to finish it -- the last audio transcribed, the transcript saved, the end
@@ -175,6 +186,10 @@ function register(): void {
 
   handle('ms:serverUrl', () => getOrigin())
 
+  // The session id, for the host to hand to whoever is joining. Done here rather than with the
+  // web clipboard API, which refuses a window that is not focused -- and the overlay often is not.
+  handle('ms:clipboard:write', (text: string) => clipboard.writeText(String(text ?? '')))
+
   // The title bar is drawn by the renderer (both windows are frameless), so its buttons land here.
   const sender = (event: Electron.IpcMainEvent) => BrowserWindow.fromWebContents(event.sender)
   ipcMain.on('ms:window:minimize', (event) => sender(event)?.minimize())
@@ -257,17 +272,34 @@ function register(): void {
     // Minted once per session and re-sent on every reconnect, which is what lets the server
     // treat a dropped socket as the same meeting and keep the transcript behind it.
     current = {
+      role: 'host',
       sessionId: randomUUID(),
       systemPrompt: options.systemPrompt,
       profileId: options.profileId,
+      hostName: null,
     }
     captions.clear()
     toSession()
     registerHotkeys(settings.hotkeys)
   })
 
+  // Join somebody else's session by the id their window copies. Looked up first, so a mistyped
+  // or finished one is said on the dashboard rather than in an overlay opened for nothing.
+  handle('ms:session:join', async (raw: string) => {
+    const sessionId = normaliseSessionId(String(raw ?? ''))
+    if (!looksLikeSessionId(sessionId)) {
+      throw new ApiError(400, 'bad_session_id', 'that is not a session id: paste the one the host copied')
+    }
+    const room = await api<RoomInfo>(`/v1/rooms/${encodeURIComponent(sessionId)}`)
+    current = { role: 'guest', sessionId, systemPrompt: '', profileId: null, hostName: room.host.name }
+    captions.clear()
+    toSession()
+    registerHotkeys(store.settings().hotkeys)
+  })
+
   handle('ms:session:end', () => {
-    justEnded = current?.sessionId ?? null
+    // A guest's session is not in this account's list, so there is nothing to wait for.
+    justEnded = current?.role === 'host' ? current.sessionId : null
     current = null
     globalShortcut.unregisterAll()
     toMain()
@@ -284,9 +316,18 @@ function register(): void {
     const signedIn = store.session()
     // A window reloaded mid-session still gets a usable config: the session id is the one thing
     // that must not be re-minted, so an absent `current` is a new session rather than a crash.
-    current ??= { sessionId: randomUUID(), systemPrompt: store.starterPrompt(), profileId: null }
+    current ??= {
+      role: 'host',
+      sessionId: randomUUID(),
+      systemPrompt: store.starterPrompt(),
+      profileId: null,
+      hostName: null,
+    }
     return {
+      role: current.role,
       streamUrl: streamUrlFor(),
+      joinUrl: joinUrlFor(),
+      hostName: current.hostName,
       token: signedIn?.token ?? null,
       sessionId: current.sessionId,
       systemPrompt: current.systemPrompt,

@@ -41,6 +41,11 @@ class Hello(TypedDict):
     #: a copy of. Ignored without a ``token``, and ignored -- not refused -- when the account
     #: has no such profile: it labels the record, it does not gate the interview.
     profile_id: NotRequired[str]
+    #: Let other signed-in clients join this session by its ``session_id`` (``/v1/join``):
+    #: they see its captions and answers, and their asks and display actions are handed to
+    #: this client to do (``GuestAction``). Only for a client that can do them, and only with
+    #: a ``token``. ``Ready.share`` says whether it took.
+    share: NotRequired[bool]
 
 
 class Flush(TypedDict):
@@ -96,6 +101,22 @@ class Ask(TypedDict):
     question: NotRequired[str]
     screen: NotRequired[bool]
     screen_count: NotRequired[int]
+    #: On a shared session, the id of the guest this ask was made for (``GuestAction.guest``),
+    #: so its guests can see who asked. The answer itself is the host's like any other.
+    asked_by: NotRequired[str]
+
+
+class ShareState(TypedDict):
+    """A shared session's host display state, shown to its guests: the answers' text size and
+    how many screenshots are waiting in the capture queue. Sent whenever either changes."""
+
+    type: Literal["share_state"]
+    state: HostState
+
+
+class HostState(TypedDict, total=False):
+    font_size: int
+    captures: int
 
 
 class Screen(TypedDict):
@@ -173,6 +194,9 @@ class Ready(TypedDict):
     #: refused; keep sending it to one that has its own and nothing breaks, which is why this
     #: is safe to ignore entirely.
     transcript_owner: NotRequired[Literal["server", "client"]]
+    #: True when other clients can join this session by its id (``Hello.share``). Absent when
+    #: they cannot: the hello did not ask, or had no account.
+    share: NotRequired[bool]
 
 
 class Transcript(TypedDict):
@@ -302,7 +326,150 @@ class Error(TypedDict):
     message: str
 
 
-ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | Bye
+class GuestInfo(TypedDict):
+    id: str
+    name: str
+
+
+class Guests(TypedDict):
+    """To a shared session's host: who has joined, sent whenever that changes."""
+
+    type: Literal["guests"]
+    guests: list[GuestInfo]
+
+
+#: What a guest can have its host do: ask, answer from the screen, capture the screen, clear
+#: the captures, and make the answers' text larger or smaller.
+GuestActionName = Literal[
+    "ask", "ask_screen", "capture", "clear_captures", "font_larger", "font_smaller"
+]
+
+
+class GuestAction(TypedDict):
+    """To a shared session's host: a guest pressed something. Do it as if it were pressed here.
+
+    An ``ask`` or ``ask_screen`` carries what the guest typed as ``question``; send it with the
+    ask, with ``asked_by`` set to the guest's id.
+    """
+
+    type: Literal["guest_action"]
+    action: GuestActionName
+    guest: GuestInfo
+    question: NotRequired[str]
+
+
+ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | ShareState | Bye
 ServerMessage = (
-    Loading | Ready | Transcript | AnswerStart | AnswerDelta | AnswerEnd | Warning_ | Error
+    Loading
+    | Ready
+    | Transcript
+    | AnswerStart
+    | AnswerDelta
+    | AnswerEnd
+    | Guests
+    | GuestAction
+    | Warning_
+    | Error
+)
+
+
+# ---------------------------------------------------------------- a guest, on /v1/join
+#
+# A guest sends no audio, so its socket is JSON only. It sees a copy of what the host's client
+# sees -- filtered as that client filters it -- and has the host do what it presses.
+
+
+class Join(TypedDict):
+    """A guest's first frame: which session, and who is joining. Both are required."""
+
+    type: Literal["join"]
+    session_id: str
+    token: str
+    client: NotRequired[str]
+
+
+class Action(TypedDict):
+    """A guest pressed something; the host does it (see ``GuestAction``)."""
+
+    type: Literal["action"]
+    action: GuestActionName
+    question: NotRequired[str]
+
+
+class SharedAnswer(TypedDict):
+    """One answer as a guest is shown it, so far."""
+
+    ask_id: str
+    #: Wall clock of the ask, in epoch milliseconds.
+    at: int
+    screen: bool
+    question: NotRequired[str]
+    asked_by: NotRequired[GuestInfo]
+    #: Its text, one block per stage in the order they arrived.
+    blocks: list[dict]
+    status: Literal["thinking", "streaming", "done"]
+    reason: NotRequired[str]
+    quick_only: NotRequired[bool]
+
+
+class Joined(TypedDict):
+    """A guest's first message: the session so far. Live messages follow it.
+
+    ``finals`` carry ``n``, which counts the session's finals, so a guest that rejoins after a
+    dropped socket adds only the ones it does not have. ``answers`` are newest first.
+    """
+
+    type: Literal["joined"]
+    session_id: str
+    you: GuestInfo
+    host: dict
+    state: HostState
+    finals: list[Transcript]
+    partials: list[Transcript]
+    answers: list[SharedAnswer]
+
+
+class AnswerOpen(TypedDict):
+    """To a guest: the host asked. The answer's deltas and its end follow, as the host gets them."""
+
+    type: Literal["answer_open"]
+    ask_id: str
+    at: int
+    screen: bool
+    question: NotRequired[str]
+    asked_by: NotRequired[GuestInfo]
+
+
+class HostStatus(TypedDict):
+    """To a guest: the host's socket dropped, or came back. A guest's actions wait for it."""
+
+    type: Literal["host"]
+    online: bool
+
+
+class HostStateMessage(TypedDict):
+    type: Literal["host_state"]
+    state: HostState
+
+
+class SessionEnded(TypedDict):
+    """To a guest: the session is over -- the host ended it (``ended``), never came back
+    (``host_gone``), or the server is stopping. The socket closes after it."""
+
+    type: Literal["session_ended"]
+    reason: str
+
+
+GuestClientMessage = Join | Action | Bye
+GuestServerMessage = (
+    Joined
+    | Transcript
+    | AnswerOpen
+    | AnswerDelta
+    | AnswerEnd
+    | HostStatus
+    | HostStateMessage
+    | SessionEnded
+    | Warning_
+    | Error
 )

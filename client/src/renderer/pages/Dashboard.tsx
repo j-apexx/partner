@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 
+import { looksLikeSessionId } from '@shared/share'
 import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
 
 import { Banner, Button, Card, RowDelete, Spinner, TitleBar, messageOf } from '../ui'
@@ -341,6 +342,8 @@ export function Dashboard({
                 <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
               )}
             </div>
+
+            <JoinSession />
           </section>
         </div>
       )}
@@ -463,6 +466,63 @@ function SessionList({
         </div>
       ) : null}
     </>
+  )
+}
+
+/**
+ * Join somebody else's session by the id their session window copies: see their captions and
+ * answers, and ask from yours. Opens the session window in place of this one, like Start does.
+ */
+function JoinSession() {
+  const [id, setId] = useState('')
+  const [joining, setJoining] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const join = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!looksLikeSessionId(id)) {
+      setError('That is not a session ID: paste the one the host copied from their session window.')
+      return
+    }
+    setJoining(true)
+    setError(null)
+    try {
+      await window.ms.session.join(id)
+      // No navigation here either: the main process opens the session window and closes this one.
+    } catch (cause) {
+      setError(messageOf(cause) || 'The server could not be reached.')
+      setJoining(false)
+    }
+  }
+
+  return (
+    <form onSubmit={(event) => void join(event)} className="border-t border-white/[0.06] pt-4">
+      <p className="text-xs font-medium text-zinc-400">Join a session</p>
+      <p className="mb-2 mt-0.5 text-xs text-zinc-500">
+        Paste the session ID someone copied from their session window to see it and ask from it.
+      </p>
+      <div className="flex gap-2">
+        <input
+          value={id}
+          onChange={(event) => {
+            setId(event.target.value)
+            setError(null)
+          }}
+          placeholder="Session ID"
+          aria-label="Session ID"
+          spellCheck={false}
+          className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 font-mono text-xs text-zinc-100 placeholder:font-sans placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
+        />
+        <Button type="submit" disabled={joining || !id.trim()}>
+          {joining ? 'Joining…' : 'Join'}
+        </Button>
+      </div>
+      {error ? (
+        <div className="mt-2">
+          <Banner kind="error">{error}</Banner>
+        </div>
+      ) : null}
+    </form>
   )
 }
 

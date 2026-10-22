@@ -24,17 +24,27 @@
  * Each answer is laid out as the CLI lays it out: the pre-answer labelled and dimmer, the answer
  * proper labelled below it, and a closing note when there is something to say -- a truncation,
  * a failure, or "that's the whole answer" when the bridge turned out to be enough.
+ *
+ * **Shared sessions.** A signed-in host's session can be joined by its id, which the link button
+ * copies; while anyone is joined, a people icon in the header counts them. The same window is
+ * the guest's, opened by joining from the dashboard: it streams no audio, shows the host's
+ * captions and answers as they are written, and hands what is pressed -- ask, answer from the
+ * screen, capture, clear, larger and smaller text -- to the host's window to do, as if pressed
+ * there. The caption window, collapsing and hiding from screen sharing stay the guest's own. See
+ * `shared/share.ts`.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
 import { formatAccelerator, type HotkeyAction, type Hotkeys } from '@shared/hotkeys'
-import { MAX_SCREEN_IMAGES } from '@shared/protocol'
+import { MAX_SCREEN_IMAGES, type GuestAction, type GuestInfo, type HostState } from '@shared/protocol'
+import { answerFromShared, askerName, unseenFinals } from '@shared/share'
 import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
 import { StreamSession, type ConnectionState } from '../stream/client'
+import { GuestSession } from '../stream/guest'
 import { Markdown } from '../Markdown'
 import { Banner, Button, Dot, Spinner, messageOf, platform } from '../ui'
 
@@ -71,8 +81,29 @@ interface Notice {
   text: string
 }
 
+/** What a guest's window shows when the session is over, or it could not join. */
+const ENDED_DEFAULT = 'This session can no longer be joined.'
+
 export function Session() {
   const [status, setStatus] = useState('connecting to the server')
+  // Host or guest, once the config is read. Refs for the listeners registered once.
+  const [role, setRole] = useState<'host' | 'guest' | null>(null)
+  const roleRef = useRef<'host' | 'guest' | null>(null)
+  // The host's: this session's id, whether it can be joined, and who has.
+  const [sessionId, setSessionId] = useState('')
+  const [shareable, setShareable] = useState(false)
+  const [guests, setGuests] = useState<GuestInfo[]>([])
+  // The guest's: whose session, whether they are connected, what their capture queue holds, and
+  // why the session is over once it is.
+  const [hostName, setHostName] = useState<string | null>(null)
+  const hostNameRef = useRef<string | null>(null)
+  const [hostOnline, setHostOnline] = useState(true)
+  const [hostCaptures, setHostCaptures] = useState(0)
+  const [ended, setEnded] = useState<string | null>(null)
+  /** This guest's id, to tell its own asks from the others'. */
+  const me = useRef<string | null>(null)
+  /** The highest final number a guest has put in the caption window, so a rejoin adds only new ones. */
+  const finalsSeen = useRef(0)
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [answers, setAnswers] = useState<Answer[]>([])
   const [notices, setNotices] = useState<Notice[]>([])
@@ -103,6 +134,8 @@ export function Session() {
   const hiddenRef = useRef(false)
   // The answers' text size; see FONT_KEY.
   const [fontSize, setFontSize] = useState(storedFontSize)
+  // The same, for the shared state sent when the socket opens.
+  const fontSizeRef = useRef(fontSize)
   // A question typed at the bottom of the window, sent in place of "What should I say?".
   const [draft, setDraft] = useState('')
   // The same text, for the ask key's listener, which is registered once and would otherwise
@@ -110,6 +143,10 @@ export function Session() {
   const draftRef = useRef('')
 
   const stream = useRef<StreamSession | null>(null)
+  const guest = useRef<GuestSession | null>(null)
+  // A host does a guest's action with the handlers below, which are declared after the effect
+  // that opens the socket: so it is called through this.
+  const onGuestAction = useRef<(action: GuestAction) => void>(() => undefined)
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
@@ -173,6 +210,13 @@ export function Session() {
       }
       if (cancelled) return
       setHotkeys(config.hotkeys)
+      roleRef.current = config.role
+      setRole(config.role)
+      setSessionId(config.sessionId)
+      if (config.role === 'guest') {
+        joinAsGuest(config)
+        return
+      }
 
       const session = new StreamSession(
         config,
@@ -193,11 +237,16 @@ export function Session() {
           },
           transcript: (kind, source, text, start, end) =>
             window.ms.captions.push({ kind, source, text, start, end }),
+          shareable: setShareable,
+          guests: setGuests,
+          guestAction: (action) => onGuestAction.current(action),
         },
         // Only a screen ask (its own key or button) sends the screen with it.
         { captureScreen: () => window.ms.screen.capture() },
       )
       stream.current = session
+      // What its guests are shown, from the start: the effect below keeps it up to date.
+      session.shareState({ font_size: fontSizeRef.current, captures: shotsRef.current.length })
       session.start()
 
       try {
@@ -217,11 +266,82 @@ export function Session() {
       }
     }
 
+    // The guest's window: no audio, and the host's session on screen instead of its own.
+    const joinAsGuest = (config: SessionConfig) => {
+      hostNameRef.current = config.hostName
+      setHostName(config.hostName)
+      setStatus('joining the session')
+      const pushFinal = (source: number, text: string, start: number, end: number, n?: number) => {
+        if (n !== undefined) {
+          if (n <= finalsSeen.current) return
+          finalsSeen.current = n
+        }
+        window.ms.captions.push({ kind: 'final', source, text, start, end })
+      }
+      const session = new GuestSession(config, {
+        status: setStatus,
+        notice,
+        connection: setConnection,
+        joined: (snapshot) => {
+          me.current = snapshot.you.id
+          hostNameRef.current = snapshot.host.name
+          setHostName(snapshot.host.name)
+          setHostOnline(snapshot.host.online)
+          applyHostState(snapshot.state)
+          // Replaces what was on screen: after a rejoin, this is everything, newer included.
+          setAnswers(snapshot.answers.map((shared) => answerFromShared(shared, me.current, snapshot.host.name)))
+          for (const final of unseenFinals(snapshot.finals, finalsSeen.current)) {
+            pushFinal(final.source, final.text, final.start, final.end, final.n)
+          }
+          for (const partial of snapshot.partials) {
+            window.ms.captions.push({ kind: 'partial', ...partial })
+          }
+        },
+        host: setHostOnline,
+        hostState: applyHostState,
+        open: (askId, at, question, askedBy) => {
+          // Opened for everyone, so the guest who asked sees it open as the host does.
+          setCollapsed(false)
+          setAnswers((previous) => [
+            openAnswer(askId, at, question, askerName(askedBy, me.current, hostNameRef.current)),
+            ...previous.filter((answer) => answer.askId !== askId),
+          ])
+        },
+        delta: (askId, stage, text) =>
+          setAnswers((previous) =>
+            previous.map((answer) => (answer.askId === askId ? appendDelta(answer, stage, text) : answer)),
+          ),
+        end: (askId, reason, quickOnly) =>
+          setAnswers((previous) =>
+            previous.map((answer) => (answer.askId === askId ? endAnswer(answer, reason, quickOnly) : answer)),
+          ),
+        transcript: (kind, source, text, start, end, n) => {
+          if (kind === 'final') pushFinal(source, text, start, end, n)
+          else window.ms.captions.push({ kind, source, text, start, end })
+        },
+        ended: (text) => {
+          setStatus('')
+          setEnded(text || ENDED_DEFAULT)
+        },
+      })
+      guest.current = session
+      session.start()
+    }
+
+    // The host's text size and capture queue, as a guest is shown them.
+    const applyHostState = (state: HostState) => {
+      if (typeof state.font_size === 'number') {
+        setFontSize(Math.min(FONT_MAX, Math.max(FONT_MIN, state.font_size)))
+      }
+      setHostCaptures(typeof state.captures === 'number' ? state.captures : 0)
+    }
+
     void run()
     return () => {
       cancelled = true
       void capture.current?.stop()
       void stream.current?.end()
+      guest.current?.end()
     }
   }, [notice])
 
@@ -230,10 +350,14 @@ export function Session() {
     setDraft(text)
   }
 
-  const resize = useCallback(
-    (step: number) => setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step))),
-    [],
-  )
+  const resize = useCallback((step: number) => {
+    // A guest's text is the host's: the host makes it bigger, and both windows follow.
+    if (roleRef.current === 'guest') {
+      guest.current?.action(step > 0 ? 'font_larger' : 'font_smaller')
+      return
+    }
+    setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step)))
+  }, [])
 
   const replaceShots = useCallback((next: Shot[]) => {
     shotsRef.current = next
@@ -243,6 +367,11 @@ export function Session() {
   // Capture: the screen into the queue, for the next screen ask. Nothing is asked, and the
   // window stays as it is -- collapsed, if it was -- with the header's count going up.
   const captureShot = useCallback(async () => {
+    // A guest's capture is the host's screen, into the host's queue.
+    if (roleRef.current === 'guest') {
+      guest.current?.action('capture')
+      return
+    }
     if (shotsRef.current.length >= MAX_SCREEN_IMAGES) {
       notice('error', `${MAX_SCREEN_IMAGES} screenshots are waiting already: answer from them, or clear them`)
       return
@@ -258,31 +387,90 @@ export function Session() {
     replaceShots([...shotsRef.current, { id: shotId.current, image }])
   }, [notice, replaceShots])
 
+  const clearShots = useCallback(() => {
+    if (roleRef.current === 'guest') guest.current?.action('clear_captures')
+    else replaceShots([])
+  }, [replaceShots])
+
   // Every way of asking -- Send, the Ask buttons, the ask keys -- sends what is typed in the box
   // at the bottom, and "What should I say?" only when the box is empty. `fromScreen` is the
   // screen ask: the captured screenshots go with it, or a fresh one when none are waiting.
-  const ask = useCallback((fromScreen: boolean = false) => {
+  // `forGuest` is a guest's ask, done here: its question in place of the box, which is left as
+  // it is.
+  const ask = useCallback((fromScreen: boolean = false, forGuest?: { guest: GuestInfo; question?: string }) => {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
-    const typed = draftRef.current.trim() || undefined
+    const typed = (forGuest ? forGuest.question?.trim() : draftRef.current.trim()) || undefined
+    if (roleRef.current === 'guest') {
+      // The host asks it; the answer opens here when the server says it has.
+      const sent = guest.current?.action(fromScreen ? 'ask_screen' : 'ask', typed)
+      if (sent && typed) {
+        draftRef.current = ''
+        setDraft('')
+      }
+      return
+    }
     const queued = fromScreen ? shotsRef.current : []
     const session = stream.current
     const askId = session?.ask(
       typed,
       fromScreen,
       queued.map((shot) => shot.image),
+      forGuest?.guest.id,
     )
     if (!askId) return
     // Sent, so spent -- unless the server reads no screens, and they were never sent.
     if (queued.length && session?.readsScreen) replaceShots([])
-    setAnswers((previous) => [openAnswer(askId, Date.now(), typed), ...previous])
+    setAnswers((previous) => [openAnswer(askId, Date.now(), typed, forGuest?.guest.name), ...previous])
     // Cleared only once it is sent: a refused ask (not connected, or a double press) keeps it.
-    if (typed) {
+    if (typed && !forGuest) {
       draftRef.current = ''
       setDraft('')
     }
   }, [replaceShots])
+
+  // A guest pressed something: done here, as if it were pressed here.
+  useEffect(() => {
+    onGuestAction.current = (action) => {
+      switch (action.action) {
+        case 'ask':
+        case 'ask_screen':
+          ask(action.action === 'ask_screen', { guest: action.guest, question: action.question })
+          break
+        case 'capture':
+          void captureShot()
+          break
+        case 'clear_captures':
+          replaceShots([])
+          break
+        case 'font_larger':
+          resize(FONT_STEP)
+          break
+        case 'font_smaller':
+          resize(-FONT_STEP)
+          break
+      }
+    }
+  }, [ask, captureShot, replaceShots, resize])
+
+  // What the guests are shown of this window, kept up to date.
+  useEffect(() => {
+    fontSizeRef.current = fontSize
+    if (roleRef.current === 'host') stream.current?.shareState({ font_size: fontSize, captures: shots.length })
+  }, [fontSize, shots.length])
+
+  const copySessionId = () => {
+    void window.ms.copy(sessionId).then(
+      () => notice('info', 'Session ID copied. Whoever joins with it sees this session and can ask from it.'),
+      () => notice('error', 'the session ID could not be copied'),
+    )
+  }
+
+  const showGuests = () => {
+    const names = guests.map((each) => each.name).join(', ')
+    notice('info', `Joined: ${names}`)
+  }
 
   const sendDraft = (event: React.FormEvent) => {
     event.preventDefault()
@@ -346,6 +534,8 @@ export function Session() {
   }, [ask, captureShot, resize, toggleHiddenFromSharing])
 
   const end = async () => {
+    // A guest leaves; the host's session carries on.
+    guest.current?.end()
     await capture.current?.stop()
     await stream.current?.end()
     await window.ms.session.end()
@@ -365,6 +555,8 @@ export function Session() {
   }
 
   useEffect(() => {
+    // A guest's is the host's size, not one to remember for its own sessions.
+    if (roleRef.current === 'guest') return
     try {
       localStorage.setItem(FONT_KEY, String(fontSize))
     } catch {
@@ -372,7 +564,34 @@ export function Session() {
     }
   }, [fontSize])
 
-  const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
+  const isGuest = role === 'guest'
+  // A guest can act only while the host is there to do it, and not once the session is over.
+  const canAct = connection === 'open' && (!isGuest || (hostOnline && !ended))
+  const tone = ended
+    ? 'off'
+    : connection === 'open'
+      ? isGuest && !hostOnline
+        ? 'busy'
+        : 'ok'
+      : connection === 'connecting'
+        ? 'busy'
+        : 'off'
+  const headline = ended
+    ? 'Session ended'
+    : connection === 'open'
+      ? isGuest
+        ? hostOnline
+          ? `Joined ${hostName ?? 'a session'}`
+          : 'Host offline'
+        : 'Live'
+      : connection === 'connecting'
+        ? isGuest
+          ? 'Joining'
+          : 'Connecting'
+        : 'Offline'
+  // The capture queue: this window's own, or on a guest the host's, by its count.
+  const captures = isGuest ? hostCaptures : shots.length
+  const whose = isGuest ? "the host's" : 'the'
 
   return (
     <div className="flex h-full flex-col" {...dragHandlers} onDoubleClick={toggleOnTitleBar}>
@@ -384,51 +603,50 @@ export function Session() {
       >
         <div className="flex min-w-0 items-center gap-2">
           <Dot tone={tone} />
-          <p className="truncate text-[13px] font-medium text-zinc-200">
-            {connection === 'open' ? 'Live' : connection === 'connecting' ? 'Connecting' : 'Offline'}
-          </p>
+          <p className="truncate text-[13px] font-medium text-zinc-200">{headline}</p>
         </div>
         <div className="flex items-center gap-0.5">
           <IconButton
             label={shortcut ? `Ask (${shortcut})` : 'Ask'}
             tone="primary"
             onClick={() => ask(false)}
-            disabled={connection !== 'open'}
+            disabled={!canAct}
           >
             {/* A spark: answer now. */}
             <path d="M8 1.75l1.55 4.2 4.2 1.55-4.2 1.55L8 13.25l-1.55-4.2-4.2-1.55 4.2-1.55z" />
           </IconButton>
           <IconButton
             label={`${
-              shots.length
-                ? `Answer from the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`
-                : 'Answer from the screen'
+              captures
+                ? `Answer from ${whose} ${captures} captured ${captures === 1 ? 'screenshot' : 'screenshots'}`
+                : `Answer from ${whose} screen`
             }${screenShortcut ? ` (${screenShortcut})` : ''}`}
             onClick={() => ask(true)}
-            disabled={connection !== 'open'}
+            disabled={!canAct}
           >
             {/* A viewfinder: the four corners of the screen, and a spark in the middle. */}
             <path d="M2 5.25v-1.5c0-.97.78-1.75 1.75-1.75h1.5M10.75 2h1.5c.97 0 1.75.78 1.75 1.75v1.5M14 10.75v1.5c0 .97-.78 1.75-1.75 1.75h-1.5M5.25 14h-1.5C2.78 14 2 13.22 2 12.25v-1.5" />
             <path d="M8 5.25l.8 1.95 1.95.8-1.95.8L8 10.75l-.8-1.95-1.95-.8 1.95-.8z" />
           </IconButton>
           <IconButton
-            label={`Capture the screen for the next screen answer${
+            label={`Capture ${whose} screen for the next screen answer${
               captureShortcut ? ` (${captureShortcut})` : ''
-            }: ${shots.length} of ${MAX_SCREEN_IMAGES} waiting`}
+            }: ${captures} of ${MAX_SCREEN_IMAGES} waiting`}
             onClick={() => void captureShot()}
-            disabled={shots.length >= MAX_SCREEN_IMAGES}
-            badge={shots.length || undefined}
+            disabled={captures >= MAX_SCREEN_IMAGES || (isGuest && !canAct)}
+            badge={captures || undefined}
           >
             {/* A camera: the screen taken, kept for later. */}
             <path d="M2 5.75c0-.69.56-1.25 1.25-1.25h1.6l1-1.5h4.3l1 1.5h1.6c.69 0 1.25.56 1.25 1.25v6c0 .69-.56 1.25-1.25 1.25h-9.5C2.56 13 2 12.44 2 11.75z" />
             <circle cx="8" cy="8.5" r="2.25" />
           </IconButton>
-          {shots.length ? (
+          {captures ? (
             <button
               type="button"
-              aria-label={`Clear the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`}
-              onClick={() => replaceShots([])}
-              className="flex h-7 items-center rounded-md px-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+              aria-label={`Clear ${whose} ${captures} captured ${captures === 1 ? 'screenshot' : 'screenshots'}`}
+              onClick={clearShots}
+              disabled={isGuest && !canAct}
+              className="flex h-7 items-center rounded-md px-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100 disabled:pointer-events-none disabled:opacity-40"
             >
               <svg
                 viewBox="0 0 16 16"
@@ -491,7 +709,33 @@ export function Session() {
           >
             {collapsed ? <path d="M3 8h10M8 3v10" /> : <path d="M3 8h10" />}
           </IconButton>
-          <IconButton label="End session" tone="danger" onClick={() => void end()}>
+          {/* The host's: copy the id a guest joins with. Only while the server shares it. */}
+          {!isGuest && shareable ? (
+            <IconButton label="Copy the session ID, for someone to join with" onClick={copySessionId}>
+              {/* Two links of a chain. */}
+              <path d="M6.75 9.25a2.5 2.5 0 0 0 3.54 0l2.12-2.12a2.5 2.5 0 0 0-3.54-3.54l-.7.7" />
+              <path d="M9.25 6.75a2.5 2.5 0 0 0-3.54 0L3.59 8.87a2.5 2.5 0 0 0 3.54 3.54l.7-.7" />
+            </IconButton>
+          ) : null}
+          {/* And who has: shown only while someone is joined, with how many. */}
+          {!isGuest && guests.length ? (
+            <IconButton
+              label={`${guests.length} joined: ${guests.map((each) => each.name).join(', ')}`}
+              pressed
+              onClick={showGuests}
+              badge={guests.length}
+            >
+              {/* Two people. */}
+              <circle cx="6" cy="5.5" r="2.25" />
+              <path d="M1.75 13c0-2.35 1.9-4 4.25-4s4.25 1.65 4.25 4" />
+              <path d="M10.5 3.4a2.25 2.25 0 0 1 0 4.2M12 9.3c1.35.5 2.25 1.9 2.25 3.7" />
+            </IconButton>
+          ) : null}
+          <IconButton
+            label={isGuest ? 'Leave the session' : 'End session'}
+            tone="danger"
+            onClick={() => void end()}
+          >
             <path d="M4 4l8 8M12 4l-8 8" />
           </IconButton>
         </div>
@@ -511,6 +755,7 @@ export function Session() {
               </p>
             ) : null}
             {fatal ? <Banner kind="error">{fatal}</Banner> : null}
+            {ended ? <Banner kind="info">{ended}</Banner> : null}
             {notices.map((item) => (
               <Banner key={item.id} kind={item.level}>
                 {item.text}
@@ -525,6 +770,12 @@ export function Session() {
                   <kbd className="mb-3 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
                     {shortcut}
                   </kbd>
+                ) : null}
+                {isGuest ? (
+                  <p className="mb-2 text-sm text-zinc-300">
+                    You joined {hostName ? `${hostName}'s` : 'a'} session. What you ask is asked on their
+                    window, from their transcript and their screen, and the answer appears on both.
+                  </p>
                 ) : null}
                 <p className="text-sm text-zinc-400">
                   {shortcut ? 'Press when you are asked something' : 'Press Ask when you are asked something'}, or
@@ -577,7 +828,7 @@ export function Session() {
           maxLength={2000}
           className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
         />
-        <Button type="submit" variant="primary" size="sm" disabled={connection !== 'open' || !draft.trim()}>
+        <Button type="submit" variant="primary" size="sm" disabled={!canAct || !draft.trim()}>
           Send
         </Button>
       </form>
@@ -734,11 +985,15 @@ function AnswerView({
     <article className="rounded-xl border border-white/[0.06] bg-zinc-900 p-3.5">
       <p className="mb-2 text-[11px] font-medium text-zinc-500">
         {new Date(answer.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+        {/* On a shared session, an ask somebody else made. */}
+        {answer.askedBy && !answer.question ? ` · asked by ${answer.askedBy}` : null}
       </p>
       {/* What the candidate typed, above what came back for it. Absent for a plain ask. */}
       {answer.question ? (
         <div className="mb-3 rounded-lg border border-accent-500/20 bg-accent-500/10 px-2.5 py-2">
-          <p className="mb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">You asked</p>
+          <p className="mb-0.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            {answer.askedBy ? `${answer.askedBy} asked` : 'You asked'}
+          </p>
           <p
             className={`whitespace-pre-wrap leading-relaxed transition-colors ${mainText}`}
             style={{ fontSize }}

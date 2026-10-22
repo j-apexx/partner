@@ -22,10 +22,12 @@ from captions import build_engine
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
 from keypool import KeyPool
 from llm_config import LLM_OVERRIDABLE, describe, validate_stored
+from rooms import RoomRegistry
 from routes import (
     auth_router,
     config_router,
     health_router,
+    join_router,
     profiles_router,
     sessions_router,
     stream_router,
@@ -101,6 +103,9 @@ def create_app(
         try:
             yield
         finally:
+            # Guests are told the session ended, rather than seeing a dropped socket they would
+            # keep trying to rejoin.
+            app.state.rooms.end_all()
             preload.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await preload
@@ -154,8 +159,11 @@ def create_app(
     #: Per process, because `POST /v1/auth/login` is unauthenticated and argon2 is 50-100ms of
     #: CPU on the loop that also transcribes audio. See auth.LoginThrottle.
     app.state.login_throttle = LoginThrottle()
+    #: The shared sessions guests can join (`rooms.py`). In memory, like the sessions they mirror.
+    app.state.rooms = RoomRegistry()
     app.include_router(health_router)
     app.include_router(stream_router)
+    app.include_router(join_router)
     app.include_router(auth_router)
     app.include_router(config_router)
     app.include_router(users_router)

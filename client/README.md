@@ -120,6 +120,22 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
 - **Hide from screen sharing**, the monitor. It hides this window and the caption window from
   screen shares and, on Windows, the taskbar. It never hides the main window. It is struck through while on, and remembered between sessions.
 - **Collapse** to the header, and **End session**.
+- **Copy the session ID**, the chain link, for someone to join with (signed in only). While
+  anyone is joined, a **people icon** beside it counts them; clicking it names them.
+
+### Sharing a session
+
+A signed-in host's session can be joined by another signed-in client: paste the copied ID
+under **Join a session** on the dashboard. The guest's session window looks the same and
+streams no audio. It shows the host's captions (in its own caption window) and every answer
+as it is written, including the ones from before it joined. **Ask**, **Answer from the
+screen**, **Capture**, its **×**, and **larger/smaller text** are handed to the host's window,
+which does them as if they were pressed there: the answer comes from the host's transcript,
+profile and screen, the text size is the host's, and both windows show the result. An answer a
+guest asked for says who asked. The caption window, **Collapse** and **Hide from screen
+sharing** stay the guest's own, and the guest's **X** leaves without ending anything. When the
+host's connection drops, the guest waits for it to come back for up to two minutes; when the
+host ends the session, the guest is told. The server side is `server/src/rooms.py`.
 
 ## Audio
 

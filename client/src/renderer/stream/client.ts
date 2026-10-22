@@ -26,6 +26,9 @@ import {
   parseServerMessage,
   type AnswerStage,
   type Ask,
+  type GuestAction,
+  type GuestInfo,
+  type HostState,
   type Screen,
   type ServerMessage,
   type Source,
@@ -56,6 +59,12 @@ export interface StreamEvents {
   end(askId: string, reason: string, quickOnly: boolean): void
   /** A transcript line, for the caption window. */
   transcript(kind: 'final' | 'partial', source: number, text: string, start: number, end: number): void
+  /** Whether other clients can join this session by its id, as of the last `ready`. */
+  shareable?(shareable: boolean): void
+  /** Who has joined this session. */
+  guests?(guests: GuestInfo[]): void
+  /** A guest pressed something: do it as if it were pressed here. */
+  guestAction?(action: GuestAction): void
 }
 
 export interface StreamOptions {
@@ -86,6 +95,9 @@ export class StreamSession {
   private closing = false
   private backoffMs = 500
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  /** Whether this connection is shared (`ready.share`), and what its guests are shown. */
+  private shared = false
+  private hostState: HostState = {}
 
   constructor(
     private readonly config: SessionConfig,
@@ -130,6 +142,9 @@ export class StreamSession {
           ...(this.config.token ? { token: this.config.token } : {}),
           // Only with a token: a profile is one account's, and means nothing anonymously.
           ...(this.config.token && this.config.profileId ? { profile_id: this.config.profileId } : {}),
+          // Lets other signed-in clients join this session by its id, and have this window do
+          // what they press. Only with a token: a guest is shown whose session it joined.
+          ...(this.config.token ? { share: true } : {}),
         }),
       )
       this.drain()
@@ -237,7 +252,13 @@ export class StreamSession {
    * order in place of a fresh one, and read together. Empty means take one now. Only a screen
    * ask sends them, and only to a server that reads screens (`readsScreen`).
    */
-  ask(question?: string, fromScreen = false, screens: readonly string[] = []): string | null {
+  ask(
+    question?: string,
+    fromScreen = false,
+    screens: readonly string[] = [],
+    /** The guest this ask is for, on a shared session: its guests are shown who asked. */
+    askedBy?: string,
+  ): string | null {
     const typed = question?.trim() ?? ''
     const now = performance.now()
     if (now - this.askedAt < ASK_DEBOUNCE_MS) return null
@@ -272,6 +293,7 @@ export class StreamSession {
       // the model the server answers with.
       ...(fromScreen ? { screen: true } : {}),
       ...(queued.length > 1 ? { screen_count: queued.length } : {}),
+      ...(askedBy ? { asked_by: askedBy } : {}),
     }
     this.sendJson(message)
     // Already taken, so sent at once -- still after the ask, so the pre-answer is not held up.
@@ -298,6 +320,15 @@ export class StreamSession {
         if (this.askId !== askId) return
         this.sendJson(screenMessage(askId, image ? [image] : []))
       })
+  }
+
+  /**
+   * What this session's guests are shown of this window: the answers' text size and the capture
+   * queue. Kept, and sent again on every reconnect, since the server forgets nothing else of it.
+   */
+  shareState(state: HostState): void {
+    this.hostState = { ...state }
+    if (this.shared) this.sendJson({ type: 'share_state', state: this.hostState })
   }
 
   /** Flush the in-flight utterance, say goodbye, and let the server close the socket. */
@@ -337,6 +368,9 @@ export class StreamSession {
       case 'ready': {
         this.serverOwnsTranscript = message.transcript_owner === 'server'
         this.serverReadsScreen = Boolean(message.screen)
+        this.shared = message.share === true
+        this.events.shareable?.(this.shared)
+        if (this.shared) this.sendJson({ type: 'share_state', state: this.hostState })
         // Cleared rather than set: the session window's header already says "Live".
         this.events.status('')
         // The server's setup is for debugging, not for the session window.
@@ -397,6 +431,12 @@ export class StreamSession {
         break
       case 'error':
         this.events.notice('error', message.message)
+        break
+      case 'guests':
+        if (Array.isArray(message.guests)) this.events.guests?.(message.guests)
+        break
+      case 'guest_action':
+        this.events.guestAction?.(message)
         break
     }
   }

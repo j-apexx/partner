@@ -117,8 +117,17 @@ export interface ClientSettings {
 
 /** What the overlay needs to open its socket. Fetched once, by the session window. */
 export interface SessionConfig {
+  /**
+   * `host` streams this machine's meeting and answers it; `guest` has joined somebody else's
+   * session by its id, and shows it (see `shared/share.ts`).
+   */
+  role: 'host' | 'guest'
   /** `ws(s)://host/v1/stream`, derived from `SERVER_URL` in `shared/server.ts`. */
   streamUrl: string
+  /** `ws(s)://host/v1/join`, where a guest's window connects instead. */
+  joinUrl: string
+  /** A guest's: whose session it joined, as the server named them when it looked. */
+  hostName: string | null
   /** Attributes the meeting to this account; see `Hello.token`. */
   token: string | null
   /** Minted once per session and re-sent on every reconnect, so the server resumes it. */
@@ -134,6 +143,13 @@ export interface SessionConfig {
   wavMic: string
   wavSpeaker: string
   wavMicDelayS: number
+}
+
+/** `GET /v1/rooms/:session_id`: a live session that can be joined. */
+export interface RoomInfo {
+  session_id: string
+  host: { name: string; online: boolean }
+  guests: number
 }
 
 /** The options `startSession` takes. Everything else comes from the stored settings. */

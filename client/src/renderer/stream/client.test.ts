@@ -46,7 +46,10 @@ class FakeSocket {
 }
 
 const config: SessionConfig = {
+  role: 'host',
   streamUrl: 'ws://test/v1/stream',
+  joinUrl: 'ws://test/v1/join',
+  hostName: null,
   token: null,
   sessionId: 'session',
   systemPrompt: 'notes',
@@ -169,5 +172,65 @@ describe('the screenshot sent with an ask', () => {
     expect(blind.socket.messages('screen')).toEqual([])
     expect(blind.socket.messages('ask')[0]).not.toHaveProperty('screen_count')
     expect(blind.session.readsScreen).toBe(false)
+  })
+})
+
+describe('a shared session, on the host', () => {
+  beforeEach(() => {
+    vi.stubGlobal('WebSocket', FakeSocket)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function host(overrides: Partial<StreamEvents> = {}, token: string | null = 'token') {
+    const session = new StreamSession({ ...config, token }, { ...events, ...overrides })
+    session.start()
+    const socket = FakeSocket.last!
+    socket.open()
+    return { session, socket }
+  }
+
+  it('asks to be shared only when signed in', () => {
+    expect(host().socket.messages('hello')[0]).toHaveProperty('share', true)
+    expect(host({}, null).socket.messages('hello')[0]).not.toHaveProperty('share')
+  })
+
+  it('sends its display state once the server says it is shared, and on every change', () => {
+    const shareable = vi.fn()
+    const { session, socket } = host({ shareable })
+    // Before `ready`: kept, not sent.
+    session.shareState({ font_size: 16, captures: 0 })
+    expect(socket.messages('share_state')).toEqual([])
+    socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq', share: true })
+    expect(shareable).toHaveBeenCalledWith(true)
+    expect(socket.messages('share_state')).toEqual([{ type: 'share_state', state: { font_size: 16, captures: 0 } }])
+    session.shareState({ font_size: 17, captures: 2 })
+    expect(socket.messages('share_state')[1]).toEqual({ type: 'share_state', state: { font_size: 17, captures: 2 } })
+  })
+
+  it('sends none to a server that does not share it', () => {
+    const { session, socket } = host()
+    socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq' })
+    session.shareState({ font_size: 16, captures: 0 })
+    expect(socket.messages('share_state')).toEqual([])
+  })
+
+  it('hears who joined and what they pressed', () => {
+    const guests = vi.fn()
+    const guestAction = vi.fn()
+    const { socket } = host({ guests, guestAction })
+    const ann = { id: 'g1', name: 'Ann' }
+    socket.receive({ type: 'guests', guests: [ann] })
+    socket.receive({ type: 'guest_action', action: 'ask', guest: ann, question: 'why?' })
+    expect(guests).toHaveBeenCalledWith([ann])
+    expect(guestAction).toHaveBeenCalledWith({ type: 'guest_action', action: 'ask', guest: ann, question: 'why?' })
+  })
+
+  it('says which guest an ask was for', () => {
+    const { session, socket } = host()
+    socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq', share: true })
+    session.ask('why?', false, [], 'g1')
+    expect(socket.messages('ask')[0]).toMatchObject({ question: 'why?', asked_by: 'g1' })
   })
 })

@@ -78,6 +78,8 @@ export interface Hello {
   token?: string
   /** One of that account's profiles; the meeting records a copy of it. */
   profile_id?: string
+  /** Let other signed-in clients join this session by its id. Needs a token. */
+  share?: boolean
 }
 
 export interface Ask {
@@ -98,6 +100,8 @@ export interface Ask {
    * longer for a bigger upload, and gives the vision model longer to read it.
    */
   screen_count?: number
+  /** On a shared session: the id of the guest this ask was made for, so its guests see who asked. */
+  asked_by?: string
 }
 
 /** Most screenshots one screen ask may carry: the size of the session window's capture queue. */
@@ -119,10 +123,17 @@ export interface Screen {
   images?: string[]
 }
 
+/** A shared session's host display state, shown to its guests as it is. */
+export interface HostState {
+  font_size?: number
+  captures?: number
+}
+
 export type ClientMessage =
   | Hello
   | Ask
   | Screen
+  | { type: 'share_state'; state: HostState }
   | { type: 'flush'; source?: number | null }
   | { type: 'source_restart'; source: number; reason?: string }
   | { type: 'bye' }
@@ -144,6 +155,8 @@ export interface Ready {
   /** The screen-analysis engine, or null: then no screenshot is sent with an ask. */
   screen?: string | null
   transcript_owner?: 'server' | 'client'
+  /** True when other clients can join this session by its id (`Hello.share`). */
+  share?: boolean
 }
 
 export interface Transcript {
@@ -166,13 +179,110 @@ export type ServerMessage =
   | { type: 'answer_end'; ask_id: string; reason: string; quick_only?: boolean }
   | { type: 'warning'; code: string; message: string; source?: number | null }
   | { type: 'error'; code: string; message: string }
+  | Guests
+  | GuestAction
+
+// ---------------------------------------------------------------- shared sessions
+//
+// A host shares its session (`Hello.share`); a guest joins it on `/v1/join` with the session id,
+// sees a copy of the host's captions and answers, and has the host do what it presses. See
+// `server/src/rooms.py`.
+
+export interface GuestInfo {
+  id: string
+  name: string
+}
+
+/** To the host: who has joined. Sent whenever that changes. */
+export interface Guests {
+  type: 'guests'
+  guests: GuestInfo[]
+}
+
+/** What a guest can have its host do. */
+export type GuestActionName = 'ask' | 'ask_screen' | 'capture' | 'clear_captures' | 'font_larger' | 'font_smaller'
+
+/** To the host: a guest pressed something. Done as if it were pressed here. */
+export interface GuestAction {
+  type: 'guest_action'
+  action: GuestActionName
+  guest: GuestInfo
+  question?: string
+}
+
+/** A guest's first frame. */
+export interface Join {
+  type: 'join'
+  session_id: string
+  token: string
+  client?: string
+}
+
+export type GuestClientMessage =
+  | Join
+  | { type: 'action'; action: GuestActionName; question?: string }
+  | { type: 'bye' }
+
+/** One answer as a guest is shown it, so far. */
+export interface SharedAnswer {
+  ask_id: string
+  /** Epoch milliseconds. */
+  at: number
+  screen: boolean
+  question?: string
+  asked_by?: GuestInfo
+  blocks: { stage: AnswerStage; text: string }[]
+  status: 'thinking' | 'streaming' | 'done'
+  reason?: string
+  quick_only?: boolean
+}
+
+/** A final as a guest gets it: `n` counts the session's finals, so a rejoin adds only new ones. */
+export interface SharedFinal extends Transcript {
+  type: 'final'
+  n: number
+}
+
+/** A guest's first message: the session so far. */
+export interface Joined {
+  type: 'joined'
+  session_id: string
+  you: GuestInfo
+  host: { name: string; online: boolean }
+  state: HostState
+  finals: SharedFinal[]
+  partials: Transcript[]
+  /** Newest first. */
+  answers: SharedAnswer[]
+}
+
+export type GuestServerMessage =
+  | Joined
+  | SharedFinal
+  | (Transcript & { type: 'partial' })
+  | {
+      type: 'answer_open'
+      ask_id: string
+      at: number
+      screen: boolean
+      question?: string
+      asked_by?: GuestInfo
+    }
+  | { type: 'answer_delta'; ask_id: string; text: string; stage?: AnswerStage }
+  | { type: 'answer_end'; ask_id: string; reason: string; quick_only?: boolean }
+  | { type: 'host'; online: boolean }
+  | { type: 'host_state'; state: HostState }
+  /** The host ended it (`ended`), never came back (`host_gone`), or the server is stopping. */
+  | { type: 'session_ended'; reason: string }
+  | { type: 'warning'; code: string; message: string }
+  | { type: 'error'; code: string; message: string }
 
 /** A defensive parse: a malformed frame must cost one line, never the receive loop. */
-export function parseServerMessage(raw: string): ServerMessage | null {
+export function parseServerMessage<T extends { type: string } = ServerMessage>(raw: string): T | null {
   try {
     const value = JSON.parse(raw)
     if (value && typeof value === 'object' && typeof value.type === 'string') {
-      return value as ServerMessage
+      return value as T
     }
   } catch {
     // Not JSON at all. Ignored, like the Python client ignores it.
