@@ -15,12 +15,12 @@
  * or closes Settings, and sign out. Settings (`Settings.tsx`) replaces both columns while open.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { looksLikeSessionId } from '@shared/share'
 import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
 
-import { Banner, Button, Card, RowDelete, Spinner, TitleBar, messageOf } from '../ui'
+import { Banner, Button, Card, Field, RowDelete, Spinner, TitleBar, inputStyles, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
 import { Settings, type SettingsTab } from './Settings'
 import { SessionView, formatDate } from './SessionView'
@@ -65,6 +65,8 @@ export function Dashboard({
   // Settings, open on a tab, or closed. The tab is kept when it closes, so the gear reopens it.
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile')
+  // The dialog that asks for a session ID to join.
+  const [joinOpen, setJoinOpen] = useState(false)
 
   useEffect(() => {
     void window.ms.settings.get().then(setSettings)
@@ -341,9 +343,10 @@ export function Dashboard({
               {selected ? null : (
                 <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
               )}
+              <Button size="lg" className="mt-2 w-full" onClick={() => setJoinOpen(true)}>
+                Join session
+              </Button>
             </div>
-
-            <JoinSession />
           </section>
         </div>
       )}
@@ -357,6 +360,8 @@ export function Dashboard({
           onClose={() => setEditing(null)}
         />
       ) : null}
+
+      {joinOpen ? <JoinSessionDialog onClose={() => setJoinOpen(false)} /> : null}
     </div>
   )
 }
@@ -472,14 +477,27 @@ function SessionList({
 /**
  * Join somebody else's session by the id their session window copies: see their captions and
  * answers, and ask from yours. Opens the session window in place of this one, like Start does.
+ * A modal, opened by the Join session button under Start.
  */
-function JoinSession() {
+function JoinSessionDialog({ onClose }: { onClose: () => void }) {
   const [id, setId] = useState('')
   const [joining, setJoining] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const input = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => input.current?.focus(), [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !joining) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [joining, onClose])
 
   const join = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (joining) return
     if (!looksLikeSessionId(id)) {
       setError('That is not a session ID: paste the one the host copied from their session window.')
       return
@@ -496,33 +514,54 @@ function JoinSession() {
   }
 
   return (
-    <form onSubmit={(event) => void join(event)} className="border-t border-white/[0.06] pt-4">
-      <p className="text-xs font-medium text-zinc-400">Join a session</p>
-      <p className="mb-2 mt-0.5 text-xs text-zinc-500">
-        Paste the session ID someone copied from their session window to see it and ask from it.
-      </p>
-      <div className="flex gap-2">
-        <input
-          value={id}
-          onChange={(event) => {
-            setId(event.target.value)
-            setError(null)
-          }}
-          placeholder="Session ID"
-          aria-label="Session ID"
-          spellCheck={false}
-          className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 font-mono text-xs text-zinc-100 placeholder:font-sans placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
-        />
-        <Button type="submit" disabled={joining || !id.trim()}>
-          {joining ? 'Joining…' : 'Join'}
-        </Button>
-      </div>
-      {error ? (
-        <div className="mt-2">
-          <Banner kind="error">{error}</Banner>
+    <div
+      className="fixed inset-x-0 bottom-0 top-10 z-20 flex items-center justify-center bg-black/60 p-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !joining) onClose()
+      }}
+    >
+      <form
+        role="dialog"
+        aria-modal="true"
+        aria-label="Join session"
+        onSubmit={(event) => void join(event)}
+        className="flex w-full max-w-md flex-col rounded-xl border border-white/[0.08] bg-zinc-900 shadow-2xl shadow-black/50"
+      >
+        <div className="border-b border-white/[0.06] px-5 py-3.5">
+          <h2 className="text-[15px] font-semibold tracking-tight">Join session</h2>
+          <p className="text-xs text-zinc-500">
+            See someone else's session live and ask from it. They copy its ID with the link button in
+            their session window.
+          </p>
         </div>
-      ) : null}
-    </form>
+
+        <div className="flex flex-col gap-3 px-5 py-4">
+          <Field label="Session ID">
+            <input
+              ref={input}
+              value={id}
+              onChange={(event) => {
+                setId(event.target.value)
+                setError(null)
+              }}
+              placeholder="Paste the session ID"
+              spellCheck={false}
+              className={`${inputStyles} font-mono text-[13px] placeholder:font-sans`}
+            />
+          </Field>
+          {error ? <Banner kind="error">{error}</Banner> : null}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-white/[0.06] px-5 py-3">
+          <Button type="button" variant="subtle" onClick={onClose} disabled={joining}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" disabled={joining || !id.trim()}>
+            {joining ? 'Joining…' : 'Join'}
+          </Button>
+        </div>
+      </form>
+    </div>
   )
 }
 

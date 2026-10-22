@@ -125,8 +125,8 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
 
 ### Sharing a session
 
-A signed-in host's session can be joined by another signed-in client: paste the copied ID
-under **Join a session** on the dashboard. The guest's session window looks the same and
+A signed-in host's session can be joined by another signed-in client: press **Join session**
+under **Start session** on the dashboard and paste the copied ID. The guest's session window looks the same and
 streams no audio. It shows the host's captions (in its own caption window) and every answer
 as it is written, including the ones from before it joined. **Ask**, **Answer from the
 screen**, **Capture**, its **×**, **larger/smaller text** and **Hide from screen sharing** are

@@ -139,7 +139,7 @@ it, marked "deleted by user", until an admin deletes it. A stream with no token 
 `client_cli` does and will keep doing.
 
 **A session can be shared.** The session toolbar's link button copies the session's ID; anyone
-signed in can paste it under **Join a session** on their dashboard and gets the same session
+signed in can press **Join session** on their dashboard, paste it, and get the same session
 window, without audio of their own. They see your captions and answers live, the ones from
 before they joined included, and what they press -- ask, answer from the screen, capture, larger
 or smaller text, hide from screen sharing -- is done by your window as if you had pressed it, so the answer comes from your
