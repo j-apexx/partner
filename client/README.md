@@ -129,11 +129,12 @@ A signed-in host's session can be joined by another signed-in client: paste the 
 under **Join a session** on the dashboard. The guest's session window looks the same and
 streams no audio. It shows the host's captions (in its own caption window) and every answer
 as it is written, including the ones from before it joined. **Ask**, **Answer from the
-screen**, **Capture**, its **×**, and **larger/smaller text** are handed to the host's window,
-which does them as if they were pressed there: the answer comes from the host's transcript,
-profile and screen, the text size is the host's, and both windows show the result. An answer a
-guest asked for says who asked. The caption window, **Collapse** and **Hide from screen
-sharing** stay the guest's own, and the guest's **X** leaves without ending anything. When the
+screen**, **Capture**, its **×**, **larger/smaller text** and **Hide from screen sharing** are
+handed to the host's window, which does them as if they were pressed there: the answer comes
+from the host's transcript, profile and screen, the text size is the host's, the monitor button
+hides or shows the *host's* windows and shows their state, and both windows show the result. An
+answer a guest asked for says who asked. The caption window and **Collapse** stay the guest's
+own, and the guest's **X** leaves without ending anything. When the
 host's connection drops, the guest waits for it to come back for up to two minutes; when the
 host ends the session, the guest is told. The server side is `server/src/rooms.py`.
 

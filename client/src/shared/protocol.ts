@@ -127,6 +127,8 @@ export interface Screen {
 export interface HostState {
   font_size?: number
   captures?: number
+  /** Whether the host's session and caption windows are kept out of screen sharing. */
+  hidden_from_sharing?: boolean
 }
 
 export type ClientMessage =
@@ -200,7 +202,14 @@ export interface Guests {
 }
 
 /** What a guest can have its host do. */
-export type GuestActionName = 'ask' | 'ask_screen' | 'capture' | 'clear_captures' | 'font_larger' | 'font_smaller'
+export type GuestActionName =
+  | 'ask'
+  | 'ask_screen'
+  | 'capture'
+  | 'clear_captures'
+  | 'font_larger'
+  | 'font_smaller'
+  | 'hide_from_sharing'
 
 /** To the host: a guest pressed something. Done as if it were pressed here. */
 export interface GuestAction {
@@ -208,6 +217,8 @@ export interface GuestAction {
   action: GuestActionName
   guest: GuestInfo
   question?: string
+  /** For `hide_from_sharing`: the value to set, not a toggle. */
+  hidden?: boolean
 }
 
 /** A guest's first frame. */
@@ -220,7 +231,7 @@ export interface Join {
 
 export type GuestClientMessage =
   | Join
-  | { type: 'action'; action: GuestActionName; question?: string }
+  | { type: 'action'; action: GuestActionName; question?: string; hidden?: boolean }
   | { type: 'bye' }
 
 /** One answer as a guest is shown it, so far. */

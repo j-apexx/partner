@@ -116,15 +116,25 @@ export class GuestSession {
     this.reconnectTimer = setTimeout(() => this.connect(), wait)
   }
 
-  /** Have the host do something, as if pressed there. False when it could not be sent. */
-  action(action: GuestActionName, question?: string): boolean {
+  /**
+   * Have the host do something, as if pressed there. False when it could not be sent. `hidden`
+   * is the value `hide_from_sharing` sets on the host's windows.
+   */
+  action(action: GuestActionName, question?: string, hidden?: boolean): boolean {
     const socket = this.socket
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       this.events.notice('error', 'not connected to the session')
       return false
     }
     const typed = question?.trim()
-    socket.send(JSON.stringify({ type: 'action', action, ...(typed ? { question: typed } : {}) }))
+    socket.send(
+      JSON.stringify({
+        type: 'action',
+        action,
+        ...(typed ? { question: typed } : {}),
+        ...(hidden !== undefined ? { hidden } : {}),
+      }),
+    )
     return true
   }
 

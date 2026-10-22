@@ -117,9 +117,11 @@ describe('a joined session', () => {
     expect(handlers.connection).toHaveBeenLastCalledWith('open')
     expect(session.action('ask', '  why us? ')).toBe(true)
     expect(session.action('font_larger')).toBe(true)
+    expect(session.action('hide_from_sharing', undefined, true)).toBe(true)
     expect(socket.sent.slice(1)).toEqual([
       { type: 'action', action: 'ask', question: 'why us?' },
       { type: 'action', action: 'font_larger' },
+      { type: 'action', action: 'hide_from_sharing', hidden: true },
     ])
   })
 

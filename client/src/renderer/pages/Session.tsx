@@ -29,8 +29,8 @@
  * copies; while anyone is joined, a people icon in the header counts them. The same window is
  * the guest's, opened by joining from the dashboard: it streams no audio, shows the host's
  * captions and answers as they are written, and hands what is pressed -- ask, answer from the
- * screen, capture, clear, larger and smaller text -- to the host's window to do, as if pressed
- * there. The caption window, collapsing and hiding from screen sharing stay the guest's own. See
+ * screen, capture, clear, larger and smaller text, hiding from screen sharing -- to the host's
+ * window to do, as if pressed there. The caption window and collapsing stay the guest's own. See
  * `shared/share.ts`.
  */
 
@@ -99,6 +99,10 @@ export function Session() {
   const hostNameRef = useRef<string | null>(null)
   const [hostOnline, setHostOnline] = useState(true)
   const [hostCaptures, setHostCaptures] = useState(0)
+  // Whether the host's windows are hidden from screen sharing: what a guest's monitor button
+  // shows and switches. The ref is for the hotkey's listener.
+  const [hostHidden, setHostHidden] = useState(false)
+  const hostHiddenRef = useRef(false)
   const [ended, setEnded] = useState<string | null>(null)
   /** This guest's id, to tell its own asks from the others'. */
   const me = useRef<string | null>(null)
@@ -159,13 +163,22 @@ export function Session() {
     })
   }, [])
 
-  const toggleHiddenFromSharing = useCallback(() => {
-    hiddenRef.current = !hiddenRef.current
-    void window.ms.window.setHiddenFromSharing(hiddenRef.current).then((hidden) => {
+  const applyHiddenFromSharing = useCallback((value: boolean) => {
+    hiddenRef.current = value
+    void window.ms.window.setHiddenFromSharing(value).then((hidden) => {
       hiddenRef.current = hidden
       setHiddenFromSharing(hidden)
     })
   }, [])
+
+  const toggleHiddenFromSharing = useCallback(() => {
+    // A guest's switches the host's windows, and shows their state once the host has done it.
+    if (roleRef.current === 'guest') {
+      guest.current?.action('hide_from_sharing', undefined, !hostHiddenRef.current)
+      return
+    }
+    applyHiddenFromSharing(!hiddenRef.current)
+  }, [applyHiddenFromSharing])
 
   useLayoutEffect(() => {
     window.ms.window.setCollapsed(collapsed)
@@ -246,7 +259,11 @@ export function Session() {
       )
       stream.current = session
       // What its guests are shown, from the start: the effect below keeps it up to date.
-      session.shareState({ font_size: fontSizeRef.current, captures: shotsRef.current.length })
+      session.shareState({
+        font_size: fontSizeRef.current,
+        captures: shotsRef.current.length,
+        hidden_from_sharing: hiddenRef.current,
+      })
       session.start()
 
       try {
@@ -328,12 +345,14 @@ export function Session() {
       session.start()
     }
 
-    // The host's text size and capture queue, as a guest is shown them.
+    // The host's text size, capture queue and screen-sharing switch, as a guest is shown them.
     const applyHostState = (state: HostState) => {
       if (typeof state.font_size === 'number') {
         setFontSize(Math.min(FONT_MAX, Math.max(FONT_MIN, state.font_size)))
       }
       setHostCaptures(typeof state.captures === 'number' ? state.captures : 0)
+      hostHiddenRef.current = state.hidden_from_sharing === true
+      setHostHidden(hostHiddenRef.current)
     }
 
     void run()
@@ -450,15 +469,24 @@ export function Session() {
         case 'font_smaller':
           resize(-FONT_STEP)
           break
+        case 'hide_from_sharing':
+          if (typeof action.hidden === 'boolean') applyHiddenFromSharing(action.hidden)
+          break
       }
     }
-  }, [ask, captureShot, replaceShots, resize])
+  }, [applyHiddenFromSharing, ask, captureShot, replaceShots, resize])
 
   // What the guests are shown of this window, kept up to date.
   useEffect(() => {
     fontSizeRef.current = fontSize
-    if (roleRef.current === 'host') stream.current?.shareState({ font_size: fontSize, captures: shots.length })
-  }, [fontSize, shots.length])
+    if (roleRef.current === 'host') {
+      stream.current?.shareState({
+        font_size: fontSize,
+        captures: shots.length,
+        hidden_from_sharing: hiddenFromSharing,
+      })
+    }
+  }, [fontSize, shots.length, hiddenFromSharing])
 
   const copySessionId = () => {
     void window.ms.copy(sessionId).then(
@@ -673,18 +701,23 @@ export function Session() {
           </IconButton>
           <IconButton
             label={withKey(
-              hiddenFromSharing
-                ? 'Session and caption windows hidden from screen sharing and the taskbar. Click to show them'
-                : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them',
+              isGuest
+                ? hostHidden
+                  ? "The host's session and caption windows are hidden from screen sharing and the taskbar. Click to show them"
+                  : "The host's session and caption windows are visible in screen sharing and the taskbar. Click to hide them"
+                : hiddenFromSharing
+                  ? 'Session and caption windows hidden from screen sharing and the taskbar. Click to show them'
+                  : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them',
               'hideFromSharing',
             )}
-            pressed={hiddenFromSharing}
+            pressed={isGuest ? hostHidden : hiddenFromSharing}
             onClick={toggleHiddenFromSharing}
+            disabled={isGuest && !canAct}
           >
             {/* A monitor, struck through while the windows are kept off it. */}
             <rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.5" />
             <path d="M5.5 13.75h5M8 11v2.75" />
-            {hiddenFromSharing ? <path d="M2 1.5l12 12" /> : null}
+            {(isGuest ? hostHidden : hiddenFromSharing) ? <path d="M2 1.5l12 12" /> : null}
           </IconButton>
           <IconButton
             label={withKey(`Smaller text, now ${fontSize}px`, 'fontSmaller')}

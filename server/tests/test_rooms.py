@@ -277,6 +277,31 @@ def test_a_guest_action_is_handed_to_the_host():
                 assert next_of(host_ws, "guest_action")["action"] == "font_larger"
 
 
+def test_a_guest_can_hide_the_hosts_windows_from_screen_sharing():
+    persistence, _, _ = accounts()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as host_ws:
+            host_hello(host_ws)
+            with client.websocket_connect("/v1/join") as guest_ws:
+                join(guest_ws)
+                guest_ws.send_json(
+                    {"type": "action", "action": "hide_from_sharing", "hidden": True}
+                )
+                action = next_of(host_ws, "guest_action")
+                assert (action["action"], action["hidden"]) == ("hide_from_sharing", True)
+                # The host does it and says so; the guest's button follows.
+                host_ws.send_json(
+                    {"type": "share_state", "state": {"font_size": 15, "hidden_from_sharing": True}}
+                )
+                assert next_of(guest_ws, "host_state")["state"] == {
+                    "font_size": 15,
+                    "hidden_from_sharing": True,
+                }
+                # A bare toggle is refused: the value has to be said.
+                guest_ws.send_json({"type": "action", "action": "hide_from_sharing"})
+                assert next_of(guest_ws, "warning")["code"] == "bad_action"
+
+
 def test_an_unknown_action_is_refused_to_the_guest():
     persistence, _, _ = accounts()
     with make_client(persistence=persistence) as client:

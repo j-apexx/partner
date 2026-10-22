@@ -107,8 +107,9 @@ class Ask(TypedDict):
 
 
 class ShareState(TypedDict):
-    """A shared session's host display state, shown to its guests: the answers' text size and
-    how many screenshots are waiting in the capture queue. Sent whenever either changes."""
+    """A shared session's host display state, shown to its guests: the answers' text size, how
+    many screenshots are waiting in the capture queue, and whether the host's windows are hidden
+    from screen sharing. Sent whenever any of them changes."""
 
     type: Literal["share_state"]
     state: HostState
@@ -117,6 +118,8 @@ class ShareState(TypedDict):
 class HostState(TypedDict, total=False):
     font_size: int
     captures: int
+    #: Whether the host's session and caption windows are kept out of screen sharing.
+    hidden_from_sharing: bool
 
 
 class Screen(TypedDict):
@@ -339,9 +342,16 @@ class Guests(TypedDict):
 
 
 #: What a guest can have its host do: ask, answer from the screen, capture the screen, clear
-#: the captures, and make the answers' text larger or smaller.
+#: the captures, make the answers' text larger or smaller, and hide the host's windows from
+#: screen sharing or show them again.
 GuestActionName = Literal[
-    "ask", "ask_screen", "capture", "clear_captures", "font_larger", "font_smaller"
+    "ask",
+    "ask_screen",
+    "capture",
+    "clear_captures",
+    "font_larger",
+    "font_smaller",
+    "hide_from_sharing",
 ]
 
 
@@ -349,13 +359,15 @@ class GuestAction(TypedDict):
     """To a shared session's host: a guest pressed something. Do it as if it were pressed here.
 
     An ``ask`` or ``ask_screen`` carries what the guest typed as ``question``; send it with the
-    ask, with ``asked_by`` set to the guest's id.
+    ask, with ``asked_by`` set to the guest's id. A ``hide_from_sharing`` carries ``hidden``, the
+    value to set -- not a toggle, so two people pressing it at once agree.
     """
 
     type: Literal["guest_action"]
     action: GuestActionName
     guest: GuestInfo
     question: NotRequired[str]
+    hidden: NotRequired[bool]
 
 
 ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | ShareState | Bye
@@ -394,6 +406,8 @@ class Action(TypedDict):
     type: Literal["action"]
     action: GuestActionName
     question: NotRequired[str]
+    #: For ``hide_from_sharing``, required: hide the host's windows, or show them.
+    hidden: NotRequired[bool]
 
 
 class SharedAnswer(TypedDict):

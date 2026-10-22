@@ -3,7 +3,8 @@
 The host is the desktop client that is streaming the meeting's audio, on ``/v1/stream``. A guest
 is another signed-in client, on ``/v1/join``, that sees what the host sees -- the live captions
 and every answer, as they are written -- and can do what the host can: ask, answer from the
-screen, capture the screen, make the answers' text larger or smaller.
+screen, capture the screen, make the answers' text larger or smaller, hide the host's windows
+from screen sharing.
 
 **The host does the guest's actions; this module only relays them.** An ask is answered from the
 host's transcript, with the host's profile, and a screen ask reads the host's screen -- so a
@@ -59,12 +60,24 @@ GUEST_QUEUE_SIZE = 2000
 HOST_GRACE_S = 120.0
 
 #: What a guest may ask the host to do. The rest of the toolbar -- the caption window, collapsing,
-#: hiding from screen sharing, ending -- is about the guest's own windows and stays on its side.
+#: ending -- is about the guest's own windows and stays on its side.
+#:
+#: ``hide_from_sharing`` carries the value wanted (``hidden``) rather than toggling: two people
+#: pressing it at once then agree, instead of flipping it back and forth.
 GUEST_ACTIONS = frozenset(
-    {"ask", "ask_screen", "capture", "clear_captures", "font_larger", "font_smaller"}
+    {
+        "ask",
+        "ask_screen",
+        "capture",
+        "clear_captures",
+        "font_larger",
+        "font_smaller",
+        "hide_from_sharing",
+    }
 )
 #: The host display state a guest is shown, and nothing else the host might send.
-HOST_STATE_KEYS = ("font_size", "captures")
+HOST_STATE_INTS = ("font_size", "captures")
+HOST_STATE_BOOLS = ("hidden_from_sharing",)
 
 #: WebSocket close codes for a guest the room lets go of.
 CLOSE_ENDED = 1000
@@ -248,14 +261,18 @@ class Room:
         )
 
     def on_host_state(self, host_key: object, state: object) -> None:
-        """The host's display state changed: its text size, its capture queue."""
+        """The host's display state changed: its text size, its capture queue, and whether its
+        windows are hidden from screen sharing."""
         if host_key is not self._host_key or self.ended or not isinstance(state, dict):
             return
         cleaned = {
             key: value
-            for key in HOST_STATE_KEYS
+            for key in HOST_STATE_INTS
             if isinstance(value := state.get(key), int) and not isinstance(value, bool)
         }
+        cleaned.update(
+            {key: value for key in HOST_STATE_BOOLS if isinstance(value := state.get(key), bool)}
+        )
         if cleaned == self.state:
             return
         self.state = cleaned
@@ -385,6 +402,16 @@ class Room:
                 {"type": "warning", "code": "bad_action", "message": f"unknown action {action!r}"}
             )
             return
+        hidden = msg.get("hidden")
+        if action == "hide_from_sharing" and not isinstance(hidden, bool):
+            guest.send(
+                {
+                    "type": "warning",
+                    "code": "bad_action",
+                    "message": "hide_from_sharing needs hidden: true or false",
+                }
+            )
+            return
         if self._send_to_host is None:
             guest.send(
                 {
@@ -398,6 +425,8 @@ class Room:
         question = msg.get("question")
         if action in ("ask", "ask_screen") and isinstance(question, str) and question.strip():
             forwarded["question"] = question.strip()[:MAX_QUESTION_CHARS]
+        if action == "hide_from_sharing":
+            forwarded["hidden"] = hidden
         self._send_to_host(forwarded)
 
     def snapshot(self, guest: Guest) -> dict:
