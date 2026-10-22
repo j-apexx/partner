@@ -151,7 +151,7 @@ async def stream(ws: WebSocket) -> None:
         room = state.rooms.host(
             session_id,
             owner_id=account.id,
-            host_name=account.name or account.email,
+            host_name=account.display_name,
             host_key=session,
             send=session.deliver,
         )

@@ -74,7 +74,7 @@ async def join(ws: WebSocket) -> None:
         await _close_with_error(ws, "unknown_session", "no live session with that id", status=1008)
         return
     try:
-        guest = room.join(account.id, account.name or account.email)
+        guest = room.join(account.id, account.display_name)
     except RoomFull:
         await _close_with_error(
             ws, "room_full", "that session has as many guests as it can take", status=1008

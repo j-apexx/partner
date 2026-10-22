@@ -8,6 +8,7 @@ that an unknown email costs the same as a wrong password -- are properties of th
 from __future__ import annotations
 
 import threading
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -19,7 +20,7 @@ import routes.fields
 from app import create_app
 from auth import LoginThrottle, hash_token
 from config import LlmSettings, Settings
-from store.control import NEEDS_MIGRATION, NULL_CONTROL, NullControlStore
+from store.control import NEEDS_MIGRATION, NULL_CONTROL, Account, NullControlStore
 
 TEST_SETTINGS = {
     "caption_engine": "off",
@@ -443,3 +444,18 @@ def test_an_approved_signup_can_log_in():
         assert approved.json()["approved_at"] is not None
         again = login(client, email="candidate@example.com", password=NEW_ACCOUNT["password"])
         assert again.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        ("Ann Lee", "Ann Lee"),
+        ("  Ann  ", "Ann"),
+        ("ann@example.com", "ann"),
+        ("ANN@example.com", "ann"),
+        ("", "ann"),
+    ],
+)
+def test_a_session_shows_a_name_and_never_an_email(name: str, shown: str) -> None:
+    account = Account(id=uuid.uuid4(), email="ann@example.com", name=name, role="user")
+    assert account.display_name == shown

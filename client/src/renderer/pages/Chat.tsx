@@ -11,7 +11,16 @@
  * Like the caption window, it follows the session window's switch for hiding from screen sharing.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
 
 import { MAX_CHAT_CHARS, type ChatMessage } from '@shared/protocol'
 import { isMine } from '@shared/share'
@@ -22,12 +31,16 @@ import { Button } from '../ui'
 const drag = { WebkitAppRegion: 'drag' } as CSSProperties
 const noDrag = { WebkitAppRegion: 'no-drag' } as CSSProperties
 
+// The message box grows with what is typed, up to this many lines, then scrolls.
+const MAX_INPUT_LINES = 6
+
 const EMPTY: ChatSnapshot = { messages: [], role: null, me: null, hostName: null, guests: 0, canSend: false }
 
 export function Chat() {
   const [state, setState] = useState<ChatSnapshot>(EMPTY)
   const [draft, setDraft] = useState('')
   const scroller = useRef<HTMLDivElement | null>(null)
+  const input = useRef<HTMLTextAreaElement | null>(null)
   // Follow new messages only while the view is at the bottom; scrolling up to reread stops it.
   const following = useRef(true)
 
@@ -51,12 +64,33 @@ export function Chat() {
     if (element) following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24
   }
 
-  const send = (event: FormEvent) => {
-    event.preventDefault()
+  // Fit the message box to its text, between one line and MAX_INPUT_LINES.
+  useLayoutEffect(() => {
+    const element = input.current
+    if (!element) return
+    element.style.height = 'auto'
+    const style = getComputedStyle(element)
+    const line = parseFloat(style.lineHeight) || 18
+    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+    const border = element.offsetHeight - element.clientHeight
+    // scrollHeight counts the padding but not the border; the box is border-box.
+    element.style.height = `${Math.min(element.scrollHeight, line * MAX_INPUT_LINES + padding) + border}px`
+  }, [draft])
+
+  const send = (event?: FormEvent) => {
+    event?.preventDefault()
     const text = draft.trim()
     if (!text || !state.canSend) return
     window.ms.chat.send(text)
     setDraft('')
+  }
+
+  // Enter sends; Shift+Enter starts a new line. Not while an input method is still composing.
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault()
+      send()
+    }
   }
 
   const title =
@@ -101,15 +135,18 @@ export function Chat() {
         )}
       </div>
 
-      <form onSubmit={send} className="flex shrink-0 items-center gap-1.5 border-t border-white/[0.06] px-2.5 py-2">
-        <input
+      <form onSubmit={send} className="flex shrink-0 items-end gap-1.5 border-t border-white/[0.06] px-2.5 py-2">
+        <textarea
+          ref={input}
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
-          placeholder={state.canSend ? 'Message everyone in this session…' : 'Not connected'}
+          onKeyDown={onKeyDown}
+          rows={1}
+          placeholder={state.canSend ? 'Message everyone… (Shift+Enter for a new line)' : 'Not connected'}
           aria-label="Chat message"
           maxLength={MAX_CHAT_CHARS}
           autoFocus
-          className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
+          className="min-w-0 flex-1 resize-none rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-[5px] text-[13px] leading-[18px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
         />
         <Button type="submit" variant="primary" size="sm" disabled={!state.canSend || !draft.trim()}>
           Send

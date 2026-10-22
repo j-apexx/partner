@@ -125,7 +125,10 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
 - **Chat**, the speech bubble (`Ctrl+Alt+T`), on a shared session (the host's and every guest's). It opens a
   chat window with everyone in the session, beside the overlay, or closes it. The session window
   keeps the socket and relays for it (`main/chat.ts`). A message that arrives while the chat
-  window is closed counts on the bubble's badge and shows as a notice for a few seconds.
+  window is closed counts on the bubble's badge and shows as a notice for a few seconds. Enter
+  sends; Shift+Enter starts a new line. Everyone is shown by their account name, never their
+  email: an account with no name (made by `adduser` without `--name`) shows the part of its email
+  before the @.
 
 ### Sharing a session
 

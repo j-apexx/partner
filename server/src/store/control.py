@@ -93,6 +93,16 @@ class Account:
     def is_admin(self) -> bool:
         return self.role == "admin"
 
+    @property
+    def display_name(self) -> str:
+        """The name others in a shared session see. An account made without one has its email
+        stored as its name (see ``adduser``); it is shown the part before the @ instead, so a
+        session never shows anyone's email address."""
+        name = self.name.strip()
+        if name and name.casefold() != self.email.casefold():
+            return name
+        return self.email.split("@", 1)[0] or self.email
+
 
 @dataclass(frozen=True, slots=True)
 class Credentials:
