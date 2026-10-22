@@ -152,6 +152,8 @@ export function Session() {
   const [chatOpen, setChatOpen] = useState(false)
   const chatOpenRef = useRef(false)
   const [unread, setUnread] = useState(0)
+  // Whether this session has a chat, for the hotkey's listener.
+  const chatAvailableRef = useRef(false)
   // Whether this window and the caption window are kept out of the meeting's screen share.
   // Remembered across sessions; read from the settings on open.
   const [hiddenFromSharing, setHiddenFromSharing] = useState(false)
@@ -593,6 +595,10 @@ export function Session() {
         case 'captions':
           window.ms.captions.toggle()
           break
+        case 'chat':
+          // Only a shared session has a chat to open.
+          if (chatAvailableRef.current) window.ms.chat.toggle()
+          break
         case 'collapse':
           setCollapsed((previous) => !previous)
           break
@@ -658,6 +664,7 @@ export function Session() {
   // Chat is for a shared session. A guest's goes on while the host is reconnecting.
   const chatAvailable = isGuest || shareable
   const canChat = chatAvailable && connection === 'open' && !ended
+  chatAvailableRef.current = chatAvailable
 
   // Who is chatting, for the chat window, kept up to date.
   useEffect(() => {
@@ -835,13 +842,14 @@ export function Session() {
           {/* The chat window, on a shared session, with how many messages are unread. */}
           {chatAvailable ? (
             <IconButton
-              label={
+              label={withKey(
                 chatOpen
                   ? 'Close the chat window'
                   : unread
                     ? `Open the chat window: ${unread} unread ${unread === 1 ? 'message' : 'messages'}`
-                    : 'Open the chat window, to write to everyone in this session'
-              }
+                    : 'Open the chat window, to write to everyone in this session',
+                'chat',
+              )}
               pressed={chatOpen}
               onClick={() => window.ms.chat.toggle()}
               badge={unread || undefined}

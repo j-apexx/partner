@@ -122,7 +122,7 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
 - **Collapse** to the header, and **End session**.
 - **Copy the session ID**, the chain link, for someone to join with (signed in only). While
   anyone is joined, a **people icon** beside it counts them; clicking it names them.
-- **Chat**, the speech bubble, on a shared session (the host's and every guest's). It opens a
+- **Chat**, the speech bubble (`Ctrl+Alt+T`), on a shared session (the host's and every guest's). It opens a
   chat window with everyone in the session, beside the overlay, or closes it. The session window
   keeps the socket and relays for it (`main/chat.ts`). A message that arrives while the chat
   window is closed counts on the bubble's badge and shows as a notice for a few seconds.

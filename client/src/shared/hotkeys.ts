@@ -15,6 +15,7 @@ export type HotkeyAction =
   | 'fontLarger'
   | 'fontSmaller'
   | 'captions'
+  | 'chat'
   | 'collapse'
   | 'hideFromSharing'
 
@@ -38,6 +39,11 @@ export const HOTKEY_ACTIONS: readonly HotkeyInfo[] = [
   { action: 'fontLarger', label: 'Larger text', description: "Make the answers' text one size bigger." },
   { action: 'fontSmaller', label: 'Smaller text', description: "Make the answers' text one size smaller." },
   { action: 'captions', label: 'Live captions', description: 'Open or close the live caption window.' },
+  {
+    action: 'chat',
+    label: 'Chat window',
+    description: 'Open or close the chat window of a shared session, to write to everyone in it.',
+  },
   { action: 'collapse', label: 'Minimize the session window', description: 'Shrink the session window to its header, or open it back up.' },
   {
     action: 'hideFromSharing',
@@ -53,6 +59,7 @@ export const DEFAULT_HOTKEYS: Hotkeys = {
   fontLarger: 'Control+Alt+=',
   fontSmaller: 'Control+Alt+-',
   captions: 'Control+Alt+C',
+  chat: 'Control+Alt+T',
   collapse: 'Control+Alt+M',
   hideFromSharing: 'Control+Alt+H',
 }
