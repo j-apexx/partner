@@ -110,7 +110,6 @@ export function Session() {
   const draftRef = useRef('')
 
   const stream = useRef<StreamSession | null>(null)
-  const questionBox = useRef<HTMLInputElement | null>(null)
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
@@ -308,11 +307,6 @@ export function Session() {
           break
         case 'capture':
           void captureShot()
-          break
-        case 'askQuestion':
-          // The main process has already brought the window forward; the box needs it open.
-          setCollapsed(false)
-          requestAnimationFrame(() => questionBox.current?.focus())
           break
         case 'fontLarger':
           resize(FONT_STEP)
@@ -576,14 +570,9 @@ export function Session() {
         }`}
       >
         <input
-          ref={questionBox}
           value={draft}
           onChange={(event) => editDraft(event.target.value)}
-          placeholder={
-            keyOf('askQuestion')
-              ? `Type a question to ask instead (${keyOf('askQuestion')})…`
-              : 'Type a question to ask instead…'
-          }
+          placeholder="Type a question to ask instead…"
           aria-label="Your question"
           maxLength={2000}
           className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"

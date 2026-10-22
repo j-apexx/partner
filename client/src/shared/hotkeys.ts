@@ -11,7 +11,6 @@
 export type HotkeyAction =
   | 'ask'
   | 'askScreen'
-  | 'askQuestion'
   | 'capture'
   | 'fontLarger'
   | 'fontSmaller'
@@ -30,11 +29,6 @@ export interface HotkeyInfo {
 /** In the order the settings page lists them. */
 export const HOTKEY_ACTIONS: readonly HotkeyInfo[] = [
   { action: 'ask', label: 'Ask', description: 'Answer what the interviewer just asked, or what is typed in the question box.' },
-  {
-    action: 'askQuestion',
-    label: 'Ask with a question',
-    description: 'Bring the session window forward with the cursor in its question box, to type a question and press Enter.',
-  },
   {
     action: 'askScreen',
     label: 'Answer from the screen',
@@ -56,7 +50,6 @@ export const DEFAULT_HOTKEYS: Hotkeys = {
   ask: 'Control+Space',
   askScreen: 'Control+Shift+Space',
   capture: 'Control+Alt+Space',
-  askQuestion: 'Control+Alt+Q',
   fontLarger: 'Control+Alt+=',
   fontSmaller: 'Control+Alt+-',
   captions: 'Control+Alt+C',

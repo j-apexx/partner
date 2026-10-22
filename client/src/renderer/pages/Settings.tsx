@@ -47,45 +47,83 @@ export function Settings({
   onUser: (user: Account) => void
 }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <div className="mx-auto w-full max-w-2xl px-5 py-5">
-        <div className="mb-4 flex items-center gap-2">
-          <Button variant="subtle" size="sm" onClick={onClose} aria-label="Back to sessions" title="Back to sessions">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    <div className="flex min-h-0 flex-1">
+      {/* The tabs, down the left: a settings page grows by tabs, and a column of them has room
+          to. */}
+      <nav className="flex w-52 shrink-0 flex-col border-r border-white/[0.06] p-3">
+        <div className="mb-3 flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Back to sessions"
+            title="Back to sessions"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M10 3L5 8l5 5" />
             </svg>
-            Back
-          </Button>
+          </button>
           <h2 className="text-[15px] font-semibold tracking-tight">Settings</h2>
         </div>
-
-        <div className="mb-4 flex gap-1 rounded-lg bg-white/[0.03] p-1 ring-1 ring-inset ring-white/[0.06]" role="tablist">
-          {(
-            [
-              ['profile', 'Profile'],
-              ['hotkeys', 'Hotkeys'],
-            ] as const
-          ).map(([key, label]) => (
+        <div className="flex flex-col gap-0.5" role="tablist" aria-orientation="vertical">
+          {TABS.map(({ key, label, icon }) => (
             <button
               key={key}
               type="button"
               role="tab"
               aria-selected={tab === key}
               onClick={() => onTab(key)}
-              className={`flex-1 rounded-md px-3 py-1.5 text-[13px] font-medium transition-colors ${
-                tab === key ? 'bg-white/[0.08] text-zinc-100 shadow-sm' : 'text-zinc-500 hover:text-zinc-200'
+              className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-colors ${
+                tab === key
+                  ? 'bg-white/[0.08] text-zinc-100'
+                  : 'text-zinc-500 hover:bg-white/[0.03] hover:text-zinc-200'
               }`}
             >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={tab === key ? 'text-accent-400' : ''}>
+                {icon}
+              </svg>
               {label}
             </button>
           ))}
         </div>
+      </nav>
 
-        {tab === 'profile' ? <ProfileTab user={user} onUser={onUser} /> : <HotkeysTab />}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-2xl px-6 py-5">
+          <h3 className="mb-4 text-[15px] font-semibold tracking-tight">
+            {TABS.find(({ key }) => key === tab)?.label}
+          </h3>
+          {tab === 'profile' ? <ProfileTab user={user} onUser={onUser} /> : <HotkeysTab />}
+        </div>
       </div>
     </div>
   )
 }
+
+const TABS: readonly { key: SettingsTab; label: string; icon: React.ReactNode }[] = [
+  {
+    key: 'profile',
+    label: 'Profile',
+    // A head and shoulders.
+    icon: (
+      <>
+        <circle cx="8" cy="5.5" r="2.75" />
+        <path d="M2.75 13.75c.5-2.6 2.6-4.25 5.25-4.25s4.75 1.65 5.25 4.25" />
+      </>
+    ),
+  },
+  {
+    key: 'hotkeys',
+    label: 'Hotkeys',
+    // A keyboard.
+    icon: (
+      <>
+        <rect x="1.75" y="3.75" width="12.5" height="8.5" rx="1.5" />
+        <path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M12 6.5h.01M5.5 9.5h5" />
+      </>
+    ),
+  },
+]
 
 // ---------------------------------------------------------------- Profile
 

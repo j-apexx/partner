@@ -122,7 +122,7 @@ window is Teams, not this app. `Ctrl+Shift+Space`, or the viewfinder button in t
 asks **from the screen** instead (see "What is on screen" below). `Ctrl+Alt+Space`, or the
 camera button, **captures** the screen into a queue for the next screen ask without asking
 anything; the camera shows how many are waiting. Those are the defaults; Settings › Hotkeys
-changes them, and also sets keys for typing a question (`Ctrl+Alt+Q`), larger and smaller text
+changes them, and also sets keys for larger and smaller text
 (`Ctrl+Alt+=` / `Ctrl+Alt+-`), the live caption window (`Ctrl+Alt+C`), collapsing the
 overlay (`Ctrl+Alt+M`) and hiding the windows from screen sharing (`Ctrl+Alt+H`). All of them are global while a session runs.
 

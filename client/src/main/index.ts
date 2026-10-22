@@ -337,12 +337,6 @@ function registerHotkey(accelerator: string, action: HotkeyAction): void {
     registered = globalShortcut.register(accelerator, () => {
       const window = sessionWindow()
       if (!window) return
-      // Typing a question needs the keyboard, which is the meeting app's until this window
-      // takes it.
-      if (action === 'askQuestion') {
-        window.show()
-        window.focus()
-      }
       window.webContents.send('ms:event:hotkey', action)
     })
   } catch {
