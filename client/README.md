@@ -90,10 +90,6 @@ src/
 └── renderer/   React: three pages, the audio pipeline, the WebSocket
 ```
 
-At launch a small splash window (`main/splash.ts`, a static page with no bundle) opens at once,
-while the main window loads hidden behind it. The main window replaces it once sign-in or the
-dashboard has rendered, or after twelve seconds whatever it shows.
-
 Three decisions are worth knowing before reading it.
 
 **HTTP goes through the main process; the WebSocket does not.** A `fetch` from the renderer

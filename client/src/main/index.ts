@@ -38,15 +38,12 @@ import {
   broadcast,
   captionsWindow,
   chatWindow,
-  mainRendered,
-  mainWindow,
   setHiddenFromSharing,
   setSessionCollapsed,
   sessionDragEnd,
   sessionDragMove,
   sessionDragStart,
   openMain,
-  openSplash,
   sessionWindow,
   toggleCaptions,
   toggleChat,
@@ -204,9 +201,6 @@ function register(): void {
     if (window) window.isMaximized() ? window.unmaximize() : window.maximize()
   })
   ipcMain.on('ms:window:close', (event) => sender(event)?.close())
-  ipcMain.on('ms:window:ready', (event) => {
-    if (sender(event) === mainWindow()) mainRendered()
-  })
   // The transcript: the session window sends each line, the caption window shows them.
   ipcMain.on('ms:captions:push', (event, line: CaptionEvent) => {
     if (sender(event) !== sessionWindow() || !line || typeof line.text !== 'string') return
@@ -527,7 +521,6 @@ app.whenReady().then(() => {
 
   register()
   serveLoopbackAudio()
-  openSplash()
   openMain()
 
   app.on('activate', () => {
