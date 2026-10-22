@@ -81,9 +81,11 @@ const bridge = {
   },
 
   auth: {
-    signIn: (email: string, password: string) => invoke<Account>('ms:auth:signIn', email, password),
-    signUp: (email: string, name: string, password: string) =>
-      invoke<Account>('ms:auth:signUp', email, name, password),
+    /** `remember`: stay signed in across launches. Otherwise until the app quits. */
+    signIn: (email: string, password: string, remember: boolean) =>
+      invoke<Account>('ms:auth:signIn', email, password, remember),
+    signUp: (email: string, name: string, password: string, remember: boolean) =>
+      invoke<Account>('ms:auth:signUp', email, name, password, remember),
     signOut: () => invoke<void>('ms:auth:signOut'),
     /** Whoever this install is signed in as, from the stored (unexpired) token. */
     current: () => invoke<Account | null>('ms:auth:session'),

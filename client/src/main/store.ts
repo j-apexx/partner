@@ -12,6 +12,11 @@
  * so once, rather than refusing to stay signed in. The token is a 12-hour bearer credential for
  * a transcript store, which is worth protecting and is not worth losing a working client over.
  *
+ * **Only a remembered sign-in reaches the disk.** "Remember me" on the sign-in page decides it:
+ * unticked, which is the default, the token is held in memory alone and revoked when the app
+ * quits, so the next launch starts at the sign-in page. A file from an older build, which saved
+ * every sign-in, has no `remember` on it and is treated the same way.
+ *
  * `expiresAt` is stored with it and checked on load, so a token the server would reject is never
  * presented: the client knows it is signed out before it asks. The server still decides, every
  * request -- this is what stops the first launch of the morning being four 401s.
@@ -30,6 +35,8 @@ export interface StoredSession {
   token: string
   expiresAt: string
   user: Account
+  /** "Remember me": kept on disk across launches. Otherwise memory only, and revoked on quit. */
+  remember: boolean
 }
 
 interface Persisted {
@@ -40,6 +47,7 @@ interface Persisted {
     encrypted: boolean
     expiresAt: string
     user: Account
+    remember?: boolean
   } | null
 }
 
@@ -68,6 +76,8 @@ export const DEFAULT_SETTINGS: ClientSettings = {
 let file = ''
 let state: Persisted = { settings: { ...DEFAULT_SETTINGS }, session: null }
 let warnedAboutPlaintext = false
+/** A sign-in found on disk that was not remembered, for the main process to revoke. */
+let forgotten: string | null = null
 /** The text a new profile starts from. */
 export function starterPrompt(): string {
   return DEFAULT_SYSTEM_PROMPT
@@ -103,13 +113,20 @@ export function load(): void {
     if (typeof askShortcut === 'string' && askShortcut !== OLD_ASK_SHORTCUT) legacy.ask = askShortcut
     if (typeof screenAskShortcut === 'string') legacy.askScreen = screenAskShortcut
     if (typeof screenCaptureShortcut === 'string') legacy.capture = screenCaptureShortcut
+    const onDisk = parsed.session ?? null
     state = {
       settings: {
         ...DEFAULT_SETTINGS,
         ...stored,
         hotkeys: withDefaults({ ...legacy, ...(stored.hotkeys ?? {}) }),
       },
-      session: parsed.session ?? null,
+      session: onDisk?.remember === true ? onDisk : null,
+    }
+    if (onDisk && onDisk.remember !== true) {
+      // Saved by an older build, which kept every sign-in: this launch starts signed out, and
+      // the token is handed over to be revoked rather than left valid until it expires.
+      forgotten = decryptToken(onDisk)
+      save()
     }
   } catch {
     // Unparseable, half-written, or from a future build. Defaults and signed out is the safe
@@ -121,7 +138,9 @@ export function load(): void {
 function save(): void {
   const temp = `${file}.tmp`
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 })
+  // A sign-in that is not remembered stays in memory.
+  const onDisk: Persisted = { ...state, session: state.session?.remember ? state.session : null }
+  writeFileSync(temp, JSON.stringify(onDisk, null, 2), { mode: 0o600 })
   // Rename, so a crash mid-write cannot leave a truncated file that logs somebody out.
   renameSync(temp, file)
 }
@@ -150,23 +169,37 @@ export function session(): StoredSession | null {
   // An expired token authenticates nobody; presenting it would just be a 401.
   if (new Date(stored.expiresAt).getTime() <= Date.now()) return null
   const token = decryptToken(stored)
-  return token ? { token, expiresAt: stored.expiresAt, user: stored.user } : null
+  return token
+    ? { token, expiresAt: stored.expiresAt, user: stored.user, remember: stored.remember === true }
+    : null
+}
+
+/** The token of a sign-in found on disk but not remembered, once, so it can be revoked. */
+export function takeForgottenToken(): string | null {
+  const token = forgotten
+  forgotten = null
+  return token
 }
 
 export function setSession(next: StoredSession | null): void {
   if (next === null) {
     state.session = null
   } else {
-    state.session = { ...encryptToken(next.token), expiresAt: next.expiresAt, user: next.user }
+    state.session = {
+      ...encryptToken(next.token, next.remember),
+      expiresAt: next.expiresAt,
+      user: next.user,
+      remember: next.remember,
+    }
   }
   save()
 }
 
-function encryptToken(token: string): { token: string; encrypted: boolean } {
+function encryptToken(token: string, toDisk: boolean): { token: string; encrypted: boolean } {
   if (safeStorage.isEncryptionAvailable()) {
     return { token: safeStorage.encryptString(token).toString('base64'), encrypted: true }
   }
-  if (!warnedAboutPlaintext) {
+  if (toDisk && !warnedAboutPlaintext) {
     warnedAboutPlaintext = true
     console.warn(
       'no OS keyring is available, so the bearer token is stored in plaintext in ' +

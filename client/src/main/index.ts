@@ -78,8 +78,16 @@ function handle<T>(channel: string, handler: (...args: never[]) => Promise<T> | 
 
 // ---------------------------------------------------------------- the API, as the renderer sees it
 
-function accountOf(response: { token: string; expires_at: string; user: Account }): Account {
-  store.setSession({ token: response.token, expiresAt: response.expires_at, user: response.user })
+function accountOf(
+  response: { token: string; expires_at: string; user: Account },
+  remember: boolean,
+): Account {
+  store.setSession({
+    token: response.token,
+    expiresAt: response.expires_at,
+    user: response.user,
+    remember,
+  })
   setBearer(response.token)
   return response.user
 }
@@ -87,7 +95,7 @@ function accountOf(response: { token: string; expires_at: string; user: Account 
 function register(): void {
   handle('ms:health', () => api<Health>('/healthz', { token: null, anonymous: true }))
 
-  handle('ms:auth:signIn', async (email: string, password: string) =>
+  handle('ms:auth:signIn', async (email: string, password: string, remember: boolean) =>
     accountOf(
       await api('/v1/auth/login', {
         method: 'POST',
@@ -95,10 +103,11 @@ function register(): void {
         token: null,
         anonymous: true,
       }),
+      remember === true,
     ),
   )
 
-  handle('ms:auth:signUp', async (email: string, name: string, password: string) =>
+  handle('ms:auth:signUp', async (email: string, name: string, password: string, remember: boolean) =>
     accountOf(
       await api('/v1/auth/signup', {
         method: 'POST',
@@ -106,6 +115,7 @@ function register(): void {
         token: null,
         anonymous: true,
       }),
+      remember === true,
     ),
   )
 
@@ -138,6 +148,7 @@ function register(): void {
         method: 'POST',
         body: { current_password: currentPassword, new_password: newPassword },
       }),
+      store.session()?.remember ?? false,
     ),
   )
 
@@ -420,6 +431,10 @@ app.whenReady().then(() => {
     broadcast('ms:event:signedOut')
   })
 
+  // A sign-in an older build left on disk without "remember me": revoked, not just forgotten.
+  const forgotten = store.takeForgottenToken()
+  if (forgotten) void revoke(forgotten)
+
   register()
   serveLoopbackAudio()
   openMain()
@@ -434,6 +449,32 @@ app.on('window-all-closed', () => {
   // quitting, and an invisible process holding a global hotkey is the worst of both.
   if (process.platform !== 'darwin') app.quit()
 })
+
+/**
+ * Quitting signs out a sign-in that was not remembered: the token is revoked on the server, not
+ * only dropped here, so it is dead rather than valid for the rest of its twelve hours. Held up
+ * for at most REVOKE_ON_QUIT_MS -- an unreachable server must not stop the app closing.
+ */
+const REVOKE_ON_QUIT_MS = 1500
+let signingOutToQuit = false
+
+app.on('before-quit', (event) => {
+  const stored = store.session()
+  if (signingOutToQuit || !stored || stored.remember) return
+  event.preventDefault()
+  signingOutToQuit = true
+  store.setSession(null)
+  setBearer(null)
+  void Promise.race([
+    revoke(stored.token),
+    new Promise((resolve) => setTimeout(resolve, REVOKE_ON_QUIT_MS)),
+  ]).finally(() => app.quit())
+})
+
+/** Revoke a token on the server, best effort: a failure costs nothing but its expiry. */
+async function revoke(token: string): Promise<void> {
+  await api('/v1/auth/logout', { method: 'POST', token, anonymous: true }).catch(() => undefined)
+}
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll()

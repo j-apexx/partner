@@ -104,7 +104,8 @@ server rather than guessing.
 make run-client      # Electron + React, needs Node >= 20.19
 ```
 
-Three screens. **Sign in or sign up** against the server URL you type there. The **dashboard**
+Three screens. **Sign in or sign up** against the server URL you type there. A sign-in lasts
+until the app quits, and the next launch asks again, unless you tick **Remember me**. The **dashboard**
 lists your past sessions (open one to see the profile it was started with and its transcript),
 holds your **profiles** — saved prompts saying who you are and what role you are going for, which
 is a constant you edit in `config.py` on the CLI — and has one button: start a session with the

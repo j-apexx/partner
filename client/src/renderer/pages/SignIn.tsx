@@ -4,6 +4,9 @@
  * The sign-up tab is offered only when `/healthz` says `signup: true`. That is a server setting
  * (`MS_SIGNUP_ENABLED`), and reading it up front is the difference between not offering a tab
  * and offering one that 403s after somebody has typed their password into it.
+ *
+ * "Remember me", unticked by default, is what keeps you signed in across launches. Without it
+ * the sign-in lasts until the app quits, and the next launch comes back here.
  */
 
 import { useEffect, useState } from 'react'
@@ -19,6 +22,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
   const [email, setEmail] = useState('')
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
+  const [remember, setRemember] = useState(false)
   const [health, setHealth] = useState<Health | null>(null)
   // Only for the status line: a failed health check gets no banner.
   const [healthFailed, setHealthFailed] = useState(false)
@@ -50,8 +54,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
     try {
       const user =
         tab === 'signin'
-          ? await window.ms.auth.signIn(email, password)
-          : await window.ms.auth.signUp(email, name, password)
+          ? await window.ms.auth.signIn(email, password, remember)
+          : await window.ms.auth.signUp(email, name, password, remember)
       onSignedIn(user)
     } catch (cause) {
       setError(messageOf(cause))
@@ -139,6 +143,28 @@ export function SignIn({ onSignedIn }: { onSignedIn: (user: Account) => void }) 
                 required
               />
             </Field>
+
+            <label className="flex cursor-pointer select-none items-center gap-2.5 text-[13px] text-zinc-300">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(event) => setRemember(event.target.checked)}
+                className="peer sr-only"
+              />
+              {/* Drawn rather than the native box, which ignores the dark theme. */}
+              <span
+                aria-hidden="true"
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded border border-white/15 bg-white/[0.03] text-white transition-colors peer-checked:border-accent-500 peer-checked:bg-accent-500 peer-focus-visible:ring-2 peer-focus-visible:ring-accent-500/60"
+              >
+                {remember ? (
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3.5 8.5l3 3 6-7" />
+                  </svg>
+                ) : null}
+              </span>
+              Remember me
+              <span className="text-xs text-zinc-500">· stay signed in when the app restarts</span>
+            </label>
           </div>
 
           {error ? <Banner kind="error">{error}</Banner> : null}
