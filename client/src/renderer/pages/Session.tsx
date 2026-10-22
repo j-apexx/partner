@@ -432,7 +432,6 @@ export function Session() {
           {shots.length ? (
             <button
               type="button"
-              title={`Clear the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`}
               aria-label={`Clear the ${shots.length} captured ${shots.length === 1 ? 'screenshot' : 'screenshots'}`}
               onClick={() => replaceShots([])}
               className="flex h-7 items-center rounded-md px-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
@@ -598,9 +597,10 @@ export function Session() {
 }
 
 /**
- * One toolbar button: an icon, with its name as the tooltip and the accessible label. `pressed`
- * marks a switch that is on; `primary` is the one action the window is for, marked by its
- * colour alone.
+ * One toolbar button: an icon, with its name as the accessible label. No hover tooltip: a
+ * tooltip popping up over the answers mid-interview is a distraction, and it would show in a
+ * screen share. `pressed` marks a switch that is on; `primary` is the one action the window is
+ * for, marked by its colour alone.
  */
 function IconButton({
   label,
@@ -633,7 +633,6 @@ function IconButton({
   return (
     <button
       type="button"
-      title={label}
       aria-label={label}
       aria-pressed={pressed}
       aria-expanded={expanded}

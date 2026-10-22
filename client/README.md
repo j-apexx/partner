@@ -109,7 +109,7 @@ header breaks two test suites rather than one client at runtime.
 `floating` level, parked top-right, dragged by its header. A normal window would sit behind
 Teams the moment you clicked back into it, which is every moment that matters.
 
-Its toolbar is icon buttons, each named in its tooltip:
+Its toolbar is icon buttons, with no hover tooltips (each is named for screen readers):
 - **Ask**, the spark.
 - **Answer from the screen**, the viewfinder. It sends the captured screenshots when there are
   any, and a fresh one when there are none.
