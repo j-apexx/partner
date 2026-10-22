@@ -122,6 +122,19 @@ class HostState(TypedDict, total=False):
     hidden_from_sharing: bool
 
 
+class ChatSend(TypedDict):
+    """A chat message to everyone in a shared session -- from the host on ``/v1/stream``, or
+    from a guest on ``/v1/join``. Ignored on an unshared session. At most ``MAX_CHAT_CHARS``
+    characters; it is not shown until the server sends it back as a ``Chat``."""
+
+    type: Literal["chat"]
+    text: str
+
+
+#: The longest chat message the server keeps; longer ones are cut.
+MAX_CHAT_CHARS = 1000
+
+
 class Screen(TypedDict):
     """The screenshot for an ask that said one was coming (``Ask.screen``).
 
@@ -334,6 +347,37 @@ class GuestInfo(TypedDict):
     name: str
 
 
+#: One chat message on a shared session: ``id`` is unique within the session, so a client sent
+#: one twice shows it once; ``at`` is the wall clock in epoch milliseconds; ``from`` is who sent
+#: it -- the host's id is ``"host"``, a guest's its ``GuestInfo.id``; ``host`` is true when the
+#: host sent it. The functional form, because ``from`` is a keyword.
+ChatMessage = TypedDict(
+    "ChatMessage",
+    {
+        "id": str,
+        "at": int,
+        "from": GuestInfo,
+        "text": str,
+        "host": NotRequired[bool],
+    },
+)
+
+
+class Chat(TypedDict):
+    """To the host and every guest: someone sent a chat message, the sender included."""
+
+    type: Literal["chat"]
+    message: ChatMessage
+
+
+class ChatHistory(TypedDict):
+    """To a host, when it connects to a session that has a chat already: every message kept,
+    oldest first, including ones sent while it was offline. Merge by id with what is shown."""
+
+    type: Literal["chat_history"]
+    messages: list[ChatMessage]
+
+
 class Guests(TypedDict):
     """To a shared session's host: who has joined, sent whenever that changes."""
 
@@ -370,7 +414,7 @@ class GuestAction(TypedDict):
     hidden: NotRequired[bool]
 
 
-ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | ShareState | Bye
+ClientMessage = Hello | Flush | SourceRestart | Ask | Screen | ShareState | ChatSend | Bye
 ServerMessage = (
     Loading
     | Ready
@@ -380,6 +424,8 @@ ServerMessage = (
     | AnswerEnd
     | Guests
     | GuestAction
+    | Chat
+    | ChatHistory
     | Warning_
     | Error
 )
@@ -430,7 +476,8 @@ class Joined(TypedDict):
     """A guest's first message: the session so far. Live messages follow it.
 
     ``finals`` carry ``n``, which counts the session's finals, so a guest that rejoins after a
-    dropped socket adds only the ones it does not have. ``answers`` are newest first.
+    dropped socket adds only the ones it does not have. ``answers`` are newest first; ``chat``
+    is oldest first.
     """
 
     type: Literal["joined"]
@@ -441,6 +488,7 @@ class Joined(TypedDict):
     finals: list[Transcript]
     partials: list[Transcript]
     answers: list[SharedAnswer]
+    chat: list[ChatMessage]
 
 
 class AnswerOpen(TypedDict):
@@ -474,7 +522,7 @@ class SessionEnded(TypedDict):
     reason: str
 
 
-GuestClientMessage = Join | Action | Bye
+GuestClientMessage = Join | Action | ChatSend | Bye
 GuestServerMessage = (
     Joined
     | Transcript
@@ -483,6 +531,7 @@ GuestServerMessage = (
     | AnswerEnd
     | HostStatus
     | HostStateMessage
+    | Chat
     | SessionEnded
     | Warning_
     | Error

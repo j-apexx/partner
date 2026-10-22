@@ -23,7 +23,7 @@ from test_stream import make_client, next_of, send_audio
 
 from auth import hash_token
 from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
-from rooms import GUEST_QUEUE_SIZE, MAX_GUESTS, Guest, Room
+from rooms import CHAT_BURST, GUEST_QUEUE_SIZE, MAX_GUESTS, Guest, Room
 
 HOST_TOKEN = "host-token"
 GUEST_TOKEN = "guest-token"
@@ -375,6 +375,82 @@ def test_a_full_session_refuses_one_more():
                 assert join(guest_ws)["code"] == "room_full"
 
 
+# ---------------------------------------------------------------- chat
+
+
+def test_the_host_and_its_guests_chat():
+    persistence, host, guest = accounts()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as host_ws:
+            host_hello(host_ws)
+            with client.websocket_connect("/v1/join") as guest_ws:
+                me = join(guest_ws)["you"]
+                guest_ws.send_json({"type": "chat", "text": "  mention the migration  "})
+                # Everyone gets it from the server, the sender included, so all agree on it.
+                to_host = next_of(host_ws, "chat")["message"]
+                assert next_of(guest_ws, "chat")["message"] == to_host
+                assert to_host["from"] == {"id": me["id"], "name": guest.name}
+                assert to_host["text"] == "mention the migration"
+                assert "host" not in to_host
+
+                host_ws.send_json({"type": "chat", "text": "on it"})
+                reply = next_of(guest_ws, "chat")["message"]
+                assert reply["from"] == {"id": "host", "name": host.name}
+                assert reply["host"] is True
+                assert next_of(host_ws, "chat")["message"] == reply
+
+                # A blank one is dropped; the next one still arrives.
+                guest_ws.send_json({"type": "chat", "text": "   "})
+                guest_ws.send_json({"type": "chat", "text": "thanks"})
+                assert next_of(host_ws, "chat")["message"]["text"] == "thanks"
+
+
+def test_a_late_joiner_is_shown_the_chat_so_far():
+    persistence, _, _ = accounts()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as host_ws:
+            host_hello(host_ws)
+            host_ws.send_json({"type": "chat", "text": "first"})
+            host_ws.send_json({"type": "chat", "text": "second"})
+            # Sent to the host too, which is how it knows the room has them.
+            next_of(host_ws, "chat")
+            next_of(host_ws, "chat")
+            with client.websocket_connect("/v1/join") as guest_ws:
+                chat = join(guest_ws)["chat"]
+                assert [message["text"] for message in chat] == ["first", "second"]
+
+
+def test_a_host_that_comes_back_is_sent_what_it_missed():
+    persistence, _, _ = accounts()
+    with make_client(persistence=persistence) as client:
+        host_ws = client.websocket_connect("/v1/stream").__enter__()
+        host_hello(host_ws)
+        with client.websocket_connect("/v1/join") as guest_ws:
+            join(guest_ws)
+            host_ws.__exit__(None, None, None)
+            next_of(guest_ws, "host")
+            # Chat carries on without the host.
+            guest_ws.send_json({"type": "chat", "text": "are you back?"})
+            assert next_of(guest_ws, "chat")["message"]["text"] == "are you back?"
+            with client.websocket_connect("/v1/stream") as again:
+                host_hello(again)
+                history = next_of(again, "chat_history")["messages"]
+                assert [message["text"] for message in history] == ["are you back?"]
+
+
+def test_an_unshared_session_ignores_chat():
+    persistence, _, _ = accounts()
+    with make_client(persistence=persistence) as client:
+        with client.websocket_connect("/v1/stream") as host_ws:
+            host_hello(host_ws, share=False)
+            host_ws.send_json({"type": "chat", "text": "hello?"})
+            host_ws.send_json({"type": "nonsense"})
+            # Not an unknown message, and nothing is sent back: the first warning is the next one.
+            warning = next_of(host_ws, "warning", "chat")
+            assert warning["type"] == "warning" and "nonsense" in warning["message"]
+            assert client.app.state.rooms.get(SESSION) is None
+
+
 # ---------------------------------------------------------------- Room, directly
 
 
@@ -442,3 +518,34 @@ def test_a_final_settles_the_live_caption_in_the_snapshot():
     snapshot = room.snapshot(guest)
     assert snapshot["partials"] == []
     assert snapshot["finals"][0]["n"] == 1
+
+
+def test_chat_is_cut_to_length_and_kept_for_the_snapshot():
+    room, host, sent_to_host, guest = room_with_guest()
+    room.chat_from_guest(guest, "x" * 5000)
+    room.chat_from_guest(guest, 42)
+    message = drain(guest)[0]["message"]
+    assert len(message["text"]) == 1000
+    assert sent_to_host[-1] == {"type": "chat", "message": message}
+    assert room.snapshot(guest)["chat"] == [message]
+
+
+def test_a_guest_that_floods_the_chat_is_slowed_down():
+    room, host, sent_to_host, guest = room_with_guest()
+    for index in range(CHAT_BURST + 3):
+        room.chat_from_guest(guest, f"message {index}")
+    sent = drain(guest)
+    assert sum(1 for m in sent if m["type"] == "chat") == CHAT_BURST
+    assert sent[-1]["code"] == "chat_too_fast"
+    assert sum(1 for m in sent_to_host if m["type"] == "chat") == CHAT_BURST
+    # The host is not limited: it can only crowd out its own captions.
+    for _ in range(CHAT_BURST + 3):
+        room.chat_from_host(host, "go on")
+    assert sum(1 for m in drain(guest) if m["type"] == "chat") == CHAT_BURST + 3
+
+
+def test_a_guest_that_has_left_cannot_chat():
+    room, host, sent_to_host, guest = room_with_guest()
+    room.leave(guest)
+    room.chat_from_guest(guest, "still here?")
+    assert room.snapshot(guest)["chat"] == []

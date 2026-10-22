@@ -227,6 +227,24 @@ describe('a shared session, on the host', () => {
     expect(guestAction).toHaveBeenCalledWith({ type: 'guest_action', action: 'ask', guest: ann, question: 'why?' })
   })
 
+  it('chats only once shared, and hears what comes back', () => {
+    const chat = vi.fn()
+    const chatHistory = vi.fn()
+    const notice = vi.fn()
+    const { session, socket } = host({ chat, chatHistory, notice })
+    // Not shared yet: not sent, and said so.
+    expect(session.chat('hello')).toBe(false)
+    expect(notice).toHaveBeenCalledWith('error', expect.stringContaining('not sent'))
+    socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq', share: true })
+    expect(session.chat('  hello  ')).toBe(true)
+    expect(socket.messages('chat')).toEqual([{ type: 'chat', text: 'hello' }])
+    const message = { id: 'm1', at: 1, from: { id: 'host', name: 'Host' }, text: 'hello', host: true }
+    socket.receive({ type: 'chat', message })
+    socket.receive({ type: 'chat_history', messages: [message] })
+    expect(chat).toHaveBeenCalledWith(message)
+    expect(chatHistory).toHaveBeenCalledWith([message])
+  })
+
   it('says which guest an ask was for', () => {
     const { session, socket } = host()
     socket.receive({ type: 'ready', transcript_owner: 'server', answers: 'groq', share: true })

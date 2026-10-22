@@ -69,6 +69,7 @@ function events(): GuestEvents & Record<string, ReturnType<typeof vi.fn>> {
     delta: vi.fn(),
     end: vi.fn(),
     transcript: vi.fn(),
+    chat: vi.fn(),
     ended: vi.fn(),
   }
 }
@@ -151,6 +152,27 @@ describe('a joined session', () => {
     again.drop(1000)
     vi.advanceTimersByTime(60_000)
     expect(FakeSocket.all.at(-1)).toBe(again)
+  })
+
+  it('sends chat to everyone and shows what comes back, its own included', () => {
+    const { session, socket, handlers } = joinWith()
+    socket.receive(joined)
+    expect(session.chat('  hi all  ')).toBe(true)
+    expect(session.chat('   ')).toBe(false)
+    expect(socket.sent.slice(1)).toEqual([{ type: 'chat', text: 'hi all' }])
+    const message = { id: 'm1', at: 5, from: { id: 'g1', name: 'Ann' }, text: 'hi all' }
+    socket.receive({ type: 'chat', message })
+    expect(handlers.chat).toHaveBeenCalledWith(message)
+  })
+
+  it('says so when chat is sent too fast, or while not connected', () => {
+    const { session, socket, handlers } = joinWith()
+    socket.receive(joined)
+    socket.receive({ type: 'warning', code: 'chat_too_fast', message: 'wait a moment' })
+    expect(handlers.notice).toHaveBeenLastCalledWith('error', 'wait a moment')
+    socket.drop(1006)
+    expect(session.chat('anyone?')).toBe(false)
+    expect(handlers.notice).toHaveBeenLastCalledWith('error', expect.stringContaining('not sent'))
   })
 
   it('takes a refusal as final', () => {

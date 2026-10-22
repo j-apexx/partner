@@ -19,6 +19,7 @@
  */
 
 import {
+  MAX_CHAT_CHARS,
   MAX_SCREEN_IMAGES,
   SAMPLE_INDEX_MODULUS,
   SAMPLE_RATE,
@@ -26,6 +27,7 @@ import {
   parseServerMessage,
   type AnswerStage,
   type Ask,
+  type ChatMessage,
   type GuestAction,
   type GuestInfo,
   type HostState,
@@ -65,6 +67,10 @@ export interface StreamEvents {
   guests?(guests: GuestInfo[]): void
   /** A guest pressed something: do it as if it were pressed here. */
   guestAction?(action: GuestAction): void
+  /** A chat message on this shared session, this window's own included. */
+  chat?(message: ChatMessage): void
+  /** Every chat message the server kept, sent on connect: merge it with what is shown. */
+  chatHistory?(messages: ChatMessage[]): void
 }
 
 export interface StreamOptions {
@@ -331,6 +337,22 @@ export class StreamSession {
     if (this.shared) this.sendJson({ type: 'share_state', state: this.hostState })
   }
 
+  /**
+   * Send a chat message to this session's guests. False when it could not be sent: the session
+   * is not shared, or the socket is down. It is shown when the server sends it back.
+   */
+  chat(text: string): boolean {
+    const typed = text.trim()
+    if (!typed) return false
+    const socket = this.socket
+    if (!this.shared || !socket || socket.readyState !== WebSocket.OPEN) {
+      this.events.notice('error', 'not connected to the server; the message was not sent')
+      return false
+    }
+    this.sendJson({ type: 'chat', text: typed.slice(0, MAX_CHAT_CHARS) })
+    return true
+  }
+
   /** Flush the in-flight utterance, say goodbye, and let the server close the socket. */
   async end(): Promise<void> {
     this.closing = true
@@ -437,6 +459,12 @@ export class StreamSession {
         break
       case 'guest_action':
         this.events.guestAction?.(message)
+        break
+      case 'chat':
+        if (message.message) this.events.chat?.(message.message)
+        break
+      case 'chat_history':
+        if (Array.isArray(message.messages)) this.events.chatHistory?.(message.messages)
         break
     }
   }

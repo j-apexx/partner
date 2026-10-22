@@ -10,7 +10,7 @@
  */
 
 import { appendDelta, endAnswer, openAnswer, type Answer } from './answers'
-import type { GuestInfo, SharedAnswer, SharedFinal } from './protocol'
+import { HOST_SENDER_ID, type ChatMessage, type GuestInfo, type SharedAnswer, type SharedFinal } from './protocol'
 
 /**
  * Who asked, as an answer shows it: absent for "you", otherwise a name. `me` is this guest's
@@ -48,4 +48,25 @@ export function normaliseSessionId(text: string): string {
 /** Whether `text` looks like a session id -- the UUID the host's window copies. */
 export function looksLikeSessionId(text: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(normaliseSessionId(text))
+}
+
+/** Most chat messages a window keeps, as the server keeps. */
+export const MAX_CHAT_SHOWN = 200
+
+/**
+ * The chat with `incoming` added: each message once, by id, oldest first. A rejoin or a host's
+ * reconnect sends what was said so far, which overlaps what is on screen.
+ */
+export function mergeChat(shown: readonly ChatMessage[], incoming: readonly ChatMessage[]): ChatMessage[] {
+  if (!incoming.length) return shown as ChatMessage[]
+  const byId = new Map(shown.map((message) => [message.id, message]))
+  for (const message of incoming) byId.set(message.id, message)
+  // Sorted by time, kept in arrival order on a tie (Array.prototype.sort is stable).
+  return [...byId.values()].sort((a, b) => a.at - b.at).slice(-MAX_CHAT_SHOWN)
+}
+
+/** Whether this window sent `message`: the host's own, or this guest's (`me`). */
+export function isMine(message: ChatMessage, role: 'host' | 'guest' | null, me: string | null): boolean {
+  if (role === 'host') return message.host === true || message.from.id === HOST_SENDER_ID
+  return message.host !== true && message.from.id === me
 }

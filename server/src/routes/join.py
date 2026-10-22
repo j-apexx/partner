@@ -137,6 +137,8 @@ async def _receive_loop(ws: WebSocket, room: Room, guest: Guest, writer: asyncio
                     return
                 case "action":
                     room.guest_action(guest, msg)
+                case "chat":
+                    room.chat_from_guest(guest, msg.get("text"))
     finally:
         if receive is not None and not receive.done():
             receive.cancel()

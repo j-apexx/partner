@@ -136,6 +136,8 @@ export type ClientMessage =
   | Ask
   | Screen
   | { type: 'share_state'; state: HostState }
+  /** A chat message to everyone in a shared session; shown when the server sends it back. */
+  | { type: 'chat'; text: string }
   | { type: 'flush'; source?: number | null }
   | { type: 'source_restart'; source: number; reason?: string }
   | { type: 'bye' }
@@ -183,6 +185,9 @@ export type ServerMessage =
   | { type: 'error'; code: string; message: string }
   | Guests
   | GuestAction
+  | { type: 'chat'; message: ChatMessage }
+  /** Every chat message kept, oldest first, sent when the host connects: merge it by id. */
+  | { type: 'chat_history'; messages: ChatMessage[] }
 
 // ---------------------------------------------------------------- shared sessions
 //
@@ -193,6 +198,27 @@ export type ServerMessage =
 export interface GuestInfo {
   id: string
   name: string
+}
+
+/** The longest chat message the server keeps: `MAX_CHAT_CHARS` in `meeting_protocol`. */
+export const MAX_CHAT_CHARS = 1000
+
+/** The sender id of the host's chat messages. A guest's is its `GuestInfo.id`. */
+export const HOST_SENDER_ID = 'host'
+
+/**
+ * One chat message on a shared session. The server sends each to everyone, its sender included,
+ * so every window lists the same messages in the same order.
+ */
+export interface ChatMessage {
+  /** Unique within the session: a message sent twice is shown once. */
+  id: string
+  /** Epoch milliseconds. */
+  at: number
+  from: GuestInfo
+  text: string
+  /** True when the host sent it. */
+  host?: boolean
 }
 
 /** To the host: who has joined. Sent whenever that changes. */
@@ -232,6 +258,7 @@ export interface Join {
 export type GuestClientMessage =
   | Join
   | { type: 'action'; action: GuestActionName; question?: string; hidden?: boolean }
+  | { type: 'chat'; text: string }
   | { type: 'bye' }
 
 /** One answer as a guest is shown it, so far. */
@@ -265,6 +292,8 @@ export interface Joined {
   partials: Transcript[]
   /** Newest first. */
   answers: SharedAnswer[]
+  /** Oldest first. Absent from an older server. */
+  chat?: ChatMessage[]
 }
 
 export type GuestServerMessage =
@@ -283,6 +312,7 @@ export type GuestServerMessage =
   | { type: 'answer_end'; ask_id: string; reason: string; quick_only?: boolean }
   | { type: 'host'; online: boolean }
   | { type: 'host_state'; state: HostState }
+  | { type: 'chat'; message: ChatMessage }
   /** The host ended it (`ended`), never came back (`host_gone`), or the server is stopping. */
   | { type: 'session_ended'; reason: string }
   | { type: 'warning'; code: string; message: string }

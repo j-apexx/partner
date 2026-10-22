@@ -122,6 +122,10 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
 - **Collapse** to the header, and **End session**.
 - **Copy the session ID**, the chain link, for someone to join with (signed in only). While
   anyone is joined, a **people icon** beside it counts them; clicking it names them.
+- **Chat**, the speech bubble, on a shared session (the host's and every guest's). It swaps the
+  answers for a chat with everyone in the session, and the field at the bottom writes to it;
+  pressed again, or on any ask, the answers come back. A message that arrives while the answers
+  are showing counts on its badge and shows as a notice for a few seconds.
 
 ### Sharing a session
 
@@ -134,7 +138,10 @@ handed to the host's window, which does them as if they were pressed there: the 
 from the host's transcript, profile and screen, the text size is the host's, the monitor button
 hides or shows the *host's* windows and shows their state, and both windows show the result. An
 answer a guest asked for says who asked. The caption window and **Collapse** stay the guest's
-own, and the guest's **X** leaves without ending anything. When the
+own, and the guest's **X** leaves without ending anything. **Chat** is the room's own rather
+than the host's to do: the server keeps the session's last 200 messages, shows them to a guest
+who joins late, sends the host what it missed while reconnecting, and forgets them when the
+session ends. A guest can chat while the host is reconnecting. When the
 host's connection drops, the guest waits for it to come back for up to two minutes; when the
 host ends the session, the guest is told. The server side is `server/src/rooms.py`.
 

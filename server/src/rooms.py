@@ -4,7 +4,7 @@ The host is the desktop client that is streaming the meeting's audio, on ``/v1/s
 is another signed-in client, on ``/v1/join``, that sees what the host sees -- the live captions
 and every answer, as they are written -- and can do what the host can: ask, answer from the
 screen, capture the screen, make the answers' text larger or smaller, hide the host's windows
-from screen sharing.
+from screen sharing -- and chat with the host and each other.
 
 **The host does the guest's actions; this module only relays them.** An ask is answered from the
 host's transcript, with the host's profile, and a screen ask reads the host's screen -- so a
@@ -18,11 +18,16 @@ client filters it: an answer's deltas count only while it is the newest ask, and
 loses its socket closes its pending answer as ``disconnected``. That is what makes the two
 screens match, quirks included, rather than a guest seeing something the host does not.
 
+**Chat is the room's own.** Unlike an action, a chat message is not the host's to do: the room
+keeps it and sends it to everyone, its sender included, so every window lists the same messages
+in the same order. A host that is offline gets the ones it missed when it comes back
+(``chat_history``).
+
 **A late joiner sees the session so far.** The room keeps the finals, the latest live caption
-per speaker, the answers and the host's display state (its text size, its capture queue), and a
-guest's first message is that snapshot. Nothing else is replayed, so there is no race between
-the snapshot and the live stream: both are built on the event loop, with no ``await`` between
-taking the snapshot and registering for what follows.
+per speaker, the answers, the chat and the host's display state (its text size, its capture
+queue), and a guest's first message is that snapshot. Nothing else is replayed, so there is no
+race between the snapshot and the live stream: both are built on the event loop, with no
+``await`` between taking the snapshot and registering for what follows.
 
 **A room outlives a host reconnect.** The host's client re-sends the same session id after a
 dropped socket, and the room re-attaches to the new one; guests are told the host went offline
@@ -44,6 +49,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from answers import MAX_QUESTION_CHARS
+from meeting_protocol import MAX_CHAT_CHARS
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +64,14 @@ MAX_ANSWERS = 50
 GUEST_QUEUE_SIZE = 2000
 #: How long a room waits for a host whose socket dropped without a goodbye.
 HOST_GRACE_S = 120.0
+#: Chat messages kept for a late joiner, and for a host that comes back.
+MAX_CHAT = 200
+#: A guest may send ``CHAT_BURST`` messages per ``CHAT_WINDOW_S``. Everything a guest sends the
+#: host shares the host's outbound queue with its captions, so a flood must not crowd them out.
+CHAT_BURST = 10
+CHAT_WINDOW_S = 10.0
+#: The sender id of the host's own messages. A guest's id is 12 hex digits, so it never clashes.
+HOST_SENDER_ID = "host"
 
 #: What a guest may ask the host to do. The rest of the toolbar -- the caption window, collapsing,
 #: ending -- is about the guest's own windows and stays on its side.
@@ -105,6 +119,8 @@ class Guest:
     #: The close code for the socket once ``None`` is read.
     close_code: int = CLOSE_ENDED
     closed: bool = False
+    #: When it sent its latest chat messages, for ``CHAT_BURST``.
+    chat_times: deque[float] = field(default_factory=deque)
 
     def send(self, message: dict) -> None:
         if self.closed:
@@ -169,6 +185,7 @@ class Room:
         self._answers: OrderedDict[str, dict] = OrderedDict()
         #: The newest ask: the only one whose deltas and end are shown, as on the host.
         self._current_ask: str | None = None
+        self._chat: deque[dict] = deque(maxlen=MAX_CHAT)
         self.state: dict = {}
         self.ended = False
         self._expiry: asyncio.TimerHandle | None = None
@@ -196,6 +213,10 @@ class Room:
         if host_key is not self._host_key:
             return
         self._notify_host()
+        # What was said while it was away, or before a restart of its client's socket. The
+        # client merges it with what it has, by id.
+        if self._chat and self._send_to_host is not None:
+            self._send_to_host({"type": "chat_history", "messages": list(self._chat)})
         self._broadcast({"type": "host", "online": True})
 
     def detach(self, host_key: object, *, said_bye: bool) -> None:
@@ -277,6 +298,12 @@ class Room:
             return
         self.state = cleaned
         self._broadcast({"type": "host_state", "state": dict(cleaned)})
+
+    def chat_from_host(self, host_key: object, text: object) -> None:
+        """The host sent a chat message."""
+        if host_key is not self._host_key or self.ended:
+            return
+        self._post({"id": HOST_SENDER_ID, "name": self.host_name}, text, host=True)
 
     def _notify_host(self) -> None:
         if self._send_to_host is not None:
@@ -429,6 +456,49 @@ class Room:
             forwarded["hidden"] = hidden
         self._send_to_host(forwarded)
 
+    def chat_from_guest(self, guest: Guest, text: object) -> None:
+        """A guest sent a chat message. It reaches everyone even while the host is offline; the
+        host is sent it when it comes back."""
+        if guest.id not in self.guests:
+            return
+        now = time.monotonic()
+        while guest.chat_times and now - guest.chat_times[0] > CHAT_WINDOW_S:
+            guest.chat_times.popleft()
+        if len(guest.chat_times) >= CHAT_BURST:
+            guest.send(
+                {
+                    "type": "warning",
+                    "code": "chat_too_fast",
+                    "message": "too many messages at once; wait a moment",
+                }
+            )
+            return
+        if self._post(guest.describe(), text) is not None:
+            guest.chat_times.append(now)
+
+    def _post(self, sender: dict, text: object, *, host: bool = False) -> dict | None:
+        """Keep a chat message and send it to everyone, its sender included. ``None`` for one
+        with no text."""
+        if not isinstance(text, str):
+            return None
+        text = text.strip()[:MAX_CHAT_CHARS]
+        if not text:
+            return None
+        message: dict = {
+            "id": uuid.uuid4().hex[:12],
+            "at": int(time.time() * 1000),
+            "from": sender,
+            "text": text,
+        }
+        if host:
+            message["host"] = True
+        self._chat.append(message)
+        out = {"type": "chat", "message": message}
+        self._broadcast(out)
+        if self._send_to_host is not None:
+            self._send_to_host(out)
+        return message
+
     def snapshot(self, guest: Guest) -> dict:
         return {
             "type": "joined",
@@ -443,6 +513,8 @@ class Room:
                 {**answer, "blocks": [dict(block) for block in answer["blocks"]]}
                 for answer in reversed(self._answers.values())
             ],
+            # Oldest first, the order the chat lists them in.
+            "chat": list(self._chat),
         }
 
     def describe(self) -> dict:

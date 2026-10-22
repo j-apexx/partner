@@ -395,6 +395,10 @@ async def _handle_control(
             # The host's text size and capture queue, shown to its guests as they are.
             if room is not None:
                 room.on_host_state(session, msg.get("state"))
+        case "chat":
+            # A chat message to this session's guests. Nothing to send it to when unshared.
+            if room is not None:
+                room.chat_from_host(session, msg.get("text"))
         case "hello":
             # Re-hello on a live socket: still nothing to do, but no longer a pure no-op
             # decision. The session_id now selects which meeting's transcript this connection

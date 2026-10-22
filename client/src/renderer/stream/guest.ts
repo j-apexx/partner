@@ -3,7 +3,8 @@
  *
  * No audio, and no asking of its own. It shows a copy of what the host's window shows -- the
  * captions and the answers, which the server copies to it as the host gets them -- and what it
- * presses is sent to the host to do (see `shared/share.ts`).
+ * presses is sent to the host to do (see `shared/share.ts`). Its chat messages go to everyone
+ * in the session.
  *
  * A dropped socket is rejoined like the host's stream is reconnected, with backoff. Each join
  * starts with the session so far, which replaces what this window was showing, so nothing that
@@ -12,8 +13,10 @@
  */
 
 import {
+  MAX_CHAT_CHARS,
   parseServerMessage,
   type AnswerStage,
+  type ChatMessage,
   type GuestActionName,
   type GuestServerMessage,
   type HostState,
@@ -39,6 +42,8 @@ export interface GuestEvents {
   delta(askId: string, stage: AnswerStage, text: string): void
   end(askId: string, reason: string, quickOnly: boolean): void
   transcript(kind: 'final' | 'partial', source: number, text: string, start: number, end: number, n?: number): void
+  /** A chat message, this guest's own included. Those before it joined come in `joined`. */
+  chat(message: ChatMessage): void
   /** The session is over, or this guest was refused: nothing to rejoin. */
   ended(text: string): void
 }
@@ -138,6 +143,22 @@ export class GuestSession {
     return true
   }
 
+  /**
+   * Send a chat message to everyone in the session. False when it could not be sent. It is
+   * shown when the server sends it back.
+   */
+  chat(text: string): boolean {
+    const typed = text.trim()
+    if (!typed) return false
+    const socket = this.socket
+    if (this.over || !socket || socket.readyState !== WebSocket.OPEN) {
+      this.events.notice('error', 'not connected to the session; the message was not sent')
+      return false
+    }
+    socket.send(JSON.stringify({ type: 'chat', text: typed.slice(0, MAX_CHAT_CHARS) }))
+    return true
+  }
+
   /** Leave the session. The host's carries on. */
   end(): void {
     this.closing = true
@@ -184,11 +205,18 @@ export class GuestSession {
       case 'host_state':
         this.events.hostState(message.state ?? {})
         break
+      case 'chat':
+        if (message.message) this.events.chat(message.message)
+        break
       case 'session_ended':
         this.finish(ENDINGS[message.reason] ?? 'The session has ended.')
         break
       case 'warning':
-        this.events.notice(message.code === 'host_offline' ? 'error' : 'warning', message.message)
+        // Both are about something this guest just pressed, so they are shown, not logged.
+        this.events.notice(
+          message.code === 'host_offline' || message.code === 'chat_too_fast' ? 'error' : 'warning',
+          message.message,
+        )
         break
       case 'error':
         // `too_slow` is followed by a close this window rejoins from; the rest are refusals.

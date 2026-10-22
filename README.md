@@ -144,7 +144,9 @@ window, without audio of their own. They see your captions and answers live, the
 before they joined included, and what they press -- ask, answer from the screen, capture, larger
 or smaller text, hide from screen sharing -- is done by your window as if you had pressed it, so the answer comes from your
 transcript and your screen and shows on both. While anyone is joined, a people icon in your
-toolbar counts them. The server relays (`/v1/join`, `server/src/rooms.py`) and keeps nothing of
+toolbar counts them. The speech bubble opens a **chat** between you and everyone joined; a
+message that arrives while you are reading answers counts on the bubble and shows briefly at the
+top of the window. The server relays (`/v1/join`, `server/src/rooms.py`) and keeps nothing of
 it once you end the session.
 
 To hand it to somebody, `make package-client` builds **one portable `.exe`** (~95 MB,
