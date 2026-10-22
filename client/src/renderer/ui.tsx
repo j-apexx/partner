@@ -5,6 +5,13 @@
 
 import { useEffect, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react'
 
+/** The OS, as `process.platform` names it, for showing hotkeys the way its keyboard labels them. */
+export const platform = /Mac/.test(navigator.userAgent)
+  ? 'darwin'
+  : /Windows/.test(navigator.userAgent)
+    ? 'win32'
+    : 'linux'
+
 const drag = { WebkitAppRegion: 'drag' } as CSSProperties
 const noDrag = { WebkitAppRegion: 'no-drag' } as CSSProperties
 

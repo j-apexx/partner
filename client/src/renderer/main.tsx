@@ -41,7 +41,7 @@ function MainWindow() {
     )
   }
   return user ? (
-    <Dashboard user={user} onSignOut={() => setUser(null)} />
+    <Dashboard user={user} onSignOut={() => setUser(null)} onUser={setUser} />
   ) : (
     <SignIn onSignedIn={setUser} />
   )

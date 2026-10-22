@@ -85,7 +85,7 @@ src/
 │   ├── transcript.ts  a port of client_cli/src/transcript.py
 │   ├── answers.ts     the two-stage answer state machine and its labels
 │   └── prompt.ts      the prompt a first profile starts with
-├── main/       the Node side: windows, IPC, HTTP, the store, the global shortcut
+├── main/       the Node side: windows, IPC, HTTP, the store, the global hotkeys
 ├── preload/    one `contextBridge` surface, five groups of functions
 └── renderer/   React: three pages, the audio pipeline, the WebSocket
 ```

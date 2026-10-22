@@ -29,6 +29,10 @@ not exposed.
 The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Admin API** below.
 
 - `POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/auth/me`
+- `PATCH /v1/auth/me` — change your own name (`{"name"}`), and nothing else
+- `POST /v1/auth/password` — change your own password (`{"current_password", "new_password"}`).
+  A wrong current password is a 403 `wrong_password`, throttled like a login. Every token of
+  the account is revoked and a new one returned, shaped like a login's
 - `GET /v1/config/llm` — the answer settings in force, where each came from, and key health
 - `PATCH /v1/config/llm`, `DELETE /v1/config/llm/{field}`, `DELETE /v1/config/llm` — admin only
 - `POST|PUT /v1/config/llm/keys/{provider}`,

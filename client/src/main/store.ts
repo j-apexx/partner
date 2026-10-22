@@ -22,6 +22,7 @@ import { dirname, join } from 'node:path'
 
 import { app, safeStorage } from 'electron'
 
+import { DEFAULT_HOTKEYS, withDefaults, type Hotkeys } from '@shared/hotkeys'
 import { DEFAULT_SYSTEM_PROMPT } from '@shared/prompt'
 import type { Account, ClientSettings } from '@shared/types'
 
@@ -45,15 +46,17 @@ interface Persisted {
 /** The default an older build saved into every settings file; moved to the new one on load. */
 const OLD_ASK_SHORTCUT = 'CommandOrControl+Shift+Space'
 
+/** Where older builds kept three of the hotkeys, before the table; read once and moved into it. */
+interface LegacyShortcuts {
+  askShortcut?: string
+  screenAskShortcut?: string
+  screenCaptureShortcut?: string
+}
+
 export const DEFAULT_SETTINGS: ClientSettings = {
   profileId: '',
-  // Not a bare key: the window is not focused during a meeting -- the meeting app is -- so this
-  // is registered globally, and a global binding has to be one nothing else wants.
-  askShortcut: 'Control+Space',
-  // The ask key plus Shift: answer from what is on screen (a coding problem, code, a slide).
-  screenAskShortcut: 'Control+Shift+Space',
-  // The ask key plus Alt: add the screen to the queue the next screen ask sends, without asking.
-  screenCaptureShortcut: 'Control+Alt+Space',
+  // Registered globally while a session runs; see `shared/hotkeys.ts` for the defaults.
+  hotkeys: { ...DEFAULT_HOTKEYS },
   captureMic: true,
   captureSpeaker: true,
   wavMic: '',
@@ -84,16 +87,28 @@ export function load(): void {
     const {
       serverUrl: _dropped,
       systemPrompt: _legacyPrompt,
+      askShortcut,
+      screenAskShortcut,
+      screenCaptureShortcut,
       ...stored
-    } = (parsed.settings ?? {}) as Partial<ClientSettings> & {
-      serverUrl?: string
-      systemPrompt?: string
-    }
-    // The whole settings object is saved, so the old default hotkey sits in every existing
-    // file. It is not a choice anyone made, so it follows the new default.
-    if (stored.askShortcut === OLD_ASK_SHORTCUT) delete stored.askShortcut
+    } = (parsed.settings ?? {}) as Partial<ClientSettings> &
+      LegacyShortcuts & {
+        serverUrl?: string
+        systemPrompt?: string
+      }
+    // The table wins; a file from before it had the three keys as fields of their own. The
+    // whole settings object was saved, so an old default sits in every such file -- not a
+    // choice anyone made, so it follows the new default.
+    const legacy: Partial<Hotkeys> = {}
+    if (typeof askShortcut === 'string' && askShortcut !== OLD_ASK_SHORTCUT) legacy.ask = askShortcut
+    if (typeof screenAskShortcut === 'string') legacy.askScreen = screenAskShortcut
+    if (typeof screenCaptureShortcut === 'string') legacy.capture = screenCaptureShortcut
     state = {
-      settings: { ...DEFAULT_SETTINGS, ...stored },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ...stored,
+        hotkeys: withDefaults({ ...legacy, ...(stored.hotkeys ?? {}) }),
+      },
       session: parsed.session ?? null,
     }
   } catch {
@@ -112,13 +127,21 @@ function save(): void {
 }
 
 export function settings(): ClientSettings {
-  return { ...state.settings }
+  return { ...state.settings, hotkeys: { ...state.settings.hotkeys } }
 }
 
 export function updateSettings(patch: Partial<ClientSettings>): ClientSettings {
   state.settings = { ...state.settings, ...patch }
+  // Never partial: the renderer may send a table missing an action it does not know about.
+  if (patch.hotkeys) state.settings.hotkeys = withDefaults(patch.hotkeys)
   save()
   return settings()
+}
+
+/** The signed-in account changed (its name), keeping the token it is signed in with. */
+export function updateUser(user: Account): void {
+  const stored = session()
+  if (stored) setSession({ ...stored, user })
 }
 
 export function session(): StoredSession | null {

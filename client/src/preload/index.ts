@@ -12,6 +12,7 @@
 
 import { contextBridge, ipcRenderer } from 'electron'
 
+import type { HotkeyAction } from '@shared/hotkeys'
 import type {
   Account,
   CaptionEvent,
@@ -86,6 +87,19 @@ const bridge = {
     signOut: () => invoke<void>('ms:auth:signOut'),
     /** Whoever this install is signed in as, from the stored (unexpired) token. */
     current: () => invoke<Account | null>('ms:auth:session'),
+    /** Rename the signed-in account. */
+    updateName: (name: string) => invoke<Account>('ms:auth:updateName', name),
+    /**
+     * Change the password, given the current one (`wrong_password` when it is not). Signs the
+     * account out everywhere else; this app stays signed in.
+     */
+    changePassword: (currentPassword: string, newPassword: string) =>
+      invoke<Account>('ms:auth:changePassword', currentPassword, newPassword),
+  },
+
+  hotkeys: {
+    /** Whether a hotkey can be registered: `taken` when another app holds it. */
+    check: (accelerator: string) => invoke<'ok' | 'taken' | 'invalid'>('ms:hotkeys:check', accelerator),
   },
 
   settings: {
@@ -143,12 +157,9 @@ const bridge = {
     pickWav: () => invoke<string | null>('ms:dev:pickWav'),
   },
 
-  /** The global ask shortcut fired. */
-  onAsk: (listener: () => void) => on('ms:event:ask', listener),
-  /** The global screen-ask shortcut fired: ask, and send a screenshot with it. */
-  onAskScreen: (listener: () => void) => on('ms:event:askScreen', listener),
-  /** The global capture shortcut fired: add the screen to the queue the next screen ask sends. */
-  onCaptureScreen: (listener: () => void) => on('ms:event:captureScreen', listener),
+  /** A session hotkey fired (see `shared/hotkeys.ts`), with its action. */
+  onHotkey: (listener: (action: HotkeyAction) => void) =>
+    on('ms:event:hotkey', (payload) => listener(payload as HotkeyAction)),
   /** A 401 anywhere: the stored session is already gone by the time this arrives. */
   onSignedOut: (listener: () => void) => on('ms:event:signedOut', listener),
   /** `{accelerator, registered}` -- sent only when the registration failed. */

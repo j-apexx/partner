@@ -108,7 +108,9 @@ Three screens. **Sign in or sign up** against the server URL you type there. The
 lists your past sessions (open one to see the profile it was started with and its transcript),
 holds your **profiles** — saved prompts saying who you are and what role you are going for, which
 is a constant you edit in `config.py` on the CLI — and has one button: start a session with the
-selected profile. Pressing it closes
+selected profile. The gear in the title bar opens **Settings**: a Profile tab to change your
+name and password, and a Hotkeys tab to change every session hotkey (your name in the title bar
+opens the Profile tab directly). Pressing Start closes
 every other window and leaves the **session overlay**: a small frameless panel, always on top,
 parked in the corner of the screen next to your meeting.
 
@@ -119,7 +121,10 @@ is a **global** shortcut (`Ctrl+Space`), because during the interview the focuse
 window is Teams, not this app. `Ctrl+Shift+Space`, or the viewfinder button in the toolbar,
 asks **from the screen** instead (see "What is on screen" below). `Ctrl+Alt+Space`, or the
 camera button, **captures** the screen into a queue for the next screen ask without asking
-anything; the camera shows how many are waiting.
+anything; the camera shows how many are waiting. Those are the defaults; Settings › Hotkeys
+changes them, and also sets keys for typing a question (`Ctrl+Alt+Q`), larger and smaller text
+(`Ctrl+Alt+=` / `Ctrl+Alt+-`), the live caption window (`Ctrl+Alt+C`) and collapsing the
+overlay (`Ctrl+Alt+M`). All of them are global while a session runs.
 
 A session needs an account, and that is new: `POST /v1/auth/signup` creates a `user` account —
 on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which the client reads

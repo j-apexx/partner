@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { DEFAULT_HOTKEYS } from '@shared/hotkeys'
 import type { SessionConfig } from '@shared/types'
 
 import { StreamSession, type StreamEvents } from './client'
@@ -50,9 +51,7 @@ const config: SessionConfig = {
   sessionId: 'session',
   systemPrompt: 'notes',
   profileId: null,
-  askShortcut: 'Control+Space',
-  screenAskShortcut: 'Control+Shift+Space',
-  screenCaptureShortcut: 'Control+Alt+Space',
+  hotkeys: { ...DEFAULT_HOTKEYS },
   language: 'en',
   captureMic: true,
   captureSpeaker: false,

@@ -28,6 +28,7 @@ from auth import (
     AccountDep,
     ControlDep,
     bearer_token,
+    check_password,
     error,
     hash_token,
     login,
@@ -163,3 +164,73 @@ async def get_me(account: AccountDep) -> dict:
     """Who this token belongs to. For a dashboard deciding whether to show the edit controls --
     the server enforces that regardless, in ``require_admin``."""
     return account_json(account)
+
+
+class MeBody(BaseModel):
+    """What an account may change about itself: its name. Not its email (see the users API's
+    `UpdateBody`), not its role, and its password only through ``POST /password``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Name
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value.strip()
+
+
+@router.patch("/me")
+async def patch_me(body: MeBody, control: ControlDep, account: AccountDep) -> dict:
+    """Change your own name."""
+    user = await control.update_user(account.id, name=body.name)
+    if user is None:
+        raise error(404, "unknown_user", "this account no longer exists")
+    return {"id": str(user.id), "email": user.email, "name": user.name, "role": user.role}
+
+
+class PasswordBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str
+    new_password: Password
+
+
+@router.post("/password")
+async def post_password(
+    body: PasswordBody, request: Request, control: ControlDep, account: AccountDep
+) -> dict:
+    """Change your own password, given the current one.
+
+    Every token of the account is revoked, as when an admin resets it -- whoever else is
+    signed in as you is signed out -- and a fresh one is returned for the caller, the same
+    shape a login returns, so changing your password does not sign you out of this app.
+    """
+    throttle = request.app.state.login_throttle
+    await check_password(
+        control,
+        account,
+        body.current_password,
+        throttle=throttle,
+        peer=request.client.host if request.client else "",
+    )
+    async with throttle.gate:
+        password_hash = await hash_password_async(body.new_password)
+    user = await control.update_user(account.id, password_hash=password_hash)
+    if user is None:
+        raise error(404, "unknown_user", "this account no longer exists")
+    revoked = await control.revoke_tokens_for(account.id)
+
+    now = datetime.now(UTC)
+    expires_at = now + timedelta(seconds=request.app.state.settings.auth_token_ttl_s)
+    token = new_token()
+    await control.issue_token(user.id, token_hash=hash_token(token), expires_at=expires_at, now=now)
+    logger.info("password changed by %s; revoked %d token(s)", user.email, revoked)
+    return {
+        "token": token,
+        "token_type": "bearer",
+        "expires_at": expires_at,
+        "user": {"id": str(user.id), "email": user.email, "name": user.name, "role": user.role},
+    }

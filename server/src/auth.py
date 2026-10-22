@@ -207,6 +207,45 @@ async def login(
     return credentials.account, IssuedToken(token=token, expires_at=expires_at)
 
 
+async def check_password(
+    control: ControlStore,
+    account: Account,
+    password: str,
+    *,
+    throttle: LoginThrottle | None = None,
+    peer: str = "",
+) -> None:
+    """Confirm a signed-in account's current password, or raise the 403/429 the route returns.
+
+    For changing it: a token alone must not be enough to take the account over. Throttled and
+    gated exactly like a login, under the same key, so this is not a second, unthrottled way to
+    guess a password. 403 rather than 401: the token is fine, and a client that signs out on
+    any 401 must not do so over a typo.
+    """
+    key = (account.email.strip().lower(), peer)
+    if throttle is not None:
+        wait = throttle.retry_after(key)
+        if wait is not None:
+            raise error(
+                429,
+                "rate_limited",
+                "too many wrong passwords; wait a moment and try again",
+                headers={"Retry-After": str(int(wait) + 1)},
+            )
+    gate = throttle.gate if throttle is not None else contextlib.nullcontext()
+    async with gate:
+        credentials = await control.credentials_for(account.email)
+        matched, _ = await asyncio.to_thread(
+            _verify, credentials.password_hash if credentials else None, password
+        )
+    if not matched:
+        if throttle is not None:
+            throttle.record_failure(key)
+        raise error(403, "wrong_password", "your current password is not right")
+    if throttle is not None:
+        throttle.clear(key)
+
+
 # ------------------------------------------------------------------ dependencies
 #
 # The first `Depends` in this server. Worth the exception: these run before three different

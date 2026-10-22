@@ -29,13 +29,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
+import { formatAccelerator, type HotkeyAction, type Hotkeys } from '@shared/hotkeys'
 import { MAX_SCREEN_IMAGES } from '@shared/protocol'
 import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
 import { StreamSession, type ConnectionState } from '../stream/client'
 import { Markdown } from '../Markdown'
-import { Banner, Button, Dot, Spinner, messageOf } from '../ui'
+import { Banner, Button, Dot, Spinner, messageOf, platform } from '../ui'
 
 /**
  * The answers' text size, set with the header's - and + and remembered across sessions. It is
@@ -76,9 +77,17 @@ export function Session() {
   const [answers, setAnswers] = useState<Answer[]>([])
   const [notices, setNotices] = useState<Notice[]>([])
   const [fatal, setFatal] = useState<string | null>(null)
-  const [shortcut, setShortcut] = useState<string>('')
-  const [screenShortcut, setScreenShortcut] = useState<string>('')
-  const [captureShortcut, setCaptureShortcut] = useState<string>('')
+  // The session's hotkeys, as set on the settings page; empty until the config is read.
+  const [hotkeys, setHotkeys] = useState<Hotkeys | null>(null)
+  const keyOf = (action: HotkeyAction) => formatAccelerator(hotkeys?.[action] ?? '', platform)
+  const shortcut = keyOf('ask')
+  const screenShortcut = keyOf('askScreen')
+  const captureShortcut = keyOf('capture')
+  /** `label (keys)`, or the label alone when the action has no hotkey. */
+  const withKey = (label: string, action: HotkeyAction) => {
+    const keys = keyOf(action)
+    return keys ? `${label} (${keys})` : label
+  }
   // The capture queue, in the order taken; sent with the next screen ask. The ref is what the
   // key listeners and the ask read, since they are registered once.
   const [shots, setShots] = useState<Shot[]>([])
@@ -99,6 +108,7 @@ export function Session() {
   const draftRef = useRef('')
 
   const stream = useRef<StreamSession | null>(null)
+  const questionBox = useRef<HTMLInputElement | null>(null)
   const capture = useRef<Capture | null>(null)
   const noticeId = useRef(0)
   const header = useRef<HTMLElement | null>(null)
@@ -154,9 +164,7 @@ export function Session() {
         return
       }
       if (cancelled) return
-      setShortcut(config.askShortcut)
-      setScreenShortcut(config.screenAskShortcut)
-      setCaptureShortcut(config.screenCaptureShortcut)
+      setHotkeys(config.hotkeys)
 
       const session = new StreamSession(
         config,
@@ -213,6 +221,11 @@ export function Session() {
     draftRef.current = text
     setDraft(text)
   }
+
+  const resize = useCallback(
+    (step: number) => setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step))),
+    [],
+  )
 
   const replaceShots = useCallback((next: Shot[]) => {
     shotsRef.current = next
@@ -276,9 +289,36 @@ export function Session() {
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
-    const offAsk = window.ms.onAsk(() => ask(false))
-    const offAskScreen = window.ms.onAskScreen(() => ask(true))
-    const offCapture = window.ms.onCaptureScreen(() => void captureShot())
+    const offHotkey = window.ms.onHotkey((action) => {
+      switch (action) {
+        case 'ask':
+          ask(false)
+          break
+        case 'askScreen':
+          ask(true)
+          break
+        case 'capture':
+          void captureShot()
+          break
+        case 'askQuestion':
+          // The main process has already brought the window forward; the box needs it open.
+          setCollapsed(false)
+          requestAnimationFrame(() => questionBox.current?.focus())
+          break
+        case 'fontLarger':
+          resize(FONT_STEP)
+          break
+        case 'fontSmaller':
+          resize(-FONT_STEP)
+          break
+        case 'captions':
+          window.ms.captions.toggle()
+          break
+        case 'collapse':
+          setCollapsed((previous) => !previous)
+          break
+      }
+    })
     // A shortcut another app already holds is logged rather than shown: no warnings on this page.
     const offShortcut = window.ms.onShortcut((payload) => {
       if (!payload.registered) console.warn(`${payload.accelerator} is taken by another app`)
@@ -293,13 +333,11 @@ export function Session() {
     }
     window.addEventListener('keydown', onKey)
     return () => {
-      offAsk()
-      offAskScreen()
-      offCapture()
+      offHotkey()
       offShortcut()
       window.removeEventListener('keydown', onKey)
     }
-  }, [ask, captureShot])
+  }, [ask, captureShot, resize])
 
   const end = async () => {
     await capture.current?.stop()
@@ -327,9 +365,6 @@ export function Session() {
       // Not remembered for the next session, which is all this costs.
     }
   }, [fontSize])
-
-  const resize = (step: number) =>
-    setFontSize((size) => Math.min(FONT_MAX, Math.max(FONT_MIN, size + step)))
 
   const tone = connection === 'open' ? 'ok' : connection === 'connecting' ? 'busy' : 'off'
 
@@ -405,7 +440,7 @@ export function Session() {
             </button>
           ) : null}
           <IconButton
-            label={captionsOpen ? 'Close the caption window' : 'Open the caption window'}
+            label={withKey(captionsOpen ? 'Close the caption window' : 'Open the caption window', 'captions')}
             pressed={captionsOpen}
             onClick={() => window.ms.captions.toggle()}
           >
@@ -428,7 +463,7 @@ export function Session() {
             {hiddenFromSharing ? <path d="M2 1.5l12 12" /> : null}
           </IconButton>
           <IconButton
-            label={`Smaller text (${fontSize}px)`}
+            label={withKey(`Smaller text, now ${fontSize}px`, 'fontSmaller')}
             onClick={() => resize(-FONT_STEP)}
             disabled={fontSize <= FONT_MIN}
           >
@@ -436,7 +471,7 @@ export function Session() {
             <path d="M1.75 12.5L4.5 5.5l2.75 7M2.85 10h3.3M9.75 9h4.5" />
           </IconButton>
           <IconButton
-            label={`Larger text (${fontSize}px)`}
+            label={withKey(`Larger text, now ${fontSize}px`, 'fontLarger')}
             onClick={() => resize(FONT_STEP)}
             disabled={fontSize >= FONT_MAX}
           >
@@ -444,7 +479,7 @@ export function Session() {
             <path d="M1.75 12.5L4.5 5.5l2.75 7M2.85 10h3.3M9.75 9h4.5M12 6.75v4.5" />
           </IconButton>
           <IconButton
-            label={collapsed ? 'Expand' : 'Collapse'}
+            label={withKey(collapsed ? 'Expand' : 'Collapse', 'collapse')}
             expanded={!collapsed}
             onClick={() => setCollapsed((previous) => !previous)}
           >
@@ -480,12 +515,14 @@ export function Session() {
           <div className="flex flex-1 flex-col px-3 py-3">
             {answers.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center px-6 py-4 text-center">
-                <kbd className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
-                  {shortcut}
-                </kbd>
-                <p className="mt-3 text-sm text-zinc-400">
-                  Press when you are asked something, or type your own question below. The
-                  answer appears here as it is written.
+                {shortcut ? (
+                  <kbd className="mb-3 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
+                    {shortcut}
+                  </kbd>
+                ) : null}
+                <p className="text-sm text-zinc-400">
+                  {shortcut ? 'Press when you are asked something' : 'Press Ask when you are asked something'}, or
+                  type your own question below. The answer appears here as it is written.
                 </p>
                 {screenShortcut ? (
                   <p className="mt-2 text-xs text-zinc-500">
@@ -527,9 +564,14 @@ export function Session() {
         }`}
       >
         <input
+          ref={questionBox}
           value={draft}
           onChange={(event) => editDraft(event.target.value)}
-          placeholder="Type a question to ask instead…"
+          placeholder={
+            keyOf('askQuestion')
+              ? `Type a question to ask instead (${keyOf('askQuestion')})…`
+              : 'Type a question to ask instead…'
+          }
           aria-label="Your question"
           maxLength={2000}
           className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"

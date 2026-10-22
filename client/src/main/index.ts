@@ -24,6 +24,7 @@ import type {
   StartSessionOptions,
   TranscriptPage,
 } from '@shared/types'
+import { HOTKEY_ACTIONS, type HotkeyAction, type Hotkeys } from '@shared/hotkeys'
 
 import { ApiError, api, getOrigin, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
@@ -123,6 +124,25 @@ function register(): void {
 
   handle('ms:auth:session', () => store.session()?.user ?? null)
 
+  handle('ms:auth:updateName', async (name: string) => {
+    const user = await api<Account>('/v1/auth/me', { method: 'PATCH', body: { name } })
+    store.updateUser(user)
+    return user
+  })
+
+  // A new token comes back: the server signs the account out everywhere, this app included,
+  // and signs this app straight back in.
+  handle('ms:auth:changePassword', async (currentPassword: string, newPassword: string) =>
+    accountOf(
+      await api('/v1/auth/password', {
+        method: 'POST',
+        body: { current_password: currentPassword, new_password: newPassword },
+      }),
+    ),
+  )
+
+  handle('ms:hotkeys:check', (accelerator: string) => checkHotkey(String(accelerator ?? '')))
+
   handle('ms:settings:get', () => store.settings())
 
   handle('ms:settings:save', (patch: Partial<ClientSettings>) => store.updateSettings(patch))
@@ -217,7 +237,7 @@ function register(): void {
     }
     captions.clear()
     toSession()
-    registerAskShortcuts(settings.askShortcut, settings.screenAskShortcut, settings.screenCaptureShortcut)
+    registerHotkeys(settings.hotkeys)
   })
 
   handle('ms:session:end', () => {
@@ -245,9 +265,7 @@ function register(): void {
       sessionId: current.sessionId,
       systemPrompt: current.systemPrompt,
       profileId: current.profileId,
-      askShortcut: settings.askShortcut,
-      screenAskShortcut: settings.screenAskShortcut,
-      screenCaptureShortcut: settings.screenCaptureShortcut,
+      hotkeys: settings.hotkeys,
       // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
       // between them. The server's own default is the same.
       language: 'en',
@@ -290,42 +308,42 @@ function register(): void {
   })
 }
 
-// ---------------------------------------------------------------- the ask shortcut
+// ---------------------------------------------------------------- the hotkeys
 
 /**
- * The ask keys, registered globally: "what should I say?", the same from what is on screen,
- * which sends a screenshot with the ask, and the capture key, which adds the screen to the
- * session window's queue for the next screen ask without asking anything yet.
+ * The session's hotkeys (`shared/hotkeys.ts`), registered globally while it runs, each sent to
+ * the session window as `ms:event:hotkey` with its action.
  *
  * Global because of where the user's attention is: during the interview the focused window is
  * Teams or Zoom, not this overlay, so a key handled by the renderer would never arrive. A
  * registration can fail -- another app may own the combination -- and that is reported rather
  * than thrown: the buttons still work, and losing the session over a hotkey would be absurd.
  */
-function registerAskShortcuts(
-  askAccelerator: string,
-  screenAccelerator: string,
-  captureAccelerator: string,
-): void {
+function registerHotkeys(hotkeys: Hotkeys): void {
   globalShortcut.unregisterAll()
   const taken = new Set<string>()
-  for (const [accelerator, channel] of [
-    [askAccelerator, 'ms:event:ask'],
-    [screenAccelerator, 'ms:event:askScreen'],
-    [captureAccelerator, 'ms:event:captureScreen'],
-  ] as const) {
-    // A key set twice keeps its first meaning.
-    if (!accelerator || taken.has(accelerator)) continue
-    taken.add(accelerator)
-    registerShortcut(accelerator, channel)
+  for (const { action } of HOTKEY_ACTIONS) {
+    const accelerator = hotkeys[action]
+    // A key set twice keeps its first meaning. The settings page refuses that anyway.
+    if (!accelerator || taken.has(accelerator.toLowerCase())) continue
+    taken.add(accelerator.toLowerCase())
+    registerHotkey(accelerator, action)
   }
 }
 
-function registerShortcut(accelerator: string, channel: string): void {
+function registerHotkey(accelerator: string, action: HotkeyAction): void {
   let registered = false
   try {
     registered = globalShortcut.register(accelerator, () => {
-      sessionWindow()?.webContents.send(channel)
+      const window = sessionWindow()
+      if (!window) return
+      // Typing a question needs the keyboard, which is the meeting app's until this window
+      // takes it.
+      if (action === 'askQuestion') {
+        window.show()
+        window.focus()
+      }
+      window.webContents.send('ms:event:hotkey', action)
     })
   } catch {
     registered = false
@@ -333,6 +351,23 @@ function registerShortcut(accelerator: string, channel: string): void {
   if (!registered) {
     broadcast('ms:event:shortcut', { accelerator, registered: false })
   }
+}
+
+/**
+ * Whether an accelerator can be registered right now, for the settings page: `invalid` when
+ * Electron cannot parse it, `taken` when another app holds it. Tried and released at once; it
+ * is only asked between sessions, when none of ours are registered.
+ */
+function checkHotkey(accelerator: string): 'ok' | 'taken' | 'invalid' {
+  if (!accelerator) return 'ok'
+  if (current && globalShortcut.isRegistered(accelerator)) return 'ok'
+  try {
+    if (!globalShortcut.register(accelerator, () => undefined)) return 'taken'
+  } catch {
+    return 'invalid'
+  }
+  globalShortcut.unregister(accelerator)
+  return 'ok'
 }
 
 // ---------------------------------------------------------------- capture permissions

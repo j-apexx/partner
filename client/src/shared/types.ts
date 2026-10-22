@@ -4,6 +4,8 @@
  * the one place that has no stack trace worth reading.
  */
 
+import type { Hotkeys } from './hotkeys'
+
 /** As `POST /v1/auth/login` and `/signup` return it. */
 export interface Account {
   id: string
@@ -86,15 +88,11 @@ export interface SessionsPage {
 export interface ClientSettings {
   /** The profile last started with, selected again on the next launch. Empty for none. */
   profileId: string
-  /** An Electron accelerator, registered globally while a session is running. */
-  askShortcut: string
-  /** The same, for asking about what is on screen: it sends a screenshot with the ask. */
-  screenAskShortcut: string
   /**
-   * Adds a screenshot to the session window's capture queue, which the next screen ask sends
-   * in place of a fresh one: the parts of a long diagram, the files of a project.
+   * The session's hotkeys, one Electron accelerator per action, registered globally while a
+   * session runs. Empty means none. Set on the settings page; see `shared/hotkeys.ts`.
    */
-  screenCaptureShortcut: string
+  hotkeys: Hotkeys
   captureMic: boolean
   captureSpeaker: boolean
   /** Dev only: replay these WAV files instead of opening capture devices. */
@@ -118,9 +116,7 @@ export interface SessionConfig {
   systemPrompt: string
   /** Named in the hello, so the server records which profile the meeting was started with. */
   profileId: string | null
-  askShortcut: string
-  screenAskShortcut: string
-  screenCaptureShortcut: string
+  hotkeys: Hotkeys
   language: string
   captureMic: boolean
   captureSpeaker: boolean

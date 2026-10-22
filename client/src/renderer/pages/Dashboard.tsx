@@ -10,6 +10,9 @@
  * Clicking a session opens it in place of the list (`SessionView`), with its profile and its
  * transcript as two tabs. The right column stays put, so you can start the next session from
  * there without going back.
+ *
+ * The title bar holds your name, which opens Settings on its Profile tab, the gear, which opens
+ * or closes Settings, and sign out. Settings (`Settings.tsx`) replaces both columns while open.
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -18,6 +21,7 @@ import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types
 
 import { Banner, Button, Card, RowDelete, Spinner, TitleBar, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
+import { Settings, type SettingsTab } from './Settings'
 import { SessionView, formatDate } from './SessionView'
 
 /** Development affordances are offered only where there is nothing to capture; see below. */
@@ -36,7 +40,15 @@ const UNREACHABLE_RETRY_MS = 3000
 /** What the profile editor is open on: a profile, a new one, or nothing. */
 type Editing = { profile: Profile | null } | null
 
-export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () => void }) {
+export function Dashboard({
+  user,
+  onSignOut,
+  onUser,
+}: {
+  user: Account
+  onSignOut: () => void
+  onUser: (user: Account) => void
+}) {
   const [settings, setSettings] = useState<ClientSettings | null>(null)
   const [sessions, setSessions] = useState<SessionRow[] | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
@@ -49,6 +61,9 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
   const [listError, setListError] = useState<string | null>(null)
   const [profileError, setProfileError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  // Settings, open on a tab, or closed. The tab is kept when it closes, so the gear reopens it.
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile')
 
   useEffect(() => {
     void window.ms.settings.get().then(setSettings)
@@ -232,72 +247,103 @@ export function Dashboard({ user, onSignOut }: { user: Account; onSignOut: () =>
   return (
     <div className="flex h-full flex-col">
       <TitleBar>
-        <span className="flex items-center gap-2 rounded-full bg-white/[0.04] py-1 pl-1 pr-3 text-xs text-zinc-300 ring-1 ring-inset ring-white/[0.06]">
+        <button
+          type="button"
+          onClick={() => {
+            setSettingsTab('profile')
+            setSettingsOpen(true)
+          }}
+          onDoubleClick={(event) => event.stopPropagation()}
+          title="Your profile"
+          className="flex items-center gap-2 rounded-full bg-white/[0.04] py-1 pl-1 pr-3 text-xs text-zinc-300 ring-1 ring-inset ring-white/[0.06] transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+        >
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-500/20 text-[10px] font-semibold uppercase text-accent-300">
             {(user.name || user.email).slice(0, 1)}
           </span>
-          {user.email}
-        </span>
-        <Button variant="subtle" size="sm" onClick={() => void signOut()}>
-          Sign out
-        </Button>
+          {user.name || user.email}
+        </button>
+        <TitleBarIcon
+          label={settingsOpen ? 'Close settings' : 'Settings'}
+          pressed={settingsOpen}
+          onClick={() => setSettingsOpen((open) => !open)}
+        >
+          {/* A gear, drawn on a 24-unit grid and scaled to this one. */}
+          <g transform="scale(0.6667)" strokeWidth="1.95">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+            <circle cx="12" cy="12" r="3" />
+          </g>
+        </TitleBarIcon>
+        <TitleBarIcon label="Sign out" onClick={() => void signOut()}>
+          {/* A door, with an arrow leaving through it. */}
+          <path d="M6.5 2.75H4c-.69 0-1.25.56-1.25 1.25v8c0 .69.56 1.25 1.25 1.25h2.5M10.5 5l3 3-3 3M13.25 8H6.75" />
+        </TitleBarIcon>
       </TitleBar>
 
-      <div className="grid min-h-0 flex-1 grid-cols-5 gap-5 p-5">
-        <section className="col-span-3 flex min-h-0 flex-col">
-          {openSession ? (
-            <SessionView
-              key={openSession}
-              id={openSession}
-              revision={revision}
-              onBack={() => setOpenSession(null)}
-              onDelete={(id) => void removeSession(id)}
-            />
-          ) : (
-            <SessionList
-              sessions={sessions}
-              cursor={cursor}
-              error={listError}
-              onOpen={setOpenSession}
-              onDelete={removeSession}
-              onRefresh={() => void loadSessions()}
-              onMore={() => void loadSessions(cursor)}
-            />
-          )}
-        </section>
-
-        <section className="col-span-2 flex min-h-0 flex-col gap-4">
-          <ProfileList
-            profiles={profiles}
-            error={profileError}
-            selectedId={selectedId}
-            onSelect={setSelectedId}
-            onNew={() => void newProfile()}
-            onEdit={(profile) => setEditing({ profile })}
-            onDelete={removeProfile}
-          />
-
-          {DEV ? <DevPanel settings={settings} onChange={setSettings} /> : null}
-
-          {error ? <Banner kind="error">{error}</Banner> : null}
-
-          <div>
-            <Button
-              variant="primary"
-              size="lg"
-              className="w-full"
-              onClick={() => void start()}
-              disabled={starting || !selected}
-              title={selected ? undefined : 'Create or pick a profile first'}
-            >
-              {starting ? 'Starting…' : 'Start session'}
-            </Button>
-            {selected ? null : (
-              <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
+      {settingsOpen ? (
+        <Settings
+          user={user}
+          tab={settingsTab}
+          onTab={setSettingsTab}
+          onClose={() => setSettingsOpen(false)}
+          onUser={onUser}
+        />
+      ) : (
+        <div className="grid min-h-0 flex-1 grid-cols-5 gap-5 p-5">
+          <section className="col-span-3 flex min-h-0 flex-col">
+            {openSession ? (
+              <SessionView
+                key={openSession}
+                id={openSession}
+                revision={revision}
+                onBack={() => setOpenSession(null)}
+                onDelete={(id) => void removeSession(id)}
+              />
+            ) : (
+              <SessionList
+                sessions={sessions}
+                cursor={cursor}
+                error={listError}
+                onOpen={setOpenSession}
+                onDelete={removeSession}
+                onRefresh={() => void loadSessions()}
+                onMore={() => void loadSessions(cursor)}
+              />
             )}
-          </div>
-        </section>
-      </div>
+          </section>
+
+          <section className="col-span-2 flex min-h-0 flex-col gap-4">
+            <ProfileList
+              profiles={profiles}
+              error={profileError}
+              selectedId={selectedId}
+              onSelect={setSelectedId}
+              onNew={() => void newProfile()}
+              onEdit={(profile) => setEditing({ profile })}
+              onDelete={removeProfile}
+            />
+
+            {DEV ? <DevPanel settings={settings} onChange={setSettings} /> : null}
+
+            {error ? <Banner kind="error">{error}</Banner> : null}
+
+            <div>
+              <Button
+                variant="primary"
+                size="lg"
+                className="w-full"
+                onClick={() => void start()}
+                disabled={starting || !selected}
+                title={selected ? undefined : 'Create or pick a profile first'}
+              >
+                {starting ? 'Starting…' : 'Start session'}
+              </Button>
+              {selected ? null : (
+                <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
 
       {editing ? (
         <ProfileEditor
@@ -417,6 +463,39 @@ function SessionList({
         </div>
       ) : null}
     </>
+  )
+}
+
+/** An icon button in the title bar, the size of the chip beside it. */
+function TitleBarIcon({
+  label,
+  onClick,
+  pressed,
+  children,
+}: {
+  label: string
+  onClick: () => void
+  pressed?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      aria-pressed={pressed}
+      onClick={onClick}
+      onDoubleClick={(event) => event.stopPropagation()}
+      className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500/60 ${
+        pressed
+          ? 'bg-accent-500/20 text-accent-300 hover:bg-accent-500/30'
+          : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100'
+      }`}
+    >
+      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {children}
+      </svg>
+    </button>
   )
 }
 

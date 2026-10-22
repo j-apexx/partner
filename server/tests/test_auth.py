@@ -324,3 +324,80 @@ def test_an_unmigrated_database_says_so_rather_than_401ing():
         assert response.status_code == 503
         assert response.json()["detail"]["code"] == "needs_migration"
         assert "alembic" in response.json()["detail"]["message"]
+
+
+# ---------------------------------------------------------------- your own account
+
+
+def test_you_can_change_your_own_name():
+    with make_client(FakeControlStore()) as client:
+        headers = bearer(client)
+        response = client.patch("/v1/auth/me", headers=headers, json={"name": "  New Name "})
+        assert response.status_code == 200, response.text
+        assert response.json()["name"] == "New Name"
+        assert client.get("/v1/auth/me", headers=headers).json()["name"] == "New Name"
+
+
+@pytest.mark.parametrize("body", [{"name": ""}, {"name": "   "}, {"role": "admin"}, {}])
+def test_your_own_name_is_all_you_can_change_there(body):
+    with make_client(FakeControlStore()) as client:
+        response = client.patch("/v1/auth/me", headers=bearer(client), json=body)
+    assert response.status_code == 422
+
+
+def test_changing_your_password_needs_the_current_one():
+    with make_client(FakeControlStore()) as client:
+        headers = bearer(client)
+        response = client.post(
+            "/v1/auth/password",
+            headers=headers,
+            json={"current_password": "not-it", "new_password": "a-brand-new-password"},
+        )
+        # Not 401: the token is fine, and the client signs out on any 401.
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "wrong_password"
+        assert client.get("/v1/auth/me", headers=headers).status_code == 200
+        assert login(client).status_code == 200
+
+
+def test_changing_your_password_signs_out_everywhere_else_and_keeps_you_signed_in():
+    with make_client(FakeControlStore()) as client:
+        mine = bearer(client)
+        elsewhere = bearer(client)
+        response = client.post(
+            "/v1/auth/password",
+            headers=mine,
+            json={"current_password": FAKE_PASSWORD, "new_password": "a-brand-new-password"},
+        )
+        assert response.status_code == 200, response.text
+        fresh = {"authorization": f"Bearer {response.json()['token']}"}
+        assert client.get("/v1/auth/me", headers=elsewhere).status_code == 401
+        assert client.get("/v1/auth/me", headers=mine).status_code == 401
+        assert client.get("/v1/auth/me", headers=fresh).status_code == 200
+        assert login(client).status_code == 401
+        assert login(client, password="a-brand-new-password").status_code == 200
+
+
+def test_a_new_password_follows_the_one_rule():
+    with make_client(FakeControlStore()) as client:
+        response = client.post(
+            "/v1/auth/password",
+            headers=bearer(client),
+            json={"current_password": FAKE_PASSWORD, "new_password": "short"},
+        )
+    assert response.status_code == 422
+
+
+def test_guessing_the_current_password_is_throttled_like_a_login():
+    with make_client(FakeControlStore()) as client:
+        headers = bearer(client)
+        codes = [
+            client.post(
+                "/v1/auth/password",
+                headers=headers,
+                json={"current_password": f"guess-{n}", "new_password": "a-brand-new-password"},
+            ).status_code
+            for n in range(12)
+        ]
+    assert codes[0] == 403
+    assert 429 in codes
