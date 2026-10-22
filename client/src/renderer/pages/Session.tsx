@@ -33,11 +33,11 @@
  * window to do, as if pressed there. The caption window and collapsing stay the guest's own. See
  * `shared/share.ts`.
  *
- * **Chat.** On a shared session, the speech bubble swaps the answers for a chat between the host
- * and everyone joined, and the field at the bottom writes to it instead of asking. A message that
- * arrives while the answers are showing counts on the bubble's badge and shows briefly as a
- * notice, so a host mid-interview sees "mention the migration" without having to look for it.
- * Every message comes back from the server, the sender's own included, so all windows agree.
+ * **Chat.** On a shared session, the speech bubble opens a chat window between the host and
+ * everyone joined (`Chat.tsx`). This window holds the socket, so it hands the chat window what it
+ * hears and sends what is typed there. A message that arrives while the chat window is closed
+ * counts on the bubble's badge and shows briefly as a notice, so a host mid-interview sees
+ * "mention the migration" without having to open it.
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -45,14 +45,13 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { type Answer, appendDelta, closingNote, endAnswer, openAnswer, REASON_HELP } from '@shared/answers'
 import { formatAccelerator, type HotkeyAction, type Hotkeys } from '@shared/hotkeys'
 import {
-  MAX_CHAT_CHARS,
   MAX_SCREEN_IMAGES,
   type ChatMessage,
   type GuestAction,
   type GuestInfo,
   type HostState,
 } from '@shared/protocol'
-import { answerFromShared, askerName, isMine, mergeChat, unseenFinals } from '@shared/share'
+import { answerFromShared, askerName, isMine, unseenFinals } from '@shared/share'
 import type { SessionConfig } from '@shared/types'
 
 import { startCapture, type Capture } from '../audio/capture'
@@ -100,9 +99,6 @@ const ENDED_DEFAULT = 'This session can no longer be joined.'
 /** How much of a chat message the notice for it shows. */
 const CHAT_PREVIEW_CHARS = 140
 
-/** What the window's body shows: the answers, or on a shared session the chat. */
-type View = 'answers' | 'chat'
-
 export function Session() {
   const [status, setStatus] = useState('connecting to the server')
   // Host or guest, once the config is read. Refs for the listeners registered once.
@@ -123,8 +119,9 @@ export function Session() {
   const [hostHidden, setHostHidden] = useState(false)
   const hostHiddenRef = useRef(false)
   const [ended, setEnded] = useState<string | null>(null)
-  /** This guest's id, to tell its own asks from the others'. */
+  /** This guest's id, to tell its own asks from the others'. The state is for the chat window. */
   const me = useRef<string | null>(null)
+  const [myId, setMyId] = useState<string | null>(null)
   /** The highest final number a guest has put in the caption window, so a rejoin adds only new ones. */
   const finalsSeen = useRef(0)
   const [connection, setConnection] = useState<ConnectionState>('connecting')
@@ -150,6 +147,11 @@ export function Session() {
   // Collapsed: only the header shows, and the window shrinks to it.
   const [collapsed, setCollapsed] = useState(false)
   const [captionsOpen, setCaptionsOpen] = useState(false)
+  // Whether the chat window is open, and how many messages from others arrived while it was not.
+  // The ref is for the socket's listener, registered once.
+  const [chatOpen, setChatOpen] = useState(false)
+  const chatOpenRef = useRef(false)
+  const [unread, setUnread] = useState(0)
   // Whether this window and the caption window are kept out of the meeting's screen share.
   // Remembered across sessions; read from the settings on open.
   const [hiddenFromSharing, setHiddenFromSharing] = useState(false)
@@ -159,15 +161,6 @@ export function Session() {
   const [fontSize, setFontSize] = useState(storedFontSize)
   // The same, for the shared state sent when the socket opens.
   const fontSizeRef = useRef(fontSize)
-  // The answers or the chat, and refs to both for the listeners registered once.
-  const [view, setView] = useState<View>('answers')
-  const viewRef = useRef<View>('answers')
-  const collapsedRef = useRef(false)
-  // The shared session's chat, oldest first; how many arrived while it was not showing; and
-  // what is being written to it.
-  const [chat, setChat] = useState<ChatMessage[]>([])
-  const [unread, setUnread] = useState(0)
-  const [chatDraft, setChatDraft] = useState('')
   // A question typed at the bottom of the window, sent in place of "What should I say?".
   const [draft, setDraft] = useState('')
   // The same text, for the ask key's listener, which is registered once and would otherwise
@@ -217,25 +210,8 @@ export function Session() {
   // streamed word, so reading an older answer is not interrupted while this one is written.
   const newest = answers[0]?.askId
   useEffect(() => {
-    if (newest && viewRef.current === 'answers') scroller.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    if (newest) scroller.current?.scrollTo({ top: 0, behavior: 'smooth' })
   }, [newest])
-
-  // The chat reads the other way: oldest at the top, so it is scrolled to the newest at the
-  // bottom when it opens and as messages arrive. The answers open at their newest, the top.
-  useEffect(() => {
-    viewRef.current = view
-    collapsedRef.current = collapsed
-    if (view === 'chat' && !collapsed) setUnread(0)
-  }, [view, collapsed])
-  useEffect(() => {
-    const element = scroller.current
-    if (!element) return
-    element.scrollTo({ top: view === 'chat' ? element.scrollHeight : 0 })
-  }, [view])
-  useEffect(() => {
-    const element = scroller.current
-    if (element && viewRef.current === 'chat') element.scrollTo({ top: element.scrollHeight, behavior: 'smooth' })
-  }, [chat.length])
 
   const notice = useCallback((level: Notice['level'], text: string) => {
     // Warnings are kept off the session page: it is read mid-interview, and a warning there is
@@ -258,12 +234,11 @@ export function Session() {
   useEffect(() => {
     let cancelled = false
 
-    // A chat message as it arrives. Someone else's, while the chat is not showing, counts on the
-    // bubble and shows as a notice.
+    // A chat message as it arrives: handed to the chat window, and, from someone else while that
+    // window is closed, counted on the bubble and shown as a notice.
     const receiveChat = (message: ChatMessage) => {
-      setChat((previous) => mergeChat(previous, [message]))
-      if (isMine(message, roleRef.current, me.current)) return
-      if (viewRef.current === 'chat' && !collapsedRef.current) return
+      window.ms.chat.push([message])
+      if (isMine(message, roleRef.current, me.current) || chatOpenRef.current) return
       setUnread((count) => count + 1)
       const text =
         message.text.length > CHAT_PREVIEW_CHARS ? `${message.text.slice(0, CHAT_PREVIEW_CHARS)}…` : message.text
@@ -311,8 +286,8 @@ export function Session() {
           guests: setGuests,
           guestAction: (action) => onGuestAction.current(action),
           chat: receiveChat,
-          // What was said while this window was away; nothing to count, it is merged in.
-          chatHistory: (messages) => setChat((previous) => mergeChat(previous, messages)),
+          // What was said while this window was away; merged in, not counted.
+          chatHistory: (messages) => window.ms.chat.push(messages),
         },
         // Only a screen ask (its own key or button) sends the screen with it.
         { captureScreen: () => window.ms.screen.capture() },
@@ -361,6 +336,7 @@ export function Session() {
         connection: setConnection,
         joined: (snapshot) => {
           me.current = snapshot.you.id
+          setMyId(snapshot.you.id)
           hostNameRef.current = snapshot.host.name
           setHostName(snapshot.host.name)
           setHostOnline(snapshot.host.online)
@@ -373,7 +349,8 @@ export function Session() {
           for (const partial of snapshot.partials) {
             window.ms.captions.push({ kind: 'partial', ...partial })
           }
-          setChat((previous) => mergeChat(previous, snapshot.chat ?? []))
+          // What was said so far, merged with what the chat window has after a rejoin.
+          window.ms.chat.push(snapshot.chat ?? [])
         },
         host: setHostOnline,
         hostState: applyHostState,
@@ -482,9 +459,6 @@ export function Session() {
     // Opened on every ask, even one that is refused: the answer, or the notice saying why
     // there is none, is in the part a collapsed overlay hides.
     setCollapsed(false)
-    // And on the answers, for an ask made here. One done for a guest leaves the chat open: the
-    // host may be reading what that guest wrote.
-    if (!forGuest) setView('answers')
     const typed = (forGuest ? forGuest.question?.trim() : draftRef.current.trim()) || undefined
     if (roleRef.current === 'guest') {
       // The host asks it; the answer opens here when the server says it has.
@@ -570,30 +544,32 @@ export function Session() {
     if (draft.trim()) ask()
   }
 
-  const sendChat = (event: React.FormEvent) => {
-    event.preventDefault()
-    const text = chatDraft.trim()
-    if (!text) return
-    const sent = roleRef.current === 'guest' ? guest.current?.chat(text) : stream.current?.chat(text)
-    // Kept when it was not sent, to send again.
-    if (sent) setChatDraft('')
-  }
-
-  // The bubble: the chat, opening the window if it is collapsed; pressed again, the answers.
-  const toggleChat = () => {
-    if (view === 'chat' && !collapsed) {
-      setView('answers')
-      return
-    }
-    setCollapsed(false)
-    setView('chat')
-  }
-
   // Whether the caption window is open, so the Caption button can show it.
   useEffect(() => {
     void window.ms.captions.isOpen().then(setCaptionsOpen, () => undefined)
     return window.ms.captions.onOpen(setCaptionsOpen)
   }, [])
+
+  // The same for the chat window; opening it reads what was unread.
+  useEffect(() => {
+    const opened = (open: boolean) => {
+      chatOpenRef.current = open
+      setChatOpen(open)
+      if (open) setUnread(0)
+    }
+    void window.ms.chat.isOpen().then(opened, () => undefined)
+    return window.ms.chat.onOpen(opened)
+  }, [])
+
+  // A message typed in the chat window: sent on this window's socket.
+  useEffect(
+    () =>
+      window.ms.chat.onSend((text) => {
+        if (roleRef.current === 'guest') guest.current?.chat(text)
+        else stream.current?.chat(text)
+      }),
+    [],
+  )
 
   // The global shortcut, and the in-window key for when this window does happen to be focused.
   useEffect(() => {
@@ -682,12 +658,11 @@ export function Session() {
   // Chat is for a shared session. A guest's goes on while the host is reconnecting.
   const chatAvailable = isGuest || shareable
   const canChat = chatAvailable && connection === 'open' && !ended
-  const chatting = view === 'chat' && chatAvailable
-  // A host whose session stops being shared (a reconnect to a server that does not) is put back
-  // on the answers, so nothing is left counting toward a chat it cannot see.
+
+  // Who is chatting, for the chat window, kept up to date.
   useEffect(() => {
-    if (!chatAvailable) setView('answers')
-  }, [chatAvailable])
+    window.ms.chat.setContext({ role, me: myId, hostName, guests: guests.length, canSend: canChat })
+  }, [role, myId, hostName, guests.length, canChat])
   const tone = ended
     ? 'off'
     : connection === 'open'
@@ -796,11 +771,11 @@ export function Session() {
             label={withKey(
               isGuest
                 ? hostHidden
-                  ? "The host's session and caption windows are hidden from screen sharing and the taskbar. Click to show them"
-                  : "The host's session and caption windows are visible in screen sharing and the taskbar. Click to hide them"
+                  ? "The host's session, caption and chat windows are hidden from screen sharing and the taskbar. Click to show them"
+                  : "The host's session, caption and chat windows are visible in screen sharing and the taskbar. Click to hide them"
                 : hiddenFromSharing
-                  ? 'Session and caption windows hidden from screen sharing and the taskbar. Click to show them'
-                  : 'Session and caption windows visible in screen sharing and the taskbar. Click to hide them',
+                  ? 'Session, caption and chat windows hidden from screen sharing and the taskbar. Click to show them'
+                  : 'Session, caption and chat windows visible in screen sharing and the taskbar. Click to hide them',
               'hideFromSharing',
             )}
             pressed={isGuest ? hostHidden : hiddenFromSharing}
@@ -857,18 +832,18 @@ export function Session() {
               <path d="M10.5 3.4a2.25 2.25 0 0 1 0 4.2M12 9.3c1.35.5 2.25 1.9 2.25 3.7" />
             </IconButton>
           ) : null}
-          {/* The chat, on a shared session, with how many messages are unread. */}
+          {/* The chat window, on a shared session, with how many messages are unread. */}
           {chatAvailable ? (
             <IconButton
               label={
-                chatting && !collapsed
-                  ? 'Back to the answers'
+                chatOpen
+                  ? 'Close the chat window'
                   : unread
-                    ? `Chat: ${unread} unread ${unread === 1 ? 'message' : 'messages'}`
-                    : 'Chat with everyone in this session'
+                    ? `Open the chat window: ${unread} unread ${unread === 1 ? 'message' : 'messages'}`
+                    : 'Open the chat window, to write to everyone in this session'
               }
-              pressed={chatting && !collapsed}
-              onClick={toggleChat}
+              pressed={chatOpen}
+              onClick={() => window.ms.chat.toggle()}
               badge={unread || undefined}
             >
               {/* A speech bubble. */}
@@ -908,33 +883,7 @@ export function Session() {
           </div>
 
           <div className="flex flex-1 flex-col px-3 py-3">
-            {chatting ? (
-              chat.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center px-6 py-4 text-center">
-                  <p className="text-sm text-zinc-400">
-                    {isGuest
-                      ? `Write to ${hostName ?? 'the host'} and everyone else who has joined.`
-                      : guests.length
-                        ? 'Write to everyone who has joined.'
-                        : 'Nobody has joined yet. Copy the session ID with the link button for someone to join with.'}
-                  </p>
-                  <p className="mt-2 text-xs text-zinc-500">
-                    Everyone in the session sees these messages, until it ends.
-                  </p>
-                </div>
-              ) : (
-                <ul className="mt-auto space-y-2">
-                  {chat.map((message) => (
-                    <ChatView
-                      key={message.id}
-                      message={message}
-                      mine={isMine(message, role, me.current)}
-                      fontSize={fontSize}
-                    />
-                  ))}
-                </ul>
-              )
-            ) : answers.length === 0 ? (
+            {answers.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center px-6 py-4 text-center">
                 {shortcut ? (
                   <kbd className="mb-3 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-xs text-zinc-300">
@@ -983,42 +932,22 @@ export function Session() {
       </div>
 
       {/* A question of your own, sent in place of "What should I say?" by Send, the Ask button
-          or the ask key -- or, with the chat showing, a message to everyone. Each keeps its own
-          text. Hidden with the rest of the window when it is collapsed. */}
+          or the ask key. Hidden with the rest of the window when it is collapsed. */}
       <form
-        onSubmit={chatting ? sendChat : sendDraft}
+        onSubmit={sendDraft}
         className={`flex shrink-0 items-center gap-1.5 border-t border-white/[0.06] px-2.5 py-2 ${
           collapsed ? 'hidden' : ''
         }`}
       >
-        {chatting ? (
-          <input
-            key="chat"
-            value={chatDraft}
-            onChange={(event) => setChatDraft(event.target.value)}
-            placeholder="Message everyone in this session…"
-            aria-label="Chat message"
-            maxLength={MAX_CHAT_CHARS}
-            autoFocus
-            className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
-          />
-        ) : (
-          <input
-            key="question"
-            value={draft}
-            onChange={(event) => editDraft(event.target.value)}
-            placeholder="Type a question to ask instead…"
-            aria-label="Your question"
-            maxLength={2000}
-            className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
-          />
-        )}
-        <Button
-          type="submit"
-          variant="primary"
-          size="sm"
-          disabled={chatting ? !canChat || !chatDraft.trim() : !canAct || !draft.trim()}
-        >
+        <input
+          value={draft}
+          onChange={(event) => editDraft(event.target.value)}
+          placeholder="Type a question to ask instead…"
+          aria-label="Your question"
+          maxLength={2000}
+          className="h-7 min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[13px] text-zinc-100 placeholder:text-zinc-600 focus:border-accent-500/60 focus:outline-none"
+        />
+        <Button type="submit" variant="primary" size="sm" disabled={!canAct || !draft.trim()}>
           Send
         </Button>
       </form>
@@ -1229,30 +1158,6 @@ function AnswerView({
   )
 }
 
-
-/**
- * One chat message: who and when above it, yours on the right in the accent colour, everyone
- * else's on the left. The host's is marked as theirs on a guest's window.
- */
-function ChatView({ message, mine, fontSize }: { message: ChatMessage; mine: boolean; fontSize: number }) {
-  const time = new Date(message.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  return (
-    <li className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}>
-      <p className="mb-0.5 px-1 text-[11px] font-medium text-zinc-500">
-        {mine ? 'You' : message.from.name}
-        {!mine && message.host ? ' · host' : ''} · {time}
-      </p>
-      <p
-        className={`max-w-[85%] whitespace-pre-wrap break-words rounded-xl px-2.5 py-1.5 leading-snug text-zinc-100 ${
-          mine ? 'bg-accent-500/20' : 'border border-white/[0.06] bg-zinc-900'
-        }`}
-        style={{ fontSize: Math.max(FONT_MIN, fontSize - 1) }}
-      >
-        {message.text}
-      </p>
-    </li>
-  )
-}
 
 /** Dev replay: the files are read by the main process, which is the only side with a disk. */
 async function loadWavs(config: SessionConfig) {

@@ -5,6 +5,7 @@
  */
 
 import type { Hotkeys } from './hotkeys'
+import type { ChatMessage } from './protocol'
 
 /** As `POST /v1/auth/login` and `/signup` return it. */
 export interface Account {
@@ -111,7 +112,7 @@ export interface ClientSettings {
   wavSpeaker: string
   /** Dev only: delay the mic replay, so two test streams interleave rather than overlap. */
   wavMicDelayS: number
-  /** Keep the session and caption windows out of screen sharing and recordings (the session toolbar's switch). */
+  /** Keep the session, caption and chat windows out of screen sharing and recordings (the session toolbar's switch). */
   hideFromSharing: boolean
 }
 
@@ -191,4 +192,26 @@ export interface LiveCaption {
 export interface CaptionSnapshot {
   finals: { source: number; text: string }[]
   partials: LiveCaption[]
+}
+
+/**
+ * Who is chatting, from the session window (which owns the socket) to the chat window: whose
+ * messages are "you", whose session it is, how many have joined, and whether a message can be
+ * sent right now.
+ */
+export interface ChatContext {
+  role: 'host' | 'guest' | null
+  /** This guest's id; null on the host. */
+  me: string | null
+  /** The host's name, on a guest. */
+  hostName: string | null
+  /** How many guests have joined, on the host. */
+  guests: number
+  /** Connected, and the session is shared and not over. */
+  canSend: boolean
+}
+
+/** What the chat window shows: the messages so far, oldest first, and who is chatting. */
+export interface ChatSnapshot extends ChatContext {
+  messages: ChatMessage[]
 }

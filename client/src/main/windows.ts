@@ -1,5 +1,5 @@
 /**
- * Two windows, and the handover between them.
+ * Two windows, and the handover between them -- plus the session's own caption and chat windows.
  *
  * `main` is a frameless window showing sign-in or the dashboard; its title bar is drawn by the
  * renderer (`TitleBar` in `ui.tsx`), which drives the window through the `ms:window:*` channels. `session` is the overlay: small,
@@ -55,10 +55,16 @@ function glass() {
 /** The caption window: wide and short, along the bottom of the screen like subtitles. */
 const CAPTIONS_WIDTH = 760
 const CAPTIONS_HEIGHT = 220
+/** The chat window: narrow and tall, beside the session overlay. */
+const CHAT_WIDTH = 340
+const CHAT_HEIGHT = 440
+/** The gap between the chat window and the overlay it opens beside. */
+const CHAT_GAP = 12
 
 let main: BrowserWindow | null = null
 let session: BrowserWindow | null = null
 let captions: BrowserWindow | null = null
+let chat: BrowserWindow | null = null
 
 /** Collapsing shrinks the overlay to its header and remembers the height to come back to. */
 const overlay = { collapsed: false, expandedHeight: 0 }
@@ -94,9 +100,9 @@ function common() {
 /** How many screenshots are being taken right now; the windows stay hidden until the last ends. */
 let captureHolds = 0
 /**
- * The toolbar's switch: keep the session and caption windows out of every capture -- the
+ * The toolbar's switch: keep the session, caption and chat windows out of every capture -- the
  * meeting app's screen share and recordings included -- not just out of this app's own
- * screenshots, and off the Windows taskbar. Those two only: the main window is not touched by it.
+ * screenshots, and off the Windows taskbar. Those three only: the main window is not touched by it.
  */
 let hideFromSharing = false
 
@@ -105,7 +111,7 @@ export function hiddenFromSharing(): boolean {
   return hideFromSharing
 }
 
-/** Hide the session and caption windows from screen sharing and recordings, or show them again. */
+/** Hide the session, caption and chat windows from screen sharing and recordings, or show them again. */
 export function setHiddenFromSharing(hidden: boolean): void {
   hideFromSharing = hidden
   applyCaptureState()
@@ -144,13 +150,13 @@ export async function hiddenFromCapture<T>(take: () => Promise<T>): Promise<T> {
 const CAPTURE_SETTLE_MS = 80
 
 /**
- * Every window is hidden from capture while a screenshot is being taken. The session and caption
- * windows also while the switch is on; the main window never for the switch.
+ * Every window is hidden from capture while a screenshot is being taken. The session, caption and
+ * chat windows also while the switch is on; the main window never for the switch.
  */
 function applyCaptureState(window?: BrowserWindow): void {
-  for (const each of window ? [window] : [main, session, captions]) {
+  for (const each of window ? [window] : [main, session, captions, chat]) {
     if (!each || each.isDestroyed()) continue
-    const followsSwitch = each === session || each === captions
+    const followsSwitch = each === session || each === captions || each === chat
     each.setContentProtection(captureHolds > 0 || (followsSwitch && hideFromSharing))
     // The switch also takes them off the taskbar, where their icon would give the app away to
     // anyone watching a full-screen share. Not for a screenshot: that is a fraction of a second,
@@ -224,8 +230,9 @@ export function openSession(): BrowserWindow {
   session.once('ready-to-show', () => session?.show())
   session.on('closed', () => {
     session = null
-    // The captions belong to the session; they have nothing to show without it.
+    // The captions and the chat belong to the session; they have nothing to show without it.
     captions?.close()
+    chat?.close()
   })
   load(session, '/session')
   return session
@@ -324,6 +331,55 @@ export function toggleCaptions(): void {
   broadcast('ms:event:captionsOpen', true)
 }
 
+/**
+ * Open the chat window, or close it if it is already open. It opens beside the session overlay,
+ * on whichever side has room, and takes the focus so a message can be typed at once.
+ */
+export function toggleChat(): void {
+  if (chat && !chat.isDestroyed()) {
+    chat.close()
+    return
+  }
+  const beside = sessionWindow()?.getBounds()
+  const area = (beside ? screen.getDisplayMatching(beside) : screen.getPrimaryDisplay()).workArea
+  const width = Math.min(CHAT_WIDTH, area.width - OVERLAY_MARGIN * 2)
+  const height = Math.min(CHAT_HEIGHT, area.height - OVERLAY_MARGIN * 2)
+  let x = area.x + area.width - width - OVERLAY_MARGIN
+  let y = area.y + OVERLAY_MARGIN
+  if (beside) {
+    const left = beside.x - width - CHAT_GAP
+    x = left >= area.x ? left : Math.min(beside.x + beside.width + CHAT_GAP, area.x + area.width - width)
+    y = Math.min(Math.max(beside.y, area.y), area.y + area.height - height)
+  }
+  chat = new BrowserWindow({
+    ...common(),
+    ...glass(),
+    width,
+    height,
+    minWidth: 260,
+    minHeight: 200,
+    x,
+    y,
+    frame: false,
+    title: 'meeting-support chat',
+  })
+  externalLinksOutside(chat)
+  // Before it is shown, so a window hidden from sharing is never in a share, not even for a frame.
+  applyCaptureState(chat)
+  chat.setAlwaysOnTop(true, 'floating')
+  chat.once('ready-to-show', () => chat?.show())
+  chat.on('closed', () => {
+    chat = null
+    broadcast('ms:event:chatOpen', false)
+  })
+  load(chat, '/chat')
+  broadcast('ms:event:chatOpen', true)
+}
+
+export function chatWindow(): BrowserWindow | null {
+  return chat && !chat.isDestroyed() ? chat : null
+}
+
 export function captionsWindow(): BrowserWindow | null {
   return captions && !captions.isDestroyed() ? captions : null
 }
@@ -352,7 +408,7 @@ export function toMain(): BrowserWindow {
 
 /** Tell whichever windows exist about something that happened in here. */
 export function broadcast(channel: string, payload?: unknown): void {
-  for (const window of [main, session, captions]) {
+  for (const window of [main, session, captions, chat]) {
     if (window && !window.isDestroyed()) window.webContents.send(channel, payload)
   }
 }

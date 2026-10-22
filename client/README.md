@@ -117,15 +117,15 @@ Its toolbar is icon buttons, with no hover tooltips (each is named for screen re
   in this window, up to 8, counted on the camera's badge, for the next screen answer; the ×
   beside it clears the queue.
 - **Captions**, the CC box.
-- **Hide from screen sharing**, the monitor. It hides this window and the caption window from
+- **Hide from screen sharing**, the monitor. It hides this window, the caption window and the chat window from
   screen shares and, on Windows, the taskbar. It never hides the main window. It is struck through while on, and remembered between sessions.
 - **Collapse** to the header, and **End session**.
 - **Copy the session ID**, the chain link, for someone to join with (signed in only). While
   anyone is joined, a **people icon** beside it counts them; clicking it names them.
-- **Chat**, the speech bubble, on a shared session (the host's and every guest's). It swaps the
-  answers for a chat with everyone in the session, and the field at the bottom writes to it;
-  pressed again, or on any ask, the answers come back. A message that arrives while the answers
-  are showing counts on its badge and shows as a notice for a few seconds.
+- **Chat**, the speech bubble, on a shared session (the host's and every guest's). It opens a
+  chat window with everyone in the session, beside the overlay, or closes it. The session window
+  keeps the socket and relays for it (`main/chat.ts`). A message that arrives while the chat
+  window is closed counts on the bubble's badge and shows as a notice for a few seconds.
 
 ### Sharing a session
 

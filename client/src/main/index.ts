@@ -32,10 +32,12 @@ import { looksLikeSessionId, normaliseSessionId } from '@shared/share'
 import { ApiError, api, getOrigin, joinUrlFor, setBearer, setUnauthorizedHandler, streamUrlFor } from './api'
 import * as store from './store'
 import * as captions from './captions'
+import * as chat from './chat'
 import { captureScreen } from './screenshot'
 import {
   broadcast,
   captionsWindow,
+  chatWindow,
   setHiddenFromSharing,
   setSessionCollapsed,
   sessionDragEnd,
@@ -44,6 +46,7 @@ import {
   openMain,
   sessionWindow,
   toggleCaptions,
+  toggleChat,
   toMain,
   toSession,
 } from './windows'
@@ -208,6 +211,29 @@ function register(): void {
   handle('ms:captions:snapshot', () => captions.snapshot())
   handle('ms:captions:isOpen', () => captionsWindow() !== null)
 
+  // A shared session's chat: the session window owns the socket and sends what it hears, the chat
+  // window shows it, and what is typed there goes back to the session window to send.
+  const showChat = () => chatWindow()?.webContents.send('ms:event:chat', chat.snapshot())
+  ipcMain.on('ms:chat:push', (event, messages: unknown) => {
+    if (sender(event) !== sessionWindow()) return
+    chat.add(messages)
+    showChat()
+  })
+  ipcMain.on('ms:chat:context', (event, context: unknown) => {
+    if (sender(event) !== sessionWindow() || !context || typeof context !== 'object') return
+    chat.setContext(context)
+    showChat()
+  })
+  ipcMain.on('ms:chat:send', (event, text: unknown) => {
+    if (sender(event) !== chatWindow() || typeof text !== 'string' || !text.trim()) return
+    sessionWindow()?.webContents.send('ms:event:chatSend', text)
+  })
+  ipcMain.on('ms:chat:toggle', () => {
+    if (sessionWindow()) toggleChat()
+  })
+  handle('ms:chat:snapshot', () => chat.snapshot())
+  handle('ms:chat:isOpen', () => chatWindow() !== null)
+
   ipcMain.on('ms:window:dragStart', (event) => {
     if (sender(event) === sessionWindow()) sessionDragStart()
   })
@@ -279,6 +305,7 @@ function register(): void {
       hostName: null,
     }
     captions.clear()
+    chat.clear()
     toSession()
     registerHotkeys(settings.hotkeys)
   })
@@ -293,6 +320,7 @@ function register(): void {
     const room = await api<RoomInfo>(`/v1/rooms/${encodeURIComponent(sessionId)}`)
     current = { role: 'guest', sessionId, systemPrompt: '', profileId: null, hostName: room.host.name }
     captions.clear()
+    chat.clear()
     toSession()
     registerHotkeys(store.settings().hotkeys)
   })

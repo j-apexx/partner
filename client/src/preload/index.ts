@@ -13,10 +13,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 import type { HotkeyAction } from '@shared/hotkeys'
+import type { ChatMessage } from '@shared/protocol'
 import type {
   Account,
   CaptionEvent,
   CaptionSnapshot,
+  ChatContext,
+  ChatSnapshot,
   ApiErrorShape,
   ClientSettings,
   Health,
@@ -71,7 +74,7 @@ const bridge = {
     minimize: () => ipcRenderer.send('ms:window:minimize'),
     toggleMaximize: () => ipcRenderer.send('ms:window:toggleMaximize'),
     close: () => ipcRenderer.send('ms:window:close'),
-    /** Keep the session and caption windows out of screen sharing and recordings, or not. Remembered. */
+    /** Keep the session, caption and chat windows out of screen sharing and recordings, or not. Remembered. */
     setHiddenFromSharing: (hidden: boolean) => invoke<boolean>('ms:window:setHiddenFromSharing', hidden),
     /** The overlay only: shrink to the header, or open back up. */
     setCollapsed: (collapsed: boolean) => ipcRenderer.send('ms:window:setCollapsed', collapsed),
@@ -156,6 +159,25 @@ const bridge = {
       on('ms:event:caption', (payload) => listener(payload as CaptionEvent)),
     onOpen: (listener: (open: boolean) => void) =>
       on('ms:event:captionsOpen', (payload) => listener(Boolean(payload))),
+  },
+
+  /** A shared session's chat, shown in its own window. */
+  chat: {
+    /** From the session window: messages it was sent, live or a history to merge. */
+    push: (messages: ChatMessage[]) => ipcRenderer.send('ms:chat:push', messages),
+    /** From the session window: who is chatting, and whether a message can be sent now. */
+    setContext: (context: ChatContext) => ipcRenderer.send('ms:chat:context', context),
+    /** From the chat window: a message to send. The session window sends it. */
+    send: (text: string) => ipcRenderer.send('ms:chat:send', text),
+    /** In the session window: a message typed in the chat window, to send. */
+    onSend: (listener: (text: string) => void) => on('ms:event:chatSend', (payload) => listener(String(payload))),
+    /** Open the chat window, or close it. */
+    toggle: () => ipcRenderer.send('ms:chat:toggle'),
+    snapshot: () => invoke<ChatSnapshot>('ms:chat:snapshot'),
+    isOpen: () => invoke<boolean>('ms:chat:isOpen'),
+    onChange: (listener: (snapshot: ChatSnapshot) => void) =>
+      on('ms:event:chat', (payload) => listener(payload as ChatSnapshot)),
+    onOpen: (listener: (open: boolean) => void) => on('ms:event:chatOpen', (payload) => listener(Boolean(payload))),
   },
 
   /** The screen under the cursor, for the ask it is sent with. Null when it cannot be taken. */

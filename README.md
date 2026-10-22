@@ -144,9 +144,9 @@ window, without audio of their own. They see your captions and answers live, the
 before they joined included, and what they press -- ask, answer from the screen, capture, larger
 or smaller text, hide from screen sharing -- is done by your window as if you had pressed it, so the answer comes from your
 transcript and your screen and shows on both. While anyone is joined, a people icon in your
-toolbar counts them. The speech bubble opens a **chat** between you and everyone joined; a
-message that arrives while you are reading answers counts on the bubble and shows briefly at the
-top of the window. The server relays (`/v1/join`, `server/src/rooms.py`) and keeps nothing of
+toolbar counts them. The speech bubble opens a **chat window** between you and everyone
+joined, hidden from screen sharing along with the others; a message that arrives while it is
+closed counts on the bubble and shows briefly at the top of the session window. The server relays (`/v1/join`, `server/src/rooms.py`) and keeps nothing of
 it once you end the session.
 
 To hand it to somebody, `make package-client` builds **one portable `.exe`** (~95 MB,
@@ -450,7 +450,7 @@ screenshots at all. On Windows 10 2004+ and macOS the client's own windows are l
 screenshot, so the overlay never covers the screen it is about. They are hidden from capture
 only for the instant the screenshot is taken. The rest of the time a screen share or recording
 shows them like any other window, unless you turn on the monitor button in the session
-toolbar. That keeps the session and caption windows out of screen shares and recordings, and on
+toolbar. That keeps the session, caption and chat windows out of screen shares and recordings, and on
 Windows off the taskbar, until you turn it off again; the main window is always shown. The setting is remembered for the next
 session.
 

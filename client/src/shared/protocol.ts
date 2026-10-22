@@ -127,7 +127,7 @@ export interface Screen {
 export interface HostState {
   font_size?: number
   captures?: number
-  /** Whether the host's session and caption windows are kept out of screen sharing. */
+  /** Whether the host's session, caption and chat windows are kept out of screen sharing. */
   hidden_from_sharing?: boolean
 }
 

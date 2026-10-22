@@ -42,7 +42,7 @@ export const HOTKEY_ACTIONS: readonly HotkeyInfo[] = [
   {
     action: 'hideFromSharing',
     label: 'Hide from screen sharing',
-    description: 'Keep the session and caption windows out of screen shares and recordings, or show them again.',
+    description: 'Keep the session, caption and chat windows out of screen shares and recordings, or show them again.',
   },
 ]
 
