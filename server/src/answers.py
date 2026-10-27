@@ -53,6 +53,20 @@ def _is_quota(detail: str) -> bool:
     return any(marker in lowered for marker in _QUOTA_MARKERS)
 
 
+#: How a provider says it serves no one from where this server is (Gemini's free tier, from
+#: a region it does not cover). No key, model or retry fixes that; another provider does.
+_REGION_MARKERS = (
+    "location is not supported",
+    "not available in your country",
+    "unsupported_country",
+)
+
+
+def _is_region(detail: str) -> bool:
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _REGION_MARKERS)
+
+
 #: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
 #: and how to shape it lives in the output contract (see compose_system_prompt below).
 TRANSCRIPT_PREAMBLE = 'Interview transcript so far. "You" is me; "They" is the interviewer.\n\n'
@@ -789,6 +803,16 @@ class OpenAICompatibleAnswerEngine:
                 f"{self._provider} rate limited the request{suffix}",
                 status=status,
                 retry_after=retry_after,
+            )
+        if status in (400, 403) and _is_region(detail):
+            # Before the bad-request branch: it would say "check the model", and the model is
+            # fine. Not a key fault either -- every key fails the same way from here.
+            setting = self._model_setting.removesuffix("_model") + "_provider"
+            return AnswerError(
+                "answer_region",
+                f"{self._provider} does not serve this server's location ({detail}); "
+                f"no key or model will work from here, so set {setting} to another provider",
+                status=status,
             )
         if status in (400, 404):
             return AnswerError(

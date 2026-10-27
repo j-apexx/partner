@@ -434,13 +434,17 @@ the dashboard's Settings page under "Interview Coach":
 | setting | default | notes |
 | --- | --- | --- |
 | `coach_provider` | `gemini` | `gemini`, `groq` or `openrouter`; another family than the answers' reduces self-preference in judging |
-| `coach_model` | empty | empty means `COACH_DEFAULT_MODELS` for the provider |
+| `coach_model` | empty | empty means `COACH_DEFAULT_MODELS` for the provider; on Gemini that is a Flash model, because Pro models have no free-tier quota |
 | `coach_reasoning_effort` | `high` | sent as `reasoning_effort` |
 | `coach_timeout_s` | `240` | one coach request, whole |
 | `coach_max_rounds` | `3` | rewrite-and-verify rounds before "no verified improvement" |
 | `coach_daily_runs` | `5` | per account per 24 hours; 0 is no limit |
 | `coach_max_concurrent` | `2` | runs working at once, server-wide; they share the event loop with live sessions |
 | `coach_concurrency` | `3` | questions one run replays or grades at once |
+
+Gemini serves only some regions. From anywhere else, every request is refused whatever the key
+or model, and the error (`answer_region`) names the provider setting to change rather than the
+model. That applies to live answers too, which then come from the fallback provider.
 
 A run makes many model calls: a 6-question run that needs three rounds makes well over a
 hundred. The coach waits out rate limits (up to 90 s at a time) rather than failing. One limit it

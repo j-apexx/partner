@@ -82,7 +82,9 @@ SCREEN_ANSWER_DEFAULT_MODELS: dict[str, str] = {
 #: answers and rewrites prompts, which wants the strongest reasoner a provider has rather than
 #: the fastest: nothing it does is waited on by a candidate mid-sentence.
 COACH_DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-3.5-pro",
+    # Flash, not Pro: Pro models have no free-tier quota, and the coach runs on the same keys
+    # as the answers, which are free-tier keys more often than not.
+    "gemini": "gemini-3.5-flash",
     "groq": "openai/gpt-oss-120b",
     "openrouter": "google/gemini-2.5-pro",
 }

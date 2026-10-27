@@ -611,6 +611,39 @@ async def test_a_bad_model_does_not_burn_the_keys():
     assert p.counts() == {"ok": 2, "cooling": 0}
 
 
+async def test_a_provider_that_will_not_serve_this_location_says_so():
+    """Gemini's answer from an unsupported region is a 400, and it is not the model's fault."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            400,
+            json=[
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "User location is not supported for the API use.",
+                        "status": "FAILED_PRECONDITION",
+                    }
+                }
+            ],
+        )
+
+    p = KeyPool("testprov", ("k1", "k2"))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as excinfo:
+        await collect(eng)
+    await eng.shutdown()
+    assert excinfo.value.code == "answer_region"
+    assert "answer_provider" in str(excinfo.value) and "check answer_model" not in str(
+        excinfo.value
+    )
+    # Every key fails the same way from here: none is cooled for it.
+    assert len(seen) == 1
+    assert p.counts() == {"ok": 2, "cooling": 0}
+
+
 async def test_a_spent_account_is_told_apart_from_a_rate_limit():
     """Billing exhaustion arrives as a 429 in this dialect, and it does not lift in 20 seconds."""
     seen: list[httpx.Request] = []

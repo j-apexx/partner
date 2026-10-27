@@ -196,4 +196,4 @@ def test_no_key_means_no_coach():
             pools={"gemini": KeyPool("gemini", ["k"])},
         )
     )
-    assert model is not None and model.description == "gemini:gemini-3.5-pro"
+    assert model is not None and model.description == "gemini:gemini-3.5-flash"
