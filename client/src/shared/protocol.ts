@@ -396,12 +396,15 @@ export type CoachCommand =
   | {
       type: 'approve'
       round?: number
+      /** Which prompt to apply; absent applies every prompt of the round that passed. */
+      part?: 'quick' | 'answer'
       answer_contract?: string
       quick_contract?: string
       /** Apply over edits made to the set since the run started. */
       force?: boolean
     }
-  | { type: 'reject' }
+  /** Keep the current prompt (`part`), or every prompt still to decide. */
+  | { type: 'reject'; part?: 'quick' | 'answer' }
 
 export type CoachServerMessage =
   | CoachReady

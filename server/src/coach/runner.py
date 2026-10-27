@@ -39,7 +39,7 @@ from statistics import mean
 from typing import TYPE_CHECKING, Any
 
 from coach import prompts
-from coach.gate import QuestionResult, decide, looks_like_markdown, score
+from coach.gate import GateResult, QuestionResult, decide, looks_like_markdown, score
 from coach.llm import CoachModel, CoachModelError, Usage
 from coach.replay import replay_ask
 from coach.schemas import Exchanges, HumanGrade, Overview, PairJudgment, Rewrite, SessionGrade
@@ -94,6 +94,10 @@ KEEP_TRYING = frozenset(
         "timeout",
     }
 )
+#: Seconds to wait before each replay again whose pre-answer failed (a rate limit, its
+#: time limit). After these the answer is kept without one, and the log says so: the answer
+#: proper is what the grading needs, and a live session drops a failed pre-answer too.
+QUICK_RETRY_WAITS: tuple[float, ...] = (20.0, 45.0, 60.0)
 #: Replay failures that are the provider's, not the prompt set's.
 PROVIDER_FAULTS = frozenset(
     {
@@ -127,8 +131,21 @@ def _retry_wait(
     return None
 
 
+#: The two prompts a round rewrites. Their stages run side by side on the same transcript and
+#: neither reads the other's output, so one set of replays verifies both -- each judged on its
+#: own -- and each can be approved without the other.
+PARTS = ("quick", "answer")
+PART_LABEL = {"quick": "pre-answer prompt", "answer": "answer prompt"}
+CONTRACT = {"quick": "quick_contract", "answer": "answer_contract"}
+
+
+def _unusable(pair: dict) -> bool:
+    """A comparison to judge again: it failed, or was judged as one whole by an older version."""
+    return "error" in pair or not all(part in pair for part in PARTS)
+
+
 def _has_failed_judgments(round_: dict) -> bool:
-    return any("error" in p for pairs in round_.get("judgments", {}).values() for p in pairs)
+    return any(_unusable(p) for pairs in round_.get("judgments", {}).values() for p in pairs)
 
 
 class RunStopped(Exception):
@@ -155,6 +172,11 @@ class Runner:
         self._save_lock = asyncio.Lock()
         self._resume = asyncio.Event()
         self._resume.set()
+        #: Replays in flight at once, across every phase of the run (see
+        #: `coach_replay_concurrency`). Grading and judging keep `coach_concurrency`.
+        self._replay_slots = asyncio.Semaphore(
+            registry.llm.current().settings.coach_replay_concurrency
+        )
         self._cancel_requested = False
         #: The checkpoint being waited at: its name, the command types that answer it, and the
         #: future the answer goes into.
@@ -405,7 +427,12 @@ class Runner:
                 round_["status"] = "verifying"
                 round_.pop("gate", None)
                 await self._verify(round_)
-        while not any((r.get("gate") or {}).get("passed") for r in rounds):
+        while True:
+            # Done once something passed and nothing that was tried is still failing: a prompt
+            # that passed is settled, and later rounds rewrite only the other one.
+            passed = self._passed_parts()
+            if passed and not (self._tried_parts() - passed):
+                break
             if len([r for r in rounds if r.get("source") == "coach"]) >= settings.coach_max_rounds:
                 break
             current = rounds[-1] if rounds else None
@@ -417,46 +444,76 @@ class Runner:
             if current["status"] == "lint_failed":
                 continue
             await self._verify(current)
-        best = self._best_round()
-        if best is None or not best["gate"]["passed"]:
+        passed = self._passed_parts()
+        if not passed:
             await self.log(
                 "No rewrite beat your current prompts on the replays, so nothing will be changed. "
                 "Your answers' grades and the session's are still worth reading."
             )
+        else:
+            for part in PARTS:
+                if part not in passed and part in self._tried_parts():
+                    await self.log(
+                        f"No rewrite of the {PART_LABEL[part]} beat yours, so it stays as it is."
+                    )
         self.state["improve_done"] = True
         await self._save()
 
     async def _approve(self) -> None:
-        while True:
-            best = self._best_round()
-            if best is None or not best["gate"]["passed"] or self.state.get("decision"):
+        """Wait for the user to apply or keep each prompt that passed, one at a time or both."""
+        applied: dict = self.state.setdefault("applied_parts", {})
+        declined: list = self.state.setdefault("declined_parts", [])
+        while not self.state.get("decision"):
+            open_parts = self._open_parts()
+            if not open_parts:
+                if applied or declined:
+                    self.state["decision"] = "applied" if applied else "rejected"
+                    await self._save()
+                    await self.emit("decided", {"decision": self.state["decision"]})
                 return
             reply = await self._wait("approve", {"approve", "reject"})
+            part = reply.get("part")
+            if part not in (None, "both", *PARTS):
+                await self.emit("problem", {"message": f"unknown prompt {part!r}"})
+                continue
+            parts = [part] if part in PARTS else open_parts
             if reply["type"] == "reject":
-                self.state["decision"] = "rejected"
+                parts = [p for p in parts if p in open_parts]
+                declined.extend(parts)
                 await self._save()
-                await self.log("Rejected. Your prompt set is unchanged.")
-                return
-            chosen = self._round(reply.get("round")) or best
-            answer = reply.get("answer_contract")
-            quick = reply.get("quick_contract")
-            edited = (
-                isinstance(answer, str) and answer.strip() != chosen["answer_contract"].strip()
-            ) or (isinstance(quick, str) and quick.strip() != chosen["quick_contract"].strip())
-            if edited:
+                await self.emit("declined", {"parts": parts})
+                await self.log(
+                    "Kept your current " + " and ".join(PART_LABEL[p] for p in parts) + "."
+                )
+                continue
+            chosen = self._round(reply.get("round")) or self._best_round_for(parts[0])
+            if chosen is None:
+                await self.emit("problem", {"message": "no rewrite of that prompt passed"})
+                continue
+            edits = {
+                p: reply[CONTRACT[p]]
+                for p in parts
+                if isinstance(reply.get(CONTRACT[p]), str)
+                and reply[CONTRACT[p]].strip() != chosen[CONTRACT[p]].strip()
+            }
+            if edits:
                 async with self._work():
-                    chosen = await self._verify_edit(chosen, answer, quick)
-                if not chosen["gate"]["passed"]:
+                    chosen = await self._verify_edit(chosen, edits, parts)
+            gates = self._gates(chosen)
+            ok = [p for p in parts if (gates.get(p) or {}).get("passed")]
+            if not ok:
+                reasons = [r for p in parts for r in (gates.get(p) or {}).get("reasons", [])]
+                if edits:
                     await self.log(
                         "Your edit did not pass verification, so it was not applied: "
-                        + "; ".join(chosen["gate"]["reasons"])
+                        + "; ".join(reasons or ["it was refused before testing"])
                     )
-                    continue
-            elif not (chosen.get("gate") or {}).get("passed"):
-                await self.emit("problem", {"message": "that rewrite did not pass verification"})
+                else:
+                    await self.emit(
+                        "problem", {"message": "that rewrite did not pass verification"}
+                    )
                 continue
-            if await self._apply(chosen, force=bool(reply.get("force"))):
-                return
+            await self._apply(chosen, ok, force=bool(reply.get("force")))
 
     # ------------------------------------------------------------------ rewrite and verify
 
@@ -469,13 +526,28 @@ class Runner:
         )
         previous = self.state["rounds"][-1] if self.state["rounds"] else None
         settings = self.registry.llm.current().settings
+        # A prompt that already passed is settled: this round rewrites only the other, so its
+        # verification says whether that one improved, and the user can take each from its own
+        # round.
+        settled = self._passed_parts()
+        feedback = self._feedback(previous) if previous else None
+        if settled:
+            names = {"quick": "quick_contract", "answer": "answer_contract"}
+            feedback = "\n".join(
+                [feedback or ""]
+                + [
+                    f"The {names[p]} already passed verification and is settled: return it "
+                    "exactly as given, and change only the other contract."
+                    for p in sorted(settled)
+                ]
+            ).strip()
         system, user = prompts.rewrite(
             answer_contract=base_answer,
             quick_contract=base_quick,
             brief=settings.answer_brief,
             findings=self._findings(),
             notes=[n["text"] for n in self.state.get("notes", [])],
-            feedback=self._feedback(previous) if previous else None,
+            feedback=feedback,
             keep_verdict=_has_verdict(base_quick),
         )
         # Not streamed: the rewriter is shown the server's brief, which users do not see.
@@ -491,6 +563,8 @@ class Runner:
             "judgments": {},
             "gate": None,
         }
+        for part in settled:
+            round_[CONTRACT[part]] = self._baseline_contract(part)
         problems = self._lint(round_)
         round_["lint"] = problems
         round_["status"] = "lint_failed" if problems else "verifying"
@@ -530,7 +604,7 @@ class Runner:
             pairs = judgments.setdefault(key, [])
             # Runs from before failed judgments were left undone stored them as errors. Pairs
             # line up with samples by index, so everything from the first one is judged again.
-            failed = next((i for i, p in enumerate(pairs) if "error" in p), None)
+            failed = next((i for i, p in enumerate(pairs) if _unusable(p)), None)
             if failed is not None:
                 del pairs[failed:]
             baseline = self.state["verify_baseline"][key]
@@ -561,44 +635,68 @@ class Runner:
                 "most replays failed, so the answer provider looks unavailable; "
                 "resume the run later"
             )
-        result = decide([self._question_result(item, round_) for item in items])
-        round_["gate"] = result.to_json()
-        round_["status"] = "verified" if result.passed else "failed"
+        gates: dict = {}
+        for part in PARTS:
+            if not self._changed(round_, part):
+                gates[part] = None
+                continue
+            result = decide([self._question_result(item, round_, part) for item in items])
+            gates[part] = result.to_json()
+        round_["gates"] = gates
+        round_["gate"] = _overall(gates)
+        round_["status"] = "verified" if round_["gate"]["passed"] else "failed"
         await self._save()
-        await self.emit("gate", {"round": round_["n"], "gate": round_["gate"]})
-        metrics = result.metrics
-        if result.passed:
-            await self.log(
-                f"Round {round_['n']} passed: won {metrics['wins']} of {metrics['decided']} "
-                f"comparisons, mean score {metrics['mean_gain']:+.2f}."
-            )
-        else:
-            await self.log(f"Round {round_['n']} did not pass: " + "; ".join(result.reasons))
+        await self.emit(
+            "gate", {"round": round_["n"], "gate": round_["gate"], "gates": round_["gates"]}
+        )
+        for part in PARTS:
+            gate = gates[part]
+            if gate is None:
+                continue
+            metrics = gate["metrics"]
+            name = PART_LABEL[part][0].upper() + PART_LABEL[part][1:]
+            if gate["passed"]:
+                await self.log(
+                    f"Round {round_['n']}: {name} passed -- won {metrics['wins']} of "
+                    f"{metrics['decided']} comparisons, mean score {metrics['mean_gain']:+.2f}."
+                )
+            else:
+                await self.log(
+                    f"Round {round_['n']}: {name} did not pass: " + "; ".join(gate["reasons"])
+                )
 
-    async def _verify_edit(self, chosen: dict, answer: str | None, quick: str | None) -> dict:
+    async def _verify_edit(self, chosen: dict, edits: dict[str, str], parts: list[str]) -> dict:
+        """A round of the user's edit, verified before it can be applied. A prompt that is not
+        being approved goes back to the current one, so only what is approved is replayed."""
         rounds = self.state["rounds"]
         round_ = {
             "n": len(rounds) + 1,
             "source": "user",
             "based_on": chosen["n"],
-            "answer_contract": (
-                answer if isinstance(answer, str) else chosen["answer_contract"]
-            ).strip(),
-            "quick_contract": (
-                quick if isinstance(quick, str) else chosen["quick_contract"]
-            ).strip(),
             "changelog": chosen.get("changelog", []),
             "profile_suggestions": chosen.get("profile_suggestions", []),
             "replays": {},
             "judgments": {},
             "gate": None,
         }
+        for part in PARTS:
+            text = (
+                edits[part]
+                if part in edits
+                else chosen[CONTRACT[part]]
+                if part in parts
+                else self._baseline_contract(part)
+            )
+            round_[CONTRACT[part]] = text.strip()
         round_["lint"] = self._lint(round_, edited=True)
         rounds.append(round_)
         await self.emit("round", {"round": self._round_shape(round_)})
         if round_["lint"]:
             round_["status"] = "lint_failed"
             round_["gate"] = {"passed": False, "reasons": round_["lint"], "metrics": {}}
+            round_["gates"] = {
+                p: dict(round_["gate"]) if self._changed(round_, p) else None for p in PARTS
+            }
             await self._save()
             return round_
         round_["status"] = "verifying"
@@ -606,16 +704,19 @@ class Runner:
         await self._verify(round_)
         return round_
 
-    async def _apply(self, round_: dict, *, force: bool) -> bool:
+    async def _apply(self, round_: dict, parts: list[str], *, force: bool) -> bool:
+        """Write ``parts`` of ``round_`` to the prompt set, leaving the other prompt as it is."""
         control = self.registry.control
         if self.row.prompt_set_id is None:
             raise RunError("the prompt set this run tuned has been deleted")
         current = await control.get_prompt_set(self.row.prompt_set_id, owner_id=self.user_id)
         if current is None:
             raise RunError("the prompt set this run tuned has been deleted")
+        written: dict = self.state.setdefault("applied_contracts", {})
+        expected = {p: written.get(p, self._baseline_contract(p)) for p in PARTS}
         changed = (
-            current.answer_contract != self.row.baseline_answer_contract
-            or current.quick_contract != self.row.baseline_quick_contract
+            current.answer_contract != expected["answer"]
+            or current.quick_contract != expected["quick"]
         )
         if changed and not force:
             await self.emit(
@@ -626,24 +727,37 @@ class Runner:
                 },
             )
             return False
+        new = {
+            p: round_[CONTRACT[p]] if p in parts else getattr(current, CONTRACT[p]) for p in PARTS
+        }
         row = await control.update_prompt_set(
             self.row.prompt_set_id,
             owner_id=self.user_id,
-            answer_contract=round_["answer_contract"],
-            quick_contract=round_["quick_contract"],
+            answer_contract=new["answer"],
+            quick_contract=new["quick"],
             source="coach",
             coach_run_id=self.id,
         )
         if row is None:
             raise RunError("the prompt set this run tuned has been deleted")
-        self.state["decision"] = "applied"
+        applied: dict = self.state.setdefault("applied_parts", {})
+        for p in parts:
+            applied[p] = round_["n"]
+            written[p] = round_[CONTRACT[p]]
         self.state["applied_round"] = round_["n"]
         await self._save(applied_version_id=row.version_id)
         await self.emit(
             "applied",
-            {"round": round_["n"], "version_id": str(row.version_id) if row.version_id else None},
+            {
+                "round": round_["n"],
+                "parts": parts,
+                "version_id": str(row.version_id) if row.version_id else None,
+            },
         )
-        await self.log(f"Applied round {round_['n']} to '{row.tag}'. The old version is kept.")
+        what = " and ".join(PART_LABEL[p] for p in parts)
+        await self.log(
+            f"Applied the {what} from round {round_['n']} to '{row.tag}'. The old version is kept."
+        )
         return True
 
     # ------------------------------------------------------------------ verification pieces
@@ -729,21 +843,12 @@ class Runner:
     async def _judge(
         self, item: dict, *, candidate: dict, baseline: dict, candidate_first: bool
     ) -> dict:
-        """One blind comparison. Which side the candidate is on alternates between pairs."""
+        """One blind comparison, judged for each prompt: the pre-answers, and the full answers.
+        Which side the candidate is on alternates between pairs."""
         a, b = (candidate, baseline) if candidate_first else (baseline, candidate)
-        empty_a, empty_b = not _spoken(a), not _spoken(b)
-        if empty_a or empty_b:
-            # A replay that produced nothing loses; two that did are a tie.
-            winner = "tie" if empty_a and empty_b else ("B" if empty_a else "A")
-            judgment = PairJudgment(
-                winner=winner,
-                a=1 if empty_a else 5,
-                b=1 if empty_b else 5,
-                a_verdict_right=None,
-                b_verdict_right=None,
-                reason="one answer was empty",
-            )
-        else:
+        outcomes = {"quick": _quick_outcome(a, b), "answer": _answer_outcome(a, b)}
+        judgment: PairJudgment | None = None
+        if "judge" in outcomes.values():
             system, user = prompts.judge(
                 profile=item["profile"],
                 context=item["context"],
@@ -762,42 +867,79 @@ class Runner:
             "B": "baseline" if candidate_first else "candidate",
             "tie": "tie",
         }
-        cand_score, base_score = (
-            (judgment.a, judgment.b) if candidate_first else (judgment.b, judgment.a)
+
+        def part(outcome: str | None, winner, score_a, score_b, reason: str) -> dict | None:
+            if outcome is None:
+                return None
+            if outcome == "judge":
+                if winner is None or score_a is None or score_b is None:
+                    return None
+            else:
+                # A side that produced nothing loses.
+                winner, reason = outcome, "one answer was empty"
+                score_a, score_b = (5, 1) if outcome == "A" else (1, 5)
+            cand, base = (score_a, score_b) if candidate_first else (score_b, score_a)
+            return {
+                "winner": side[winner],
+                "candidate_score": cand,
+                "baseline_score": base,
+                "reason": reason,
+            }
+
+        j = judgment
+        quick = part(
+            outcomes["quick"],
+            j and j.quick_winner,
+            j and j.quick_a,
+            j and j.quick_b,
+            j.quick_reason if j else "",
         )
-        cand_right, base_right = (
-            (judgment.a_verdict_right, judgment.b_verdict_right)
-            if candidate_first
-            else (judgment.b_verdict_right, judgment.a_verdict_right)
+        answer = part(
+            outcomes["answer"], j and j.winner, j and j.a, j and j.b, j.reason if j else ""
         )
+        right_a = j.a_verdict_right if j and outcomes["quick"] == "judge" else None
+        right_b = j.b_verdict_right if j and outcomes["quick"] == "judge" else None
+        cand_right, base_right = (right_a, right_b) if candidate_first else (right_b, right_a)
         return {
-            "winner": side[judgment.winner],
-            "candidate_score": cand_score,
-            "baseline_score": base_score,
+            "quick": quick,
+            "answer": answer,
             "candidate_verdict_right": cand_right,
             "baseline_verdict_right": base_right,
-            "reason": judgment.reason,
             "candidate_first": candidate_first,
         }
 
-    def _question_result(self, item: dict, round_: dict) -> QuestionResult:
+    def _question_result(self, item: dict, round_: dict, part: str) -> QuestionResult:
         key = item["key"]
-        pairs = [p for p in round_["judgments"].get(key, []) if "error" not in p]
+        pairs = [
+            p[part]
+            for p in round_["judgments"].get(key, [])
+            if not _unusable(p) and p.get(part) is not None
+        ]
         cand = round_["replays"].get(key, [])
-        base = self.state["verify_baseline"].get(key, [])
-        return QuestionResult(
+        base = self.state["verify_baseline"].get(key, [])[:SAMPLES]
+        result = QuestionResult(
             key=key,
             split=item["split"],
             baseline_scores=[p["baseline_score"] for p in pairs],
             candidate_scores=[p["candidate_score"] for p in pairs],
             winners=[p["winner"] for p in pairs],
-            baseline_verdict_parsed=[r.get("verdict") is not None for r in base[:SAMPLES]],
-            candidate_verdict_parsed=[r.get("verdict") is not None for r in cand],
-            baseline_verdict_right=[p["baseline_verdict_right"] for p in pairs],
-            candidate_verdict_right=[p["candidate_verdict_right"] for p in pairs],
-            baseline_markdown=[looks_like_markdown(_spoken(r)) for r in base[:SAMPLES]],
-            candidate_markdown=[looks_like_markdown(_spoken(r)) for r in cand],
         )
+        if part == "quick":
+            judged = [p for p in round_["judgments"].get(key, []) if not _unusable(p)]
+            result.baseline_verdict_parsed = [r.get("verdict") is not None for r in base]
+            result.candidate_verdict_parsed = [r.get("verdict") is not None for r in cand]
+            result.baseline_verdict_right = [p["baseline_verdict_right"] for p in judged]
+            result.candidate_verdict_right = [p["candidate_verdict_right"] for p in judged]
+            result.baseline_markdown = [looks_like_markdown(r.get("quick") or "") for r in base]
+            result.candidate_markdown = [looks_like_markdown(r.get("quick") or "") for r in cand]
+        else:
+            result.baseline_markdown = [
+                looks_like_markdown(r.get("primary") or "") for r in base if not r.get("quick_only")
+            ]
+            result.candidate_markdown = [
+                looks_like_markdown(r.get("primary") or "") for r in cand if not r.get("quick_only")
+            ]
+        return result
 
     def _lint(self, round_: dict, *, edited: bool = False) -> list[str]:
         """Deterministic checks a rewrite must pass before it is worth replaying."""
@@ -868,8 +1010,12 @@ class Runner:
     def _feedback(self, previous: dict) -> str:
         if previous.get("status") == "lint_failed":
             return "It was refused before testing: " + "; ".join(previous.get("lint", []))
-        gate = previous.get("gate") or {}
-        lines = ["Why it failed: " + "; ".join(gate.get("reasons", []))]
+        gates = self._gates(previous)
+        lines = [
+            f"Why the {PART_LABEL[p]} failed: " + "; ".join(g.get("reasons", []))
+            for p, g in gates.items()
+            if g and not g.get("passed")
+        ] or ["Why it failed: " + "; ".join((previous.get("gate") or {}).get("reasons", []))]
         train = {self._key(e) for e in self.state["exchanges"] if e.get("split") == "train"}
         for key, pairs in previous.get("judgments", {}).items():
             # Only the questions the rewriter was shown: telling it why it lost held-out
@@ -877,8 +1023,10 @@ class Runner:
             if key not in train:
                 continue
             for pair in pairs:
-                if pair["winner"] == "baseline":
-                    lines.append(f"- {key}: the old prompts won. {pair['reason']}")
+                for p in PARTS:
+                    judged = pair.get(p)
+                    if isinstance(judged, dict) and judged.get("winner") == "baseline":
+                        lines.append(f"- {key}: the old {PART_LABEL[p]} won. {judged['reason']}")
         lines.append(
             "Your previous answer contract was:\n"
             + _clip(previous.get("answer_contract", ""), 3000)
@@ -1059,21 +1207,37 @@ class Runner:
         async def on_delta(stage: str, text: str) -> None:
             await self.emit("replay_delta", {**where, "stage": stage, "text": text}, persist=False)
 
-        tries = 0
+        tries = quick_tries = 0
         while True:
-            replay = await replay_ask(
-                self.registry.llm,
-                self.registry.settings,
-                contracts=contracts,
-                profile=profile,
-                transcript=context,
-                on_delta=on_delta,
-            )
+            async with self._replay_slots:
+                replay = await replay_ask(
+                    self.registry.llm,
+                    self.registry.settings,
+                    contracts=contracts,
+                    profile=profile,
+                    transcript=context,
+                    on_delta=on_delta,
+                )
             # The answer proper is what failed to come: a pre-answer alone, when it said there
             # was more to say, is not what the session would have said.
             cut_short = not replay.primary.strip() and not replay.quick_only
             if not (cut_short and replay.error_code in PROVIDER_FAULTS):
-                break
+                if replay.quick_error is None:
+                    break
+                if quick_tries >= len(QUICK_RETRY_WAITS):
+                    await self.log(
+                        f"The pre-answer kept failing ({replay.quick_error}); keeping this "
+                        "answer without one."
+                    )
+                    break
+                wait = QUICK_RETRY_WAITS[quick_tries]
+                quick_tries += 1
+                await self.log(
+                    f"The pre-answer failed ({replay.quick_error}); replaying again in {wait:.0f}s."
+                )
+                await asyncio.sleep(wait)
+                await self._pause_point()
+                continue
             # A spent quota or a refused key keeps to the listed tries: the session's own
             # failover is already behind this replay, so it may not lift today.
             code = replay.error_code or ""
@@ -1219,14 +1383,64 @@ class Runner:
         return None
 
     def _best_round(self) -> dict | None:
-        from coach.gate import GateResult
-
         scored = [
             r for r in self.state.get("rounds", []) if r.get("gate") and r["gate"].get("metrics")
         ]
         if not scored:
             return None
-        return max(scored, key=lambda r: score(GateResult(**r["gate"])))
+        return max(scored, key=lambda r: _gate_score(r["gate"]))
+
+    def _baseline_contract(self, part: str) -> str:
+        return (
+            self.row.baseline_quick_contract
+            if part == "quick"
+            else self.row.baseline_answer_contract
+        )
+
+    def _changed(self, round_: dict, part: str) -> bool:
+        return round_[CONTRACT[part]].strip() != self._baseline_contract(part).strip()
+
+    def _gates(self, round_: dict) -> dict:
+        """Each prompt's verification in ``round_``: None for one it left as it was. A round
+        verified by an older version has one gate for both, which stands for each it changed."""
+        if "gates" in round_:
+            return round_["gates"] or {}
+        gate = round_.get("gate")
+        return {p: gate if gate and self._changed(round_, p) else None for p in PARTS}
+
+    def _passed_parts(self) -> set[str]:
+        return {
+            p
+            for r in self.state.get("rounds", [])
+            for p, g in self._gates(r).items()
+            if g and g.get("passed")
+        }
+
+    def _tried_parts(self) -> set[str]:
+        """Prompts some verified round changed."""
+        return {
+            p
+            for r in self.state.get("rounds", [])
+            if r.get("status") in ("verified", "failed")
+            for p, g in self._gates(r).items()
+            if g
+        }
+
+    def _open_parts(self) -> list[str]:
+        """Prompts with a rewrite that passed, not yet applied or kept as they are."""
+        done = set(self.state.get("applied_parts", {})) | set(self.state.get("declined_parts", []))
+        passed = self._passed_parts()
+        return [p for p in PARTS if p in passed and p not in done]
+
+    def _best_round_for(self, part: str) -> dict | None:
+        passed = [
+            r
+            for r in self.state.get("rounds", [])
+            if (self._gates(r).get(part) or {}).get("passed")
+        ]
+        if not passed:
+            return None
+        return max(passed, key=lambda r: _gate_score(self._gates(r)[part]))
 
     @staticmethod
     def _round_shape(round_: dict) -> dict:
@@ -1247,7 +1461,58 @@ class Runner:
             "mean_gain": best["gate"]["metrics"].get("mean_gain") if best else None,
             "win_rate": best["gate"]["metrics"].get("win_rate") if best else None,
             "decision": self.state.get("decision"),
+            "parts_passed": [p for p in PARTS if p in self._passed_parts()],
+            "applied_parts": dict(self.state.get("applied_parts", {})),
         }
+
+
+def _gate_score(gate: dict) -> float:
+    return score(GateResult(gate["passed"], gate["reasons"], gate["metrics"]))
+
+
+def _overall(gates: dict) -> dict:
+    """One gate for the round as a whole: passed when either prompt did, with the best one's
+    numbers, for picking and summarising rounds."""
+    tested = {p: g for p, g in gates.items() if g}
+    if not tested:
+        return {"passed": False, "reasons": ["nothing was changed"], "metrics": {}}
+    best = max(tested.values(), key=lambda g: _gate_score(g))
+    return {
+        "passed": any(g["passed"] for g in tested.values()),
+        "reasons": [
+            f"{PART_LABEL[p]}: {reason}"
+            for p, g in tested.items()
+            if not g["passed"]
+            for reason in g["reasons"]
+        ],
+        "metrics": dict(best["metrics"]),
+        "parts": {p: g["passed"] for p, g in tested.items()},
+    }
+
+
+def _quick_outcome(a: dict, b: dict) -> str | None:
+    """How the pre-answers are compared: "judge", a side that wins for the other being empty,
+    or None when neither said anything."""
+    has_a, has_b = bool((a.get("quick") or "").strip()), bool((b.get("quick") or "").strip())
+    if has_a and has_b:
+        return "judge"
+    if has_a or has_b:
+        return "A" if has_a else "B"
+    return None
+
+
+def _answer_outcome(a: dict, b: dict) -> str | None:
+    """As `_quick_outcome`, for the full answers. A side whose pre-answer ended the answer has
+    no full answer to compare, which is not a failure of the answer prompt: no comparison."""
+    if a.get("quick_only") or b.get("quick_only"):
+        return None
+    has_a = bool((a.get("primary") or "").strip())
+    has_b = bool((b.get("primary") or "").strip())
+    if has_a and has_b:
+        return "judge"
+    if has_a or has_b:
+        return "A" if has_a else "B"
+    return None
 
 
 def _spoken(replay: dict) -> str:

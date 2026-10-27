@@ -1,14 +1,27 @@
 /**
- * The rewrites of the prompt set, and the evidence for each: what changed and why, and how it did
- * against the current prompts on fresh replays judged blind. Only a rewrite that passed can be
- * applied; one you edit is verified again first.
+ * The rewrites of the prompt set, and the evidence for each. The two prompts -- the pre-answer's
+ * and the answer's -- are verified separately against the current ones, on the same replays
+ * judged blind, and each is applied (or kept as it is) on its own: a pre-answer prompt that won
+ * can go in while the answer prompt stays. One you edit is verified again first.
  */
 
 import { useEffect, useMemo, useState } from 'react'
 
-import { bestRound, diffLines, diffWords, keptShare } from '@shared/coach'
+import {
+  CONTRACT,
+  PARTS,
+  PART_LABEL,
+  bestRound,
+  bestRoundFor,
+  changedPart,
+  diffLines,
+  diffWords,
+  keptShare,
+  partJudgment,
+  roundGates,
+} from '@shared/coach'
 import type { CoachCommand } from '@shared/protocol'
-import type { CoachRound, CoachRun } from '@shared/types'
+import type { CoachGate, CoachPart, CoachRound, CoachRun } from '@shared/types'
 
 import { Banner, Button, Card, inputStyles } from '../../ui'
 import { Label, percent, signed } from './parts'
@@ -39,6 +52,12 @@ export function ChangesTab({
   }, [rounds, chosen])
 
   const decision = run.state.decision
+  const applied = run.state.applied_parts ?? {}
+  const declined = run.state.declined_parts ?? []
+  // Prompts with a rewrite that passed, still to apply or keep.
+  const open = PARTS.filter(
+    (part) => !decision && bestRoundFor(rounds, run.baseline, part) && applied[part] === undefined && !declined.includes(part),
+  )
   if (!rounds.length) {
     return (
       <p className="text-sm text-zinc-500">
@@ -51,19 +70,30 @@ export function ChangesTab({
     )
   }
 
+  const appliedText = PARTS.filter((part) => applied[part] !== undefined)
+    .map((part) => `the ${PART_LABEL[part].toLowerCase()} from round ${applied[part]}`)
+    .join(' and ')
+
   return (
     <div className="space-y-3">
-      {decision === 'applied' ? (
+      {appliedText ? (
         <Banner kind="info">
-          Round {run.state.applied_round} was applied to “{run.prompt_set_tag}”. The previous version is kept: restore it from
-          the prompt set’s history.
+          Applied {appliedText} to “{run.prompt_set_tag}”. The previous version is kept: restore it from the prompt set’s
+          history.
         </Banner>
       ) : decision === 'rejected' ? (
-        <Banner kind="info">You rejected the rewrite. Your prompt set is unchanged.</Banner>
+        <Banner kind="info">You kept your current prompts. Your prompt set is unchanged.</Banner>
       ) : run.state.improve_done && !best?.gate?.passed ? (
         <Banner kind="warning">
           No rewrite beat your current prompts on the replays, so nothing will change. The failed rounds and why they failed
           are below.
+        </Banner>
+      ) : null}
+      {waiting && open.length ? (
+        <Banner kind="warning">
+          {open.length === 2
+            ? 'Both prompts passed. Apply each one, or keep your current one, separately.'
+            : `The ${PART_LABEL[open[0]!].toLowerCase()} passed and is waiting for you: apply it or keep your current one.`}
         </Banner>
       ) : null}
 
@@ -79,7 +109,7 @@ export function ChangesTab({
           >
             Round {r.n}
             {r.source === 'user' ? ' (your edit)' : ''}
-            <RoundMark round={r} />
+            <RoundMark run={run} round={r} />
           </button>
         ))}
       </div>
@@ -89,67 +119,86 @@ export function ChangesTab({
           key={round.n}
           run={run}
           round={round}
-          canApply={waiting && !decision}
+          open={waiting ? open : []}
           conflict={conflict}
           send={send}
+          onPick={setChosen}
         />
       ) : null}
     </div>
   )
 }
 
-function RoundMark({ round }: { round: CoachRound }) {
-  if (round.status === 'verified') return <span className="text-emerald-400">✓</span>
-  if (round.status === 'failed' || round.status === 'lint_failed') return <span className="text-red-400">✗</span>
-  return <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent-400" />
+function RoundMark({ run, round }: { run: CoachRun; round: CoachRound }) {
+  if (round.status === 'lint_failed') return <span className="text-red-400">✗</span>
+  if (round.status === 'verifying') return <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent-400" />
+  const gates = Object.values(roundGates(round, run.baseline)).filter((g): g is CoachGate => Boolean(g))
+  const passed = gates.filter((g) => g.passed).length
+  if (gates.length && passed === gates.length) return <span className="text-emerald-400">✓</span>
+  if (passed) return <span className="text-amber-300" title="One prompt passed">½</span>
+  return <span className="text-red-400">✗</span>
 }
 
 function RoundDetail({
   run,
   round,
-  canApply,
+  open,
   conflict,
   send,
+  onPick,
 }: {
   run: CoachRun
   round: CoachRound
-  canApply: boolean
+  /** Prompts the user can still apply or keep, while the run waits for them. */
+  open: CoachPart[]
   conflict: string | null
   send: (command: CoachCommand) => Promise<string | null>
+  onPick: (round: number) => void
 }) {
-  const [editing, setEditing] = useState(false)
-  const [answer, setAnswer] = useState(round.answer_contract)
-  const [quick, setQuick] = useState(round.quick_contract)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const edited = answer.trim() !== round.answer_contract.trim() || quick.trim() !== round.quick_contract.trim()
-  const passed = Boolean(round.gate?.passed)
+  // What the last apply was, to repeat it over a conflict.
+  const [last, setLast] = useState<{ part: CoachPart; text?: string } | null>(null)
 
-  const approve = async (force = false) => {
+  const apply = async (part: CoachPart, text?: string, force = false) => {
     setBusy(true)
     setError(null)
+    setLast({ part, text })
     const problem = await send({
       type: 'approve',
       round: round.n,
-      ...(edited ? { answer_contract: answer, quick_contract: quick } : {}),
+      part,
+      ...(text !== undefined ? { [CONTRACT[part]]: text } : {}),
       ...(force ? { force: true } : {}),
     })
     setBusy(false)
     if (problem) setError(problem)
-    else if (edited) setEditing(false)
+    return problem
   }
 
-  const reject = async () => {
+  const keep = async (part?: CoachPart) => {
     setBusy(true)
     setError(null)
-    const problem = await send({ type: 'reject' })
+    const problem = await send(part ? { type: 'reject', part } : { type: 'reject' })
     setBusy(false)
     if (problem) setError(problem)
   }
 
   return (
     <div className="space-y-3">
-      <Verification round={round} />
+      {PARTS.map((part) => (
+        <PartCard
+          key={part}
+          run={run}
+          round={round}
+          part={part}
+          canDecide={open.includes(part)}
+          busy={busy}
+          onApply={(text) => apply(part, text)}
+          onKeep={() => void keep(part)}
+          onPick={onPick}
+        />
+      ))}
 
       {round.changelog.length ? (
         <Card className="px-4 py-3">
@@ -185,51 +234,23 @@ function RoundDetail({
         </Card>
       ) : null}
 
-      <Card className="px-4 py-3">
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <Label>The prompts, against what you have now</Label>
-          {canApply ? (
-            <Button size="sm" variant="subtle" onClick={() => setEditing((on) => !on)}>
-              {editing ? 'Show the changes' : 'Edit before applying'}
-            </Button>
-          ) : null}
-        </div>
-        {editing ? (
-          <div className="space-y-3">
-            <ContractEditor label="Answer prompt" value={answer} onChange={setAnswer} />
-            <ContractEditor label="Quick answer prompt" value={quick} onChange={setQuick} />
-            {edited ? (
-              <p className="text-xs text-amber-300">Your edit will be replayed and judged again before it can be applied.</p>
-            ) : null}
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <Diff label="Answer prompt" before={run.baseline.answer_contract} after={answer} />
-            <Diff label="Quick answer prompt" before={run.baseline.quick_contract} after={quick} />
-          </div>
-        )}
-      </Card>
-
       {round.lint?.length && round.status === 'lint_failed' ? (
         <Banner kind="warning">Refused before testing: {round.lint.join('; ')}.</Banner>
       ) : null}
-      {conflict && canApply ? (
+      {conflict && open.length && last ? (
         <Banner kind="warning">
           Your prompt set was edited after this run started; applying replaces those edits.
-          <Button size="sm" className="ml-2" disabled={busy} onClick={() => void approve(true)}>
+          <Button size="sm" className="ml-2" disabled={busy} onClick={() => void apply(last.part, last.text, true)}>
             Apply anyway
           </Button>
         </Banner>
       ) : null}
       {error ? <Banner kind="error">{error}</Banner> : null}
 
-      {canApply ? (
-        <div className="flex items-center justify-end gap-2">
-          <Button variant="subtle" disabled={busy} onClick={() => void reject()}>
-            Reject
-          </Button>
-          <Button variant="primary" disabled={busy || (!passed && !edited)} onClick={() => void approve()}>
-            {busy ? 'Working…' : edited ? 'Verify and apply' : `Apply round ${round.n}`}
+      {open.length === 2 ? (
+        <div className="flex items-center justify-end">
+          <Button variant="subtle" disabled={busy} onClick={() => void keep()}>
+            Keep both current prompts
           </Button>
         </div>
       ) : null}
@@ -237,54 +258,197 @@ function RoundDetail({
   )
 }
 
-function Verification({ round }: { round: CoachRound }) {
-  const gate = round.gate
+/** One prompt in one round: how its rewrite did, what changed, and what to do with it. */
+function PartCard({
+  run,
+  round,
+  part,
+  canDecide,
+  busy,
+  onApply,
+  onKeep,
+  onPick,
+}: {
+  run: CoachRun
+  round: CoachRound
+  part: CoachPart
+  canDecide: boolean
+  busy: boolean
+  onApply: (text?: string) => Promise<string | null>
+  onKeep: () => void
+  onPick: (round: number) => void
+}) {
+  const label = PART_LABEL[part]
+  const proposed = round[CONTRACT[part]]
+  const before = run.baseline[CONTRACT[part]]
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState(proposed)
+  const edited = text.trim() !== proposed.trim()
+  const changed = changedPart(round, run.baseline, part)
+  const gate = roundGates(round, run.baseline)[part]
+  const passed = Boolean(gate?.passed)
+  const appliedFrom = run.state.applied_parts?.[part]
+  const kept = run.state.declined_parts?.includes(part)
+  const elsewhere = bestRoundFor(run.state.rounds, run.baseline, part)
+
+  return (
+    <Card className="px-4 py-3">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <span className="text-[13px] font-semibold text-zinc-100">{label}</span>
+        <PartStatus round={round} changed={changed} gate={gate} />
+        {appliedFrom !== undefined ? (
+          <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
+            Applied from round {appliedFrom}
+          </span>
+        ) : kept ? (
+          <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold text-zinc-400">Kept yours</span>
+        ) : null}
+      </div>
+
+      {!changed ? (
+        <p className="text-[12.5px] text-zinc-400">
+          This round left your {label.toLowerCase()} as it is.
+          {elsewhere && elsewhere.n !== round.n ? (
+            <>
+              {' '}
+              Round {elsewhere.n}’s version passed:{' '}
+              <button type="button" className="text-accent-300 hover:underline" onClick={() => onPick(elsewhere.n)}>
+                see round {elsewhere.n}
+              </button>
+              .
+            </>
+          ) : null}
+        </p>
+      ) : (
+        <>
+          <Verification round={round} part={part} gate={gate} />
+          <div className="mt-3">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="text-[12px] font-medium text-zinc-300">Against what you have now</span>
+              {canDecide ? (
+                <Button size="sm" variant="subtle" onClick={() => setEditing((on) => !on)}>
+                  {editing ? 'Show the changes' : 'Edit before applying'}
+                </Button>
+              ) : null}
+            </div>
+            {editing ? (
+              <>
+                <ContractEditor value={text} onChange={setText} />
+                {edited ? (
+                  <p className="mt-1 text-xs text-amber-300">Your edit will be replayed and judged again before it can be applied.</p>
+                ) : null}
+              </>
+            ) : (
+              <Diff before={before} after={text} />
+            )}
+          </div>
+        </>
+      )}
+
+      {canDecide && changed ? (
+        <div className="mt-3 flex items-center justify-end gap-2">
+          {!passed && !edited && elsewhere && elsewhere.n !== round.n ? (
+            <span className="mr-auto text-xs text-zinc-500">
+              This version did not pass; round {elsewhere.n}’s did.
+            </span>
+          ) : null}
+          <Button variant="subtle" disabled={busy} onClick={onKeep}>
+            Keep mine
+          </Button>
+          <Button
+            variant="primary"
+            disabled={busy || (!passed && !edited)}
+            onClick={() =>
+              void onApply(edited ? text : undefined).then((problem) => {
+                if (!problem && edited) setEditing(false)
+              })
+            }
+          >
+            {busy ? 'Working…' : edited ? 'Verify and apply' : `Apply this ${label.toLowerCase()}`}
+          </Button>
+        </div>
+      ) : canDecide && elsewhere ? (
+        <div className="mt-3 flex justify-end">
+          <Button variant="subtle" disabled={busy} onClick={onKeep}>
+            Keep mine
+          </Button>
+        </div>
+      ) : null}
+    </Card>
+  )
+}
+
+function PartStatus({ round, changed, gate }: { round: CoachRound; changed: boolean; gate: CoachGate | null }) {
+  if (!changed) return <span className="text-[11px] text-zinc-500">Unchanged in this round</span>
+  if (round.status === 'lint_failed') {
+    return <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-300">Refused</span>
+  }
+  if (!gate) {
+    return <span className="rounded-full bg-accent-500/15 px-2 py-0.5 text-[11px] font-semibold text-accent-300">Verifying…</span>
+  }
+  return (
+    <span
+      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+        gate.passed ? 'bg-emerald-500/15 text-emerald-300' : 'bg-red-500/15 text-red-300'
+      }`}
+    >
+      {gate.passed ? 'Verified' : 'Did not pass'}
+    </span>
+  )
+}
+
+function Verification({ round, part, gate }: { round: CoachRound; part: CoachPart; gate: CoachGate | null }) {
   const perQuestion = useMemo(() => {
-    return Object.entries(round.judgments ?? {}).map(([key, pairs]) => {
-      const valid = pairs.filter((p) => p && !p.error)
-      const wins = valid.filter((p) => p.winner === 'candidate').length
-      const losses = valid.filter((p) => p.winner === 'baseline').length
-      const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null)
-      return {
-        key,
-        wins,
-        losses,
-        candidate: mean(valid.map((p) => p.candidate_score)),
-        baseline: mean(valid.map((p) => p.baseline_score)),
-        reason: valid[valid.length - 1]?.reason ?? '',
-      }
-    })
-  }, [round.judgments])
+    return Object.entries(round.judgments ?? {})
+      .map(([key, pairs]) => {
+        const valid = pairs.map((p) => partJudgment(p, part)).filter((p): p is NonNullable<typeof p> => Boolean(p))
+        const wins = valid.filter((p) => p.winner === 'candidate').length
+        const losses = valid.filter((p) => p.winner === 'baseline').length
+        const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null)
+        return {
+          key,
+          compared: valid.length,
+          wins,
+          losses,
+          candidate: mean(valid.map((p) => p.candidate_score)),
+          baseline: mean(valid.map((p) => p.baseline_score)),
+          reason: valid[valid.length - 1]?.reason ?? '',
+        }
+      })
+      .filter((q) => q.compared)
+  }, [round.judgments, part])
 
   if (!gate) {
     return (
-      <Card className="px-4 py-3 text-[12.5px] text-zinc-400">
+      <p className="text-[12.5px] text-zinc-400">
         {round.status === 'lint_failed'
           ? 'This rewrite was refused before it was tested.'
-          : `Verifying: replaying every question under the old and the new prompts and comparing the answers blind. ${
-              perQuestion.length ? `${perQuestion.length} questions compared so far.` : ''
-            }`}
-      </Card>
+          : `Verifying: replaying every question under the old and the new prompts and comparing the ${
+              part === 'quick' ? 'pre-answers' : 'answers'
+            } blind. ${perQuestion.length ? `${perQuestion.length} questions compared so far.` : ''}`}
+      </p>
     )
   }
   const m = gate.metrics
+  const right = m.verdict_right_rate as { baseline: number | null; candidate: number | null } | undefined
   return (
-    <Card className="px-4 py-3">
-      <div className="mb-2 flex items-center gap-2">
-        <span
-          className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-            gate.passed ? 'bg-emerald-500/15 text-emerald-300' : 'bg-red-500/15 text-red-300'
-          }`}
-        >
-          {gate.passed ? 'Verified' : 'Did not pass'}
-        </span>
-        <span className="text-xs text-zinc-500">Against your current prompts, on fresh replays judged blind</span>
-      </div>
+    <div>
+      <p className="mb-2 text-xs text-zinc-500">
+        {part === 'quick' ? 'Its pre-answers' : 'Its full answers'} against your current prompt’s, on fresh replays judged blind
+      </p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <Metric label="Comparisons won" value={m.decided ? `${m.wins}/${m.decided}` : '–'} hint={percent(m.win_rate)} />
         <Metric label="Mean score" value={signed(m.mean_gain)} />
         <Metric label="Held-out questions" value={signed(m.holdout_gain)} />
-        <Metric label="Earlier runs" value={signed(m.regression_gain)} />
+        {part === 'quick' && right && right.candidate != null ? (
+          <Metric
+            label="Verdict right"
+            value={percent(right.candidate) ?? '–'}
+            hint={right.baseline != null ? `was ${percent(right.baseline)}` : undefined}
+          />
+        ) : (
+          <Metric label="Earlier runs" value={signed(m.regression_gain)} />
+        )}
       </div>
       {gate.reasons.length ? (
         <ul className="mt-2 list-inside list-disc text-[12px] text-red-300/90">
@@ -322,7 +486,7 @@ function Verification({ round }: { round: CoachRound }) {
           </table>
         </details>
       ) : null}
-    </Card>
+    </div>
   )
 }
 
@@ -386,15 +550,14 @@ function fold(items: DiffItem[]): DiffItem[] {
   return out
 }
 
-function Diff({ label, before, after }: { label: string; before: string; after: string }) {
+function Diff({ before, after }: { before: string; after: string }) {
   const items = useMemo(() => diffItems(before, after), [before, after])
   const changed = items.some((item) => item.kind === 'change')
   const [all, setAll] = useState(false)
   const shown = all ? items : fold(items)
   return (
     <div>
-      <div className="mb-1 flex items-center justify-between">
-        <span className="text-[12px] font-medium text-zinc-300">{label}</span>
+      <div className="mb-1 flex items-center justify-end">
         {changed ? (
           <button type="button" className="text-[11px] text-zinc-500 hover:text-zinc-300" onClick={() => setAll((on) => !on)}>
             {all ? 'Only the changes' : 'Whole prompt'}
@@ -475,11 +638,10 @@ function WholeBlock({ text, removed = false }: { text: string; removed?: boolean
   )
 }
 
-function ContractEditor({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+function ContractEditor({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   return (
     <label className="block">
-      <span className="mb-1 flex justify-between text-[12px] font-medium text-zinc-300">
-        {label}
+      <span className="mb-1 flex justify-end text-[12px] font-medium text-zinc-300">
         <span className="font-mono text-[11px] font-normal text-zinc-600">{value.length.toLocaleString()} / 20,000</span>
       </span>
       <textarea

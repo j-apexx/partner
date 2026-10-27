@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applySpeakers,
   bestRound,
+  bestRoundFor,
   detectSpeakers,
   diffLines,
   diffWords,
@@ -10,8 +11,10 @@ import {
   isLabelled,
   keptShare,
   mergeWithNext,
+  partJudgment,
   ready,
   reduce,
+  roundGates,
   segments,
   shownStatus,
   transcriptFromTurns,
@@ -332,5 +335,67 @@ describe('diffLines', () => {
       { op: 'del', text: '' },
       { op: 'add', text: 'y' },
     ])
+  })
+})
+
+describe('the two prompts, approved separately', () => {
+  const gate = (passed: boolean, gain: number) => ({ passed, reasons: passed ? [] : ['lost'], metrics: { mean_gain: gain } })
+
+  it('folds per-prompt gates, one prompt applied, the other kept, then the decision', () => {
+    let view: CoachView = initialView(run())
+    const frames = [
+      event('round', { round: round1 }),
+      event('judgment', {
+        round: 1,
+        key: 'q1',
+        pair: 0,
+        judgment: {
+          quick: { winner: 'candidate', candidate_score: 8, baseline_score: 5, reason: 'opens better' },
+          answer: { winner: 'baseline', candidate_score: 5, baseline_score: 8, reason: 'too long' },
+          candidate_verdict_right: true,
+          baseline_verdict_right: true,
+          candidate_first: true,
+        },
+      }),
+      event('gate', {
+        round: 1,
+        gate: { passed: true, reasons: ['answer prompt: lost'], metrics: { mean_gain: 3 } },
+        gates: { quick: gate(true, 3), answer: gate(false, -3) },
+      }),
+      event('applied', { round: 1, parts: ['quick'], version_id: 'v9' }),
+    ]
+    for (const frame of frames) view = reduce(view, frame)
+    const r = view.run.state.rounds![0]!
+    expect(roundGates(r, view.run.baseline)).toMatchObject({ quick: { passed: true }, answer: { passed: false } })
+    expect(partJudgment(r.judgments?.q1?.[0], 'quick')?.winner).toBe('candidate')
+    expect(partJudgment(r.judgments?.q1?.[0], 'answer')?.winner).toBe('baseline')
+    expect(view.run.state.applied_parts).toEqual({ quick: 1 })
+    // Not decided while the answer prompt is still to apply or keep.
+    expect(view.run.state.decision).toBeUndefined()
+
+    view = reduce(view, event('declined', { parts: ['answer'] }))
+    view = reduce(view, event('decided', { decision: 'applied' }))
+    expect(view.run.state.declined_parts).toEqual(['answer'])
+    expect(view.run.state.decision).toBe('applied')
+  })
+
+  it('reads a round from before the split as one gate for each prompt it changed', () => {
+    const old: CoachRound = { ...round1, quick_contract: 'q', status: 'verified', gate: gate(true, 2) }
+    const baseline = { answer_contract: 'a', quick_contract: 'q' }
+    expect(roundGates(old, baseline)).toEqual({ quick: null, answer: gate(true, 2) })
+    expect(partJudgment({ winner: 'candidate', candidate_score: 8, baseline_score: 6, reason: '', candidate_first: true }, 'answer')?.winner).toBe(
+      'candidate',
+    )
+    expect(partJudgment({ winner: 'candidate', candidate_first: true }, 'quick')).toBeNull()
+  })
+
+  it('picks the best round for each prompt among those that passed it', () => {
+    const baseline = { answer_contract: 'a', quick_contract: 'q' }
+    const rounds: CoachRound[] = [
+      { ...round1, n: 1, status: 'verified', gate: gate(true, 3), gates: { quick: gate(true, 3), answer: gate(false, -1) } },
+      { ...round1, n: 2, quick_contract: 'q', status: 'verified', gate: gate(true, 1), gates: { quick: null, answer: gate(true, 1) } },
+    ]
+    expect(bestRoundFor(rounds, baseline, 'quick')?.n).toBe(1)
+    expect(bestRoundFor(rounds, baseline, 'answer')?.n).toBe(2)
   })
 })

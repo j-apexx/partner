@@ -78,6 +78,10 @@ class Replay:
     #: The provider's stable code for ``error`` (``answer_rate_limited``...), when the failure
     #: was the provider's rather than an answer that came out empty.
     error_code: str | None = None
+    #: Why the pre-answer came back empty, when it failed rather than had nothing to say: a
+    #: live session drops a failed pre-answer silently, a replay retries it (see the runner).
+    quick_error: str | None = None
+    quick_error_code: str | None = None
     #: The transcript the ask was sent, after the session's own trimming.
     context_chars: int = 0
     extra: dict = field(default_factory=dict)
@@ -102,6 +106,7 @@ class Replay:
             "total_ms": self.total_ms,
             "error": self.error,
             "error_code": self.error_code,
+            "quick_error": self.quick_error,
         }
 
 
@@ -184,6 +189,13 @@ async def replay_ask(
                 result.quick = stage.text
                 result.verdict = stage.verdict
                 result.quick_model = stage.model
+                if not stage.text.strip() and (stage.error_code or stage.clean is False):
+                    # An error, or the stage's time limit (which leaves no code, only a
+                    # stream that never ran to its end).
+                    result.quick_error_code = stage.error_code or "answer_timeout"
+                    result.quick_error = stage.error_message or (
+                        stage.error_code or "the pre-answer timed out"
+                    )
             elif stage.stage in ("primary", "fallback") and stage.shown:
                 result.primary = stage.text
                 result.primary_model = stage.model

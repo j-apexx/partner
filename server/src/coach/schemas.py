@@ -151,9 +151,17 @@ class Rewrite(BaseModel):
 
 
 class PairJudgment(BaseModel):
-    winner: Literal["A", "B", "tie"]
-    a: Score
-    b: Score
+    """One blind comparison, judged twice: the pre-answers, and the full answers. The two
+    prompts are verified -- and approved -- separately, so each needs its own verdict."""
+
+    quick_winner: Literal["A", "B", "tie"]
+    quick_a: Score
+    quick_b: Score
     a_verdict_right: bool | None
     b_verdict_right: bool | None
-    reason: str
+    quick_reason: str
+    #: Null when either side has no full answer (its pre-answer ended the answer).
+    winner: Literal["A", "B", "tie"] | None = None
+    a: Score | None = None
+    b: Score | None = None
+    reason: str = ""

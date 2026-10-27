@@ -408,14 +408,34 @@ export interface CoachGate {
   }
 }
 
-/** One blind comparison of a rewrite's answer with the current prompts' answer. */
-export interface CoachJudgment {
+/** The two prompts a rewrite changes, verified and approved separately. */
+export type CoachPart = 'quick' | 'answer'
+
+/** How one prompt's output did in one comparison. */
+export interface CoachPartJudgment {
   winner: 'candidate' | 'baseline' | 'tie'
   candidate_score: number
   baseline_score: number
   reason: string
+}
+
+/**
+ * One blind comparison of a rewrite's replay with the current prompts' replay, judged for each
+ * prompt: the pre-answers and the full answers. A part is null when there was nothing to compare
+ * (a pre-answer ended the answer). Runs from before the split stored one judgment for both, in
+ * the top-level fields.
+ */
+export interface CoachJudgment {
+  quick?: CoachPartJudgment | null
+  answer?: CoachPartJudgment | null
+  candidate_verdict_right?: boolean | null
+  baseline_verdict_right?: boolean | null
   candidate_first: boolean
   error?: string
+  winner?: 'candidate' | 'baseline' | 'tie'
+  candidate_score?: number
+  baseline_score?: number
+  reason?: string
 }
 
 /** One rewrite of the prompt set, and how it did when verified. */
@@ -430,7 +450,10 @@ export interface CoachRound {
   profile_suggestions: { suggestion: string; why: string }[]
   lint?: string[]
   status: 'verifying' | 'verified' | 'failed' | 'lint_failed'
+  /** Passed when either prompt did; each prompt's own verification is in `gates`. */
   gate: CoachGate | null
+  /** Per prompt: null for one this round left as it was. Absent from runs before the split. */
+  gates?: Partial<Record<CoachPart, CoachGate | null>>
   /** Per question key (`q1`...): the blind comparisons. Absent from the `round` event. */
   judgments?: Record<string, CoachJudgment[]>
 }
@@ -456,8 +479,13 @@ export interface CoachState {
   regression?: { key: string; question: string; from_run: string }[]
   rounds?: CoachRound[]
   improve_done?: boolean
+  /** Set once every prompt that passed has been applied or kept. */
   decision?: 'applied' | 'rejected'
   applied_round?: number
+  /** Per prompt: the round it was applied from. */
+  applied_parts?: Partial<Record<CoachPart, number>>
+  /** Prompts the user chose to keep as they are. */
+  declined_parts?: CoachPart[]
   notes?: { text: string; at: string }[]
   summary?: CoachSummary
 }

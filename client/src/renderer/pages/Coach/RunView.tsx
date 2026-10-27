@@ -36,6 +36,15 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
   const run = view?.run
   const waitingAt = status === 'waiting' ? run?.phase : null
 
+  // Show the rewrites as they are written and verified, from the moment the run gets there.
+  const phase = run?.phase
+  const lastPhase = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (phase === lastPhase.current) return
+    lastPhase.current = phase
+    if (phase === 'improve') setTab('changes')
+  }, [phase])
+
   // Go where the run needs you: the changes when a rewrite is ready to approve.
   const lastWait = useRef<string | null | undefined>(undefined)
   useEffect(() => {

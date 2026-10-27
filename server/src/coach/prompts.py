@@ -313,8 +313,16 @@ def judge(*, profile: str, context: str, question: str, a: dict, b: dict) -> tup
 
 Two AI-suggested answers to the same interview question follow, A and B. Each has a short
 pre-answer the candidate starts saying at once and, unless the pre-answer claimed to be the
-whole answer, a full answer. Judge which the candidate would be better off saying, as a strong
-senior professional, and score each overall 1-10.
+whole answer, a full answer. The two parts come from different prompts, which are improved and
+adopted separately, so judge them separately:
+
+1. The pre-answers (quick_winner, quick_a, quick_b, quick_reason): which opening would the
+   candidate be better off starting with -- a natural, accurate start that buys time without
+   committing to anything wrong -- and, where a pre-answer claimed to be the whole answer,
+   whether it was. Score each 1-10.
+2. The full answers (winner, a, b, reason): which the candidate would be better off saying, as
+   a strong senior professional. Score each 1-10. When either side has no full answer, set
+   winner, a and b to null.
 
 {RUBRIC}
 

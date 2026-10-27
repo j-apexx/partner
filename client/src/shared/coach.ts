@@ -12,6 +12,8 @@ import type {
   CoachHumanGrade,
   CoachJudgment,
   CoachOverview,
+  CoachPart,
+  CoachPartJudgment,
   CoachReplay,
   CoachRound,
   CoachRun,
@@ -499,18 +501,32 @@ export function reduce(view: CoachView, frame: CoachEventFrame): CoachView {
     }
     case 'gate': {
       const gate = p.gate as CoachGate
-      round(p.round, (r) => ({ ...r, gate, status: gate.passed ? 'verified' : 'failed' }))
+      const gates = p.gates as CoachRound['gates'] | undefined
+      round(p.round, (r) => ({ ...r, gate, ...(gates ? { gates } : {}), status: gate.passed ? 'verified' : 'failed' }))
       log(
         gate.passed ? `Round ${p.round} passed verification.` : `Round ${p.round} did not pass verification.`,
         gate.passed ? 'good' : 'bad',
       )
       break
     }
-    case 'applied':
-      state({ decision: 'applied', applied_round: p.round })
+    case 'applied': {
+      const parts = (p.parts as CoachPart[] | undefined) ?? PARTS
+      const applied = { ...(next.run.state.applied_parts ?? {}) }
+      for (const part of parts) applied[part] = p.round
+      // Runs from before the prompts were approved separately applied both, and were done.
+      state({ applied_parts: applied, applied_round: p.round, ...(p.parts ? {} : { decision: 'applied' as const }) })
       run({ applied_version_id: p.version_id ?? null })
       next.conflict = null
-      log(`Round ${p.round} was applied to your prompt set.`, 'good')
+      log(`Round ${p.round}'s ${parts.map((part) => PART_LABEL[part].toLowerCase()).join(' and ')} was applied to your prompt set.`, 'good')
+      break
+    }
+    case 'declined': {
+      const parts = (p.parts as CoachPart[] | undefined) ?? []
+      state({ declined_parts: [...(next.run.state.declined_parts ?? []), ...parts] })
+      break
+    }
+    case 'decided':
+      state({ decision: p.decision as 'applied' | 'rejected' })
       break
     case 'checkpoint':
       log(CHECKPOINT_TEXT[p.name as string] ?? 'Waiting for you.', 'warn')
@@ -574,6 +590,53 @@ export function stepOf(phase: string): number {
 }
 
 /** The round the user is offered: the best one that passed, else the best one that ran. */
+// ---------------------------------------------------------------- the two prompts
+
+export const PARTS: CoachPart[] = ['quick', 'answer']
+export const PART_LABEL: Record<CoachPart, string> = { quick: 'Pre-answer prompt', answer: 'Answer prompt' }
+export const CONTRACT: Record<CoachPart, 'quick_contract' | 'answer_contract'> = {
+  quick: 'quick_contract',
+  answer: 'answer_contract',
+}
+
+type Baseline = { answer_contract: string; quick_contract: string }
+
+export function changedPart(round: CoachRound, baseline: Baseline, part: CoachPart): boolean {
+  return round[CONTRACT[part]].trim() !== baseline[CONTRACT[part]].trim()
+}
+
+/**
+ * Each prompt's verification in a round: null for one the round left as it was, or not yet
+ * verified. A round from before the split has one gate, which stands for each prompt it changed.
+ */
+export function roundGates(round: CoachRound, baseline: Baseline): Record<CoachPart, CoachGate | null> {
+  if (round.gates) return { quick: round.gates.quick ?? null, answer: round.gates.answer ?? null }
+  const legacy = (part: CoachPart) => (round.gate && changedPart(round, baseline, part) ? round.gate : null)
+  return { quick: legacy('quick'), answer: legacy('answer') }
+}
+
+/** How one prompt's output did in one comparison, or null when it was not compared. */
+export function partJudgment(pair: CoachJudgment | undefined, part: CoachPart): CoachPartJudgment | null {
+  if (!pair || pair.error) return null
+  if ('quick' in pair || 'answer' in pair) return pair[part] ?? null
+  // From before the split: one judgment of the whole answer.
+  if (part !== 'answer' || !pair.winner) return null
+  return {
+    winner: pair.winner,
+    candidate_score: pair.candidate_score ?? 0,
+    baseline_score: pair.baseline_score ?? 0,
+    reason: pair.reason ?? '',
+  }
+}
+
+/** The round whose rewrite of ``part`` did best, among those that passed. */
+export function bestRoundFor(rounds: CoachRound[] | undefined, baseline: Baseline, part: CoachPart): CoachRound | null {
+  const passed = (rounds ?? []).filter((r) => roundGates(r, baseline)[part]?.passed)
+  if (!passed.length) return null
+  const gain = (r: CoachRound) => roundGates(r, baseline)[part]?.metrics.mean_gain ?? -Infinity
+  return passed.reduce((best, r) => (gain(r) > gain(best) ? r : best))
+}
+
 export function bestRound(rounds: CoachRound[] | undefined): CoachRound | null {
   const scored = (rounds ?? []).filter((r) => r.gate && r.gate.metrics && r.status !== 'lint_failed')
   if (!scored.length) return null

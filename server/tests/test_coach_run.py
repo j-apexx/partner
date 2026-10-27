@@ -76,6 +76,21 @@ class PromptAwareEngine(FakeAnswerEngine):
         return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
 
 
+class PromptAwareQuick(FakeAnswerEngine):
+    """A pre-answer that says "tuned bridge" under a TUNED contract."""
+
+    def __init__(self) -> None:
+        super().__init__([f"{VERDICT_MORE}\nSure."])
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        self.pieces = (
+            [f"{VERDICT_MORE}\nA tuned bridge."]
+            if "TUNED" in system_prompt
+            else [f"{VERDICT_MORE}\nSure."]
+        )
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
 class FlakyEngine(PromptAwareEngine):
     """Rate-limits the first ``fails`` answers to the ledger question, as a busy provider does."""
 
@@ -99,10 +114,12 @@ class FlakyEngine(PromptAwareEngine):
 class ScriptedModel:
     description = "scripted"
 
-    def __init__(self, *, rewrite_wins: bool = True) -> None:
+    def __init__(self, *, rewrite_wins: bool = True, quick_wins: bool | None = None) -> None:
         self.usage = Usage()
         self.calls: list[str] = []
+        #: Whether the rewrite's full answers win, and its pre-answers.
         self.rewrite_wins = rewrite_wins
+        self.quick_wins = rewrite_wins if quick_wins is None else quick_wins
 
     async def aclose(self) -> None:
         return None
@@ -178,24 +195,22 @@ class ScriptedModel:
             )
         if schema is PairJudgment:
             a_block = user.split("<answer_A>")[1].split("</answer_A>")[0]
-            a_tuned = "tuned" in a_block
-            tuned_wins = self.rewrite_wins
-            if a_tuned == tuned_wins:
-                return PairJudgment(
-                    winner="A",
-                    a=8,
-                    b=5,
-                    a_verdict_right=True,
-                    b_verdict_right=True,
-                    reason="A is direct",
-                )
+            a_quick, _, a_full = a_block.partition("Full answer:")
+            quick_a = "tuned" in a_quick.lower() and "bridge" in a_quick.lower()
+            full_a = "tuned" in a_full
+            quick_first = quick_a == self.quick_wins
+            full_first = full_a == self.rewrite_wins
             return PairJudgment(
-                winner="B",
-                a=5,
-                b=8,
+                quick_winner="A" if quick_first else "B",
+                quick_a=8 if quick_first else 5,
+                quick_b=5 if quick_first else 8,
                 a_verdict_right=True,
                 b_verdict_right=True,
-                reason="B is direct",
+                quick_reason="A opens better" if quick_first else "B opens better",
+                winner="A" if full_first else "B",
+                a=8 if full_first else 5,
+                b=5 if full_first else 8,
+                reason="A is direct" if full_first else "B is direct",
             )
         raise AssertionError(f"unexpected schema {schema}")
 
@@ -206,6 +221,7 @@ def make(
     model: ScriptedModel | None = None,
     engine: PromptAwareEngine | None = None,
     fallback_engine: FakeAnswerEngine | None = None,
+    quick_engine: FakeAnswerEngine | None = None,
     **llm,
 ):
     control = FakeControlStore()
@@ -219,7 +235,7 @@ def make(
         persistence=FakePersistence(control=control),
         answer_engine=engine or PromptAwareEngine(),
         fallback_answer_engine=fallback_engine,
-        quick_answer_engine=FakeAnswerEngine([f"{VERDICT_MORE}\nSure."]),
+        quick_answer_engine=quick_engine or PromptAwareQuick(),
     )
     scripted = model or ScriptedModel()
     app.state.coach.model_factory = lambda run: scripted
@@ -301,6 +317,8 @@ def test_a_run_stops_at_each_checkpoint_and_applies_a_verified_rewrite():
         assert replay["primary"] == "A plain answer." and replay["verdict"] is False
         [round_] = state["rounds"]
         assert round_["gate"]["passed"], round_["gate"]
+        # Each prompt verified on its own.
+        assert round_["gates"]["quick"]["passed"] and round_["gates"]["answer"]["passed"]
         # Every question was replayed twice under the rewrite, and the rewrite reached the
         # answer stage: the replays say "tuned".
         assert all(
@@ -318,6 +336,8 @@ def test_a_run_stops_at_each_checkpoint_and_applies_a_verified_rewrite():
 
         tuned = client.get("/v1/prompt-sets", headers=headers).json()["prompt_sets"][0]
         assert tuned["answer_contract"] == TUNED["answer_contract"]
+        assert tuned["quick_contract"] == TUNED["quick_contract"]
+        assert run["state"]["applied_parts"] == {"quick": 1, "answer": 1}
         versions = client.get(f"/v1/prompt-sets/{prompt_set.id}/versions", headers=headers).json()[
             "versions"
         ]
@@ -521,6 +541,40 @@ def test_an_edited_rewrite_is_verified_again_before_it_is_applied():
         )
 
 
+def test_an_edit_of_one_prompt_replays_only_that_prompt():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        wait_for(client, headers, run_id, at("approve"))
+        edited = "TUNED: my own words, lead with the answer."
+        command(
+            client, headers, run_id, type="approve", round=1, part="answer", answer_contract=edited
+        )
+        run = wait_for(
+            client, headers, run_id, lambda r: "answer" in r["state"].get("applied_parts", {})
+        )
+        last = run["state"]["rounds"][-1]
+        # The pre-answer prompt was not part of the edit: left as it is, and not judged.
+        assert last["quick_contract"] == BASE["quick_contract"]
+        assert last["gates"]["quick"] is None and last["gates"]["answer"]["passed"]
+        current = current_set(control, prompt_set)
+        assert (current.answer_contract, current.quick_contract) == (
+            edited,
+            BASE["quick_contract"],
+        )
+        # Round 1's pre-answer prompt is still there to decide.
+        run = wait_for(client, headers, run_id, at("approve"))
+        command(client, headers, run_id, type="approve", part="quick")
+        run = wait_for(client, headers, run_id, finished)
+        assert run["state"]["applied_parts"] == {"answer": 2, "quick": 1}
+        current = current_set(control, prompt_set)
+        assert (current.answer_contract, current.quick_contract) == (
+            edited,
+            TUNED["quick_contract"],
+        )
+
+
 def test_a_set_edited_during_the_run_is_not_overwritten_without_saying_so():
     client, control, prompt_set, model = make()
     with client:
@@ -613,6 +667,167 @@ def test_a_replay_out_of_quota_stops_for_a_resume_and_is_never_graded(monkeypatc
         assert all(e["replays"]["baseline"] for e in others)
         assert not any("session" in e for e in run["state"]["exchanges"])
         client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
+
+
+class CountingEngine(PromptAwareEngine):
+    """Notes the most answers it was ever asked for at once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.now = self.most = 0
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        inner = super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+        async def counted():
+            self.now += 1
+            self.most = max(self.most, self.now)
+            try:
+                await asyncio.sleep(0.02)
+                async for piece in inner:
+                    yield piece
+            finally:
+                self.now -= 1
+
+        return counted()
+
+
+def test_replays_run_one_at_a_time_like_a_live_interview():
+    engine = CountingEngine()
+    client, control, prompt_set, model = make(engine=engine)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
+        assert run["status"] == "waiting"
+        assert engine.most == 1
+        command(client, headers, run_id, type="cancel")
+
+
+class FlakyQuick(PromptAwareQuick):
+    """Rate-limits the first ``fails`` pre-answers to the ledger question."""
+
+    def __init__(self, fails: int) -> None:
+        super().__init__()
+        self.fails = fails
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        if "scale the ledger" in transcript and "outbox" not in transcript and self.fails > 0:
+            self.fails -= 1
+
+            async def limited():
+                raise AnswerError(
+                    "answer_rate_limited", "groq rate limited the request", status=429
+                )
+                yield ""
+
+            return limited()
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+@pytest.mark.parametrize("fails", [2, 99])
+def test_a_replay_whose_pre_answer_failed_is_replayed(monkeypatch, fails):
+    monkeypatch.setattr("coach.runner.QUICK_RETRY_WAITS", (0.0, 0.0, 0.0))
+    quick = FlakyQuick(fails)
+    client, control, prompt_set, model = make(quick_engine=quick)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "approve"))
+        assert run["status"] != "failed"
+        ledger = run["state"]["exchanges"][1]["replays"]["baseline"][0]
+        got = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        logs = [e["payload"].get("text", "") for e in got if e["kind"] == "log"]
+        assert ledger["primary"]
+        if fails == 2:
+            assert "Sure." in ledger["quick"] and not ledger["quick_error"]
+            assert sum("pre-answer failed" in t for t in logs) == 2
+        else:
+            # Kept without one after the listed tries: the answer proper is what is graded.
+            assert not ledger["quick"] and "rate limited" in ledger["quick_error"]
+            assert any("kept failing" in t for t in logs)
+        command(client, headers, run_id, type="cancel")
+
+
+def current_set(control, prompt_set):
+    return asyncio.run(control.get_prompt_set(prompt_set.id, owner_id=prompt_set_owner(control)))
+
+
+def test_each_prompt_is_approved_on_its_own():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("approve"))
+        command(client, headers, run_id, type="approve", round=1, part="quick")
+        # The answer prompt is still to decide: the run waits for it.
+        run = wait_for(
+            client,
+            headers,
+            run_id,
+            lambda r: r["state"].get("applied_parts") == {"quick": 1} and at("approve")(r),
+        )
+        current = current_set(control, prompt_set)
+        assert current.quick_contract == TUNED["quick_contract"]
+        assert current.answer_contract == BASE["answer_contract"]
+
+        command(client, headers, run_id, type="reject", part="answer")
+        run = wait_for(client, headers, run_id, finished)
+        assert run["status"] == "completed", run["error"]
+        assert run["state"]["decision"] == "applied"
+        assert run["state"]["declined_parts"] == ["answer"]
+        current = current_set(control, prompt_set)
+        assert current.quick_contract == TUNED["quick_contract"]
+        assert current.answer_contract == BASE["answer_contract"]
+
+
+def test_a_pre_answer_that_passes_is_kept_while_the_answer_is_rewritten_again():
+    model = ScriptedModel(rewrite_wins=False, quick_wins=True)
+    client, control, prompt_set, _ = make(model=model, coach_max_rounds=2)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("approve"))
+        first, second = run["state"]["rounds"]
+        assert first["gates"]["quick"]["passed"] and not first["gates"]["answer"]["passed"]
+        # Round 2 rewrote only the answer prompt; the settled pre-answer prompt was left out.
+        assert second["quick_contract"] == BASE["quick_contract"]
+        assert second["gates"]["quick"] is None and not second["gates"]["answer"]["passed"]
+        assert model.calls.count("Rewrite") == 2
+
+        # Only the pre-answer prompt is there to approve.
+        command(client, headers, run_id, type="approve", part="quick")
+        run = wait_for(client, headers, run_id, finished)
+        assert run["status"] == "completed", run["error"]
+        assert run["state"]["applied_parts"] == {"quick": 1}
+        current = current_set(control, prompt_set)
+        assert current.quick_contract == TUNED["quick_contract"]
+        assert current.answer_contract == BASE["answer_contract"]
+
+
+def test_a_prompt_that_did_not_pass_cannot_be_applied():
+    model = ScriptedModel(rewrite_wins=False, quick_wins=True)
+    client, control, prompt_set, _ = make(model=model, coach_max_rounds=1)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        wait_for(client, headers, run_id, at("approve"))
+        command(client, headers, run_id, type="approve", round=1, part="answer")
+        # Refused, and the run waits again: the pre-answer prompt can still be applied.
+        deadline = time.monotonic() + 10
+        while True:
+            response = client.post(
+                f"/v1/coach/runs/{run_id}/commands",
+                json={"type": "approve", "round": 1, "part": "quick"},
+                headers=headers,
+            )
+            if response.status_code == 204 or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        assert response.status_code == 204, response.text
+        run = wait_for(client, headers, run_id, finished)
+        assert run["state"]["applied_parts"] == {"quick": 1}
+        assert current_set(control, prompt_set).answer_contract == BASE["answer_contract"]
 
 
 def test_cancel_stops_a_run():

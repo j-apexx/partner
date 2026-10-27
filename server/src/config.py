@@ -518,8 +518,12 @@ class LlmSettings(BaseModel):
     #: Runs that may work at once, server-wide; the rest queue. They share the event loop
     #: with live sessions, so this stays small.
     coach_max_concurrent: int = Field(default=2, ge=1, le=10)
-    #: Questions one run replays or grades at once.
+    #: Questions one run grades or judges at once.
     coach_concurrency: int = Field(default=3, ge=1, le=8)
+    #: Questions one run replays at once. One, like a live interview: the pre-answer's model
+    #: is tuned for a single ask (a 3s budget on a free tier), and replays racing each other
+    #: for its keys come back without one.
+    coach_replay_concurrency: int = Field(default=1, ge=1, le=8)
     #: The model the coach falls back to once `coach_model` has used up today's quota on every
     #: key, and leaves again when it is back. Empty means COACH_FALLBACK_DEFAULT_MODELS for the
     #: provider; "off" means no fallback (the run stops, to be resumed).
