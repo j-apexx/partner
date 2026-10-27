@@ -39,6 +39,21 @@ export interface User extends Account {
   approved_at: string | null
 }
 
+/**
+ * `routes/prompt_sets.py:prompt_set_json`: a Pro or Max user's own answer prompts, under a tag
+ * name. Read here only, through `GET /v1/users/{id}/prompt-sets`.
+ */
+export interface PromptSet {
+  id: string
+  tag: string
+  /** Replaces the server's `answer_output_contract` for a session started with the set. */
+  answer_contract: string
+  /** Replaces the server's `answer_quick_output_contract`. */
+  quick_contract: string
+  created_at: string
+  updated_at: string
+}
+
 export interface UserList {
   users: User[]
 }

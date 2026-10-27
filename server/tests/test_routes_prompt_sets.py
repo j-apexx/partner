@@ -152,3 +152,34 @@ def test_bad_input_is_a_422(body):
     with client:
         response = client.post("/v1/prompt-sets", json=body, headers=headers_for(client, VIEWER))
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------- an admin reads them
+
+
+def test_an_admin_reads_a_users_sets_whatever_the_plan():
+    client, control = client_on("pro")
+    viewer = control.accounts[VIEWER].account
+    with client:
+        row = client.post("/v1/prompt-sets", json=A_SET, headers=headers_for(client, VIEWER)).json()
+        # Downgraded: the sets are still listed for the admin.
+        asyncio.run(control.update_user(viewer.id, plan="free"))
+        response = client.get(f"/v1/users/{viewer.id}/prompt-sets", headers=headers_for(client))
+    assert response.status_code == 200, response.text
+    listed = response.json()["prompt_sets"]
+    assert [(each["id"], each["answer_contract"]) for each in listed] == [(row["id"], "One line.")]
+
+
+def test_only_an_admin_reads_someone_elses_sets():
+    client, control = client_on("pro")
+    admin = control.accounts["admin@example.com"].account
+    with client:
+        response = client.get(
+            f"/v1/users/{admin.id}/prompt-sets", headers=headers_for(client, VIEWER)
+        )
+        missing = client.get(
+            "/v1/users/11111111-1111-4111-8111-111111111111/prompt-sets",
+            headers=headers_for(client),
+        )
+    assert response.status_code == 403
+    assert missing.status_code == 404

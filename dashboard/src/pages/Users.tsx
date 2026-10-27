@@ -1,6 +1,12 @@
 import { useState } from 'react'
 
-import { useCreateUser, useDeleteUser, useUpdateUser, useUsers } from '../api/hooks'
+import {
+  useCreateUser,
+  useDeleteUser,
+  useUpdateUser,
+  useUserPromptSets,
+  useUsers,
+} from '../api/hooks'
 import { PLANS, type CreateUser, type Plan, type UpdateUser, type User } from '../api/types'
 import { useAuth } from '../auth/session'
 import {
@@ -21,7 +27,8 @@ import {
  * Sign-ups from the desktop client wait here for approval: they cannot log in until an admin
  * presses Approve, and Reject deletes them. Accounts made with New user are approved already.
  *
- * Every account is on a plan -- free until an admin changes it in the Edit dialog.
+ * Every account is on a plan -- free until an admin changes it in the Edit dialog. Prompt sets
+ * opens a read-only view of the answer prompts a Pro or Max user has written for themselves.
  *
  * The page mirrors the server's refusals rather than pre-empting them. Your own row cannot be
  * deleted and the last admin cannot be demoted -- both are enforced in the database, inside the
@@ -36,6 +43,7 @@ export default function UsersPage() {
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<User | null>(null)
   const [deleting, setDeleting] = useState<User | null>(null)
+  const [viewingSets, setViewingSets] = useState<User | null>(null)
 
   const admins = (users.data ?? []).filter((user) => user.role === 'admin').length
   const pending = (users.data ?? []).filter((user) => !user.approved).length
@@ -121,6 +129,9 @@ export default function UsersPage() {
                         Approve
                       </button>
                     )}
+                    <button type="button" className="btn-link" onClick={() => setViewingSets(user)}>
+                      Prompt sets
+                    </button>
                     <button type="button" className="btn-link" onClick={() => setEditing(user)}>
                       Edit
                     </button>
@@ -161,6 +172,9 @@ export default function UsersPage() {
         />
       ) : null}
       {deleting ? <DeleteDialog user={deleting} onClose={() => setDeleting(null)} /> : null}
+      {viewingSets ? (
+        <PromptSetsDialog user={viewingSets} onClose={() => setViewingSets(null)} />
+      ) : null}
     </div>
   )
 }
@@ -416,5 +430,53 @@ function DeleteDialog({ user, onClose }: { user: User; onClose: () => void }) {
         Any sessions they recorded are kept — the transcripts simply stop naming an owner.
       </p>
     </Confirm>
+  )
+}
+
+/** A user's prompt sets, read only. Listed whatever their plan, which the header says. */
+function PromptSetsDialog({ user, onClose }: { user: User; onClose: () => void }) {
+  const sets = useUserPromptSets(user.id)
+  const usable = user.plan === 'pro' || user.plan === 'max'
+  return (
+    <Modal title={`Prompt sets — ${user.email}`} onClose={onClose} wide>
+      <div className="space-y-4">
+        <p className="text-sm text-zinc-400">
+          {usable
+            ? 'Their own answer prompts. A session they start with one is answered under its prompts instead of the server’s.'
+            : `On the ${user.plan} plan, so their sessions use the server’s prompts. Sets kept from a Pro or Max plan are listed but not used.`}
+        </p>
+        <ErrorNote error={sets.error} />
+        {sets.isLoading ? <Spinner label="Loading prompt sets" /> : null}
+        {sets.data?.length === 0 ? <Empty>No prompt sets.</Empty> : null}
+        <div className="max-h-[65vh] space-y-3 overflow-y-auto">
+          {sets.data?.map((set) => (
+            <div key={set.id} className="rounded-md border border-zinc-800 p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="text-sm font-semibold text-zinc-100">{set.tag}</h3>
+                <span className="text-xs text-zinc-500">
+                  edited <Time at={set.updated_at} relative />
+                </span>
+              </div>
+              <PromptText label="Answer prompt" text={set.answer_contract} />
+              <PromptText label="Quick answer prompt" text={set.quick_contract} />
+            </div>
+          ))}
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+function PromptText({ label, text }: { label: string; text: string }) {
+  return (
+    <details className="group mt-3">
+      <summary className="cursor-pointer select-none text-xs font-medium text-zinc-400 hover:text-zinc-200">
+        {label}
+        <span className="ml-2 font-mono text-zinc-600">{text.length.toLocaleString()} chars</span>
+      </summary>
+      <p className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap rounded-md bg-zinc-950/60 p-3 text-[13px] leading-relaxed text-zinc-300 ring-1 ring-inset ring-zinc-800">
+        {text}
+      </p>
+    </details>
   )
 }

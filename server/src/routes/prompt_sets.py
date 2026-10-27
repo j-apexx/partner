@@ -13,10 +13,11 @@ set starts from in the client. The verdict line the pre-answer contract asks for
 server (``answers.take_quick_verdict``); a set whose quick prompt drops it simply never ends an
 ask early, which is the safe direction.
 
-**Your own, and only your own**, like profiles: every route filters on the account in SQL, and
-somebody else's set is the same 404 a missing one is. Every route also needs a Pro or Max plan
-(``403 plan_required``). A downgraded account keeps its sets, but cannot read or use them until
-it is upgraded again.
+**Your own to change**: every route here filters on the account in SQL, and somebody else's set
+is the same 404 a missing one is, admins included. An admin can *read* any account's sets on the
+dashboard's Users page, through ``GET /v1/users/{id}/prompt-sets``. Every route here also
+needs a Pro or Max plan (``403 plan_required``). A downgraded account keeps its sets, but cannot
+read or use them until it is upgraded again.
 """
 
 from __future__ import annotations

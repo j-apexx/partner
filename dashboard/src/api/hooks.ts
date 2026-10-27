@@ -21,6 +21,7 @@ import type {
   ConfigSnapshot,
   CreateUser,
   Health,
+  PromptSet,
   SessionDetail,
   SessionPage,
   TranscriptPage,
@@ -32,6 +33,7 @@ import type {
 
 export const keys = {
   users: ['users'] as const,
+  userPromptSets: (id: string) => ['users', id, 'prompt-sets'] as const,
   sessions: ['sessions'] as const,
   session: (id: string) => ['sessions', id] as const,
   transcript: (id: string) => ['sessions', id, 'transcript'] as const,
@@ -47,6 +49,16 @@ export function useUsers() {
     queryKey: keys.users,
     queryFn: () => api<UserList>('/v1/users'),
     select: (data) => data.users,
+  })
+}
+
+/** One account's prompt sets. Read only: they are the user's to change. */
+export function useUserPromptSets(id: string) {
+  return useQuery({
+    queryKey: keys.userPromptSets(id),
+    queryFn: () =>
+      api<{ prompt_sets: PromptSet[] }>(`/v1/users/${encodeURIComponent(id)}/prompt-sets`),
+    select: (data) => data.prompt_sets,
   })
 }
 

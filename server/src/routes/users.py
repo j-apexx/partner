@@ -17,6 +17,10 @@ demoted -- the latter checked over locked rows inside the writing transaction, b
 admins removing each other at the same moment would otherwise both succeed. See
 ``store/control_db._refuse_to_strand_the_server``.
 
+An admin can also **read** an account's prompt sets (``GET /{id}/prompt-sets``), whatever its
+plan -- a downgraded account's sets are still listed. Read only: the sets are the user's to
+change.
+
 A password change or a demotion **revokes that account's tokens**. Anything else would leave a
 demoted admin admin for up to ``MS_AUTH_TOKEN_TTL_S`` (twelve hours) after the row said
 otherwise, which is not what anybody clicking "make this a user" means. It also means changing
@@ -35,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from auth import AdminDep, ControlDep, error
 from routes.fields import Name, Password, Plan, hash_password_async, normalise_email
+from routes.prompt_sets import prompt_set_json
 from store.control import Account, LastAdmin, UserRow
 
 logger = logging.getLogger(__name__)
@@ -182,6 +187,15 @@ async def update_user(
         )
     logger.info("updated account %s (%s) by %s", user.email, changed, admin.email)
     return user_json(user)
+
+
+@router.get("/{user_id}/prompt-sets")
+async def list_user_prompt_sets(user_id: uuid.UUID, control: ControlDep, admin: AdminDep) -> dict:
+    """An account's prompt sets, most recently edited first. Read only."""
+    if not any(user.id == user_id for user in await control.list_users()):
+        raise error(404, "unknown_user", "no account with that id")
+    rows = await control.list_prompt_sets(user_id)
+    return {"prompt_sets": [prompt_set_json(row) for row in rows]}
 
 
 @router.delete("/{user_id}", status_code=204, response_class=Response)

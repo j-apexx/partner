@@ -48,8 +48,9 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
   to you (admins included). A stream hello may name one as `profile_id`; the meeting keeps a copy
   of it, which `GET /v1/sessions/{id}` returns as `profile`
 - `GET|POST /v1/prompt-sets`, `PATCH|DELETE /v1/prompt-sets/{id}`, `GET /v1/prompt-sets/defaults`
-  — your own output contracts, on the Pro and Max plans only (`403 plan_required` otherwise),
-  private to you like profiles. See **Prompt sets** below
+  — your own output contracts, on the Pro and Max plans only (`403 plan_required` otherwise).
+  Only you can change them; an admin can read them with `GET /v1/users/{id}/prompt-sets`. See
+  **Prompt sets** below
 
 With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
 **Dashboard** below.

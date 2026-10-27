@@ -172,10 +172,13 @@ export function Modal({
   title,
   onClose,
   children,
+  wide = false,
 }: {
   title: string
   onClose: () => void
   children: ReactNode
+  /** For reading long text, such as prompts. */
+  wide?: boolean
 }) {
   const ref = useRef<HTMLDialogElement>(null)
 
@@ -196,7 +199,7 @@ export function Modal({
       onClick={(event) => {
         if (event.target === ref.current) onClose()
       }}
-      className="w-full max-w-lg rounded-lg border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 backdrop:bg-black/60"
+      className={`w-full ${wide ? 'max-w-3xl' : 'max-w-lg'} rounded-lg border border-zinc-800 bg-zinc-900 p-0 text-zinc-100 backdrop:bg-black/60`}
     >
       <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
         <h2 className="text-sm font-semibold">{title}</h2>
