@@ -282,7 +282,7 @@ export function NewRun({
 
         <Card className="space-y-3 px-4 py-4">
           <div className="flex items-center justify-between gap-2">
-            <StepTitle n={2} title="Who you were" hint="Your background, as the session would have known it." />
+            <StepTitle n={2} title="Profile" hint="Who you are and the role you are going for" />
             <Segmented
               value={profileMode}
               onChange={setProfileMode}
@@ -324,7 +324,7 @@ export function NewRun({
               </div>
               <textarea
                 className={`${inputStyles} min-h-[120px] resize-y text-[13px] leading-relaxed`}
-                placeholder="Your CV, your role, what you have worked on: what the session would have been told about you."
+                placeholder="Who you are, the role, and how you want questions answered."
                 value={profileText}
                 maxLength={PROFILE_MAX}
                 onChange={(e) => setProfileText(e.target.value)}
