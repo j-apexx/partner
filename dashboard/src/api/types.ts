@@ -7,12 +7,19 @@
  * server, named in the comment.
  */
 
+/** The plans an account can be on, cheapest first. `routes/fields.py:Plan`. */
+export const PLANS = ['free', 'pro', 'max'] as const
+export type Plan = (typeof PLANS)[number]
+
 /** `routes/auth.py:account_json`, and the `user` of a login response. */
 export interface Account {
   id: string
   email: string
   name: string
   role: 'admin' | 'user'
+  plan: Plan
+  /** A plan the user has asked for, waiting for an admin; null when nothing is waiting. */
+  requested_plan: Plan | null
 }
 
 export interface LoginResponse {
@@ -32,6 +39,7 @@ export interface User extends Account {
   /** False for a sign-up waiting for an admin; it cannot log in until approved. */
   approved: boolean
   approved_at: string | null
+  plan_requested_at: string | null
 }
 
 export interface UserList {
@@ -51,6 +59,11 @@ export interface UpdateUser {
   password?: string
   /** Approve a waiting sign-up, or put an account back to waiting (which signs it out). */
   approved?: boolean
+  /**
+   * Set the plan. Settles any plan request too: approve one by sending the plan it asked for,
+   * reject it by sending the plan the account already has.
+   */
+  plan?: Plan
 }
 
 /** `routes/sessions.py:session_json`. A "session" is a meeting, across every reconnect. */

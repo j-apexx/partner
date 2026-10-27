@@ -22,7 +22,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import ARRAY, Text, cast, delete, func, select, text, tuple_, update
+from sqlalchemy import ARRAY, Text, case, cast, delete, func, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -299,10 +299,16 @@ class PostgresControlStore:
         role: str | None = None,
         password_hash: str | None = None,
         approved: bool | None = None,
+        plan: str | None = None,
         now: datetime | None = None,
     ) -> UserRow | None:
         now = now or datetime.now(UTC)
         values: dict[str, object] = {"updated_at": now}
+        if plan is not None:
+            # An admin setting the plan settles whatever the account had asked for.
+            values["plan"] = plan
+            values["requested_plan"] = None
+            values["plan_requested_at"] = None
         if approved is True:
             # The first approval is the one worth keeping: approving twice is not news.
             values["approved_at"] = func.coalesce(User.approved_at, now)
@@ -319,6 +325,28 @@ class PostgresControlStore:
             if role == "user":
                 await _refuse_to_strand_the_server(session, user_id)
             result = await session.execute(update(User).where(User.id == user_id).values(**values))
+            if not result.rowcount:
+                return None
+            return await _one_user(session, user_id)
+
+    async def request_plan(
+        self, user_id: uuid.UUID, plan: str, *, now: datetime | None = None
+    ) -> UserRow | None:
+        now = now or datetime.now(UTC)
+        # One statement, decided against the row as it is: asking for the plan you are on
+        # withdraws the request rather than leaving a no-op waiting for an admin.
+        same = User.plan == plan
+        statement = (
+            update(User)
+            .where(User.id == user_id)
+            .values(
+                requested_plan=case((same, None), else_=plan),
+                plan_requested_at=case((same, None), else_=now),
+                updated_at=now,
+            )
+        )
+        async with self._session() as session, session.begin():
+            result = await session.execute(statement)
             if not result.rowcount:
                 return None
             return await _one_user(session, user_id)
@@ -610,6 +638,9 @@ def _user_row(user: User, last_login_at: datetime | None, active_tokens: int | N
         last_login_at=last_login_at,
         active_tokens=int(active_tokens or 0),
         approved_at=user.approved_at,
+        plan=user.plan,
+        requested_plan=user.requested_plan,
+        plan_requested_at=user.plan_requested_at,
     )
 
 
@@ -727,4 +758,6 @@ def _account(user: User) -> Account:
         name=user.name,
         role=user.role,
         approved=user.approved_at is not None,
+        plan=user.plan,
+        requested_plan=user.requested_plan,
     )

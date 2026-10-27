@@ -31,6 +31,8 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
 
 - `POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/auth/me`
 - `PATCH /v1/auth/me` — change your own name (`{"name"}`), and nothing else
+- `POST /v1/auth/plan` — ask for a plan (`{"plan": "free" | "pro" | "max"}`). It waits for an
+  admin; see **Plans** below
 - `POST /v1/auth/password` — change your own password (`{"current_password", "new_password"}`).
   A wrong current password is a 403 `wrong_password`, throttled like a login. Every token of
   the account is revoked and a new one returned, shaped like a login's
@@ -595,6 +597,16 @@ API as the way accounts are made instead; `/healthz` reports the flag so a clien
 rather than offering one that fails on submit. It reports `last_login_at` and `active_tokens` per
 account, so "nobody has ever used this" and "somebody is signed in right now" are different
 answers before you delete one.
+
+**Plans.** Every account is on a plan — `free`, `pro` or `max` (`users.plan`) — and starts on
+`free`, including every account that existed before plans did. A user asks for another one with
+`POST /v1/auth/plan` (the desktop client's Settings → Plan); the request waits in
+`users.requested_plan` and the account stays on its plan meanwhile. Asking again replaces the
+request, and asking for the plan you are on withdraws it. An admin settles it with
+`PATCH /v1/users/{id}` `{"plan": ...}`, which sets the plan and clears the request: approving is
+sending the plan that was asked for, rejecting is sending the one the account has (the
+dashboard's Approve and Reject in the Plan column). Changing a plan signs nobody out.
+`GET /v1/auth/me` and `GET /v1/users` report `plan` and `requested_plan`.
 
 Three refusals, each a 409 with its own code, and all three exist to stop one accident — an
 operator locking themselves out of the server whose keys they were in the middle of changing:

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -31,6 +31,8 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 #: cannot disagree about what is long enough.
 Password = Annotated[str, Field(min_length=MIN_PASSWORD_CHARS)]
 Name = Annotated[str, Field(min_length=1, max_length=200)]
+#: An account's plan. The same three as ``store.control.PLANS`` and the ``users`` CHECKs.
+Plan = Literal["free", "pro", "max"]
 
 
 def normalise_email(value: str) -> str:

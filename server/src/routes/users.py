@@ -34,7 +34,7 @@ from fastapi import APIRouter, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from auth import AdminDep, ControlDep, error
-from routes.fields import Name, Password, hash_password_async, normalise_email
+from routes.fields import Name, Password, Plan, hash_password_async, normalise_email
 from store.control import Account, LastAdmin, UserRow
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,9 @@ class UpdateBody(BaseModel):
     #: Approve a sign-up that is waiting (``true``), or put an account back to waiting
     #: (``false``), which signs it out everywhere.
     approved: bool | None = None
+    #: Set the plan. It also settles any plan the user has asked for: approve a request by
+    #: sending the plan it asked for, reject it by sending the plan it has.
+    plan: Plan | None = None
 
 
 def user_json(user: UserRow) -> dict:
@@ -90,6 +93,9 @@ def user_json(user: UserRow) -> dict:
         "active_tokens": user.active_tokens,
         "approved": user.approved_at is not None,
         "approved_at": user.approved_at,
+        "plan": user.plan,
+        "requested_plan": user.requested_plan,
+        "plan_requested_at": user.plan_requested_at,
     }
 
 
@@ -116,7 +122,7 @@ async def create_user(body: CreateBody, control: ControlDep, admin: AdminDep) ->
 async def update_user(
     user_id: uuid.UUID, body: UpdateBody, control: ControlDep, admin: AdminDep
 ) -> dict:
-    """Change a name, a role, a password, approval, or any combination. Anything unnamed is
+    """Change a name, a role, a password, approval, a plan, or any combination. Anything unnamed is
     left alone. Making an account an admin approves it too: an admin that cannot log in is
     nobody's intention."""
     values = body.model_dump(exclude_unset=True)
@@ -150,6 +156,7 @@ async def update_user(
             role=values.get("role"),
             password_hash=password_hash,
             approved=approved,
+            plan=values.get("plan"),
         )
     except LastAdmin:
         raise error(

@@ -163,6 +163,20 @@ function register(): void {
 
   handle('ms:auth:session', () => store.session()?.user ?? null)
 
+  // The account as the server has it now: an admin may have settled a plan request since this
+  // app signed in.
+  handle('ms:auth:refresh', async () => {
+    const user = await api<Account>('/v1/auth/me')
+    store.updateUser(user)
+    return user
+  })
+
+  handle('ms:auth:requestPlan', async (plan: string) => {
+    const user = await api<Account>('/v1/auth/plan', { method: 'POST', body: { plan } })
+    store.updateUser(user)
+    return user
+  })
+
   handle('ms:auth:updateName', async (name: string) => {
     const user = await api<Account>('/v1/auth/me', { method: 'PATCH', body: { name } })
     store.updateUser(user)

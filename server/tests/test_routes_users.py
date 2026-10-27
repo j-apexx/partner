@@ -444,3 +444,93 @@ def test_making_a_pending_account_an_admin_approves_it():
         promoted = client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"role": "admin"})
         assert promoted.status_code == 200, promoted.text
         assert promoted.json()["approved"] is True
+
+
+# ---------------------------------------------------------------- plans
+
+
+def test_every_account_starts_on_the_free_plan():
+    with make_client(FakeControlStore()) as client:
+        users = client.get("/v1/users", headers=headers_for(client)).json()["users"]
+        me = client.get("/v1/auth/me", headers=headers_for(client)).json()
+    assert {user["plan"] for user in users} == {"free"}
+    assert all(user["requested_plan"] is None for user in users)
+    assert me["plan"] == "free" and me["requested_plan"] is None
+
+
+def test_a_plan_request_waits_for_an_admin_who_approves_it():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        admin = headers_for(client)
+        viewer = headers_for(client, email="viewer@example.com")
+        viewer_id = id_of(control, "viewer@example.com")
+
+        asked = client.post("/v1/auth/plan", headers=viewer, json={"plan": "pro"})
+        assert asked.status_code == 200, asked.text
+        assert asked.json()["plan"] == "free"
+        assert asked.json()["requested_plan"] == "pro"
+
+        users = client.get("/v1/users", headers=admin).json()["users"]
+        listed = next(u for u in users if u["id"] == viewer_id)
+        assert listed["requested_plan"] == "pro" and listed["plan_requested_at"] is not None
+
+        approved = client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"plan": "pro"})
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["plan"] == "pro"
+        assert approved.json()["requested_plan"] is None
+        assert approved.json()["plan_requested_at"] is None
+        # Granting a plan is not a reason to sign anybody out.
+        me = client.get("/v1/auth/me", headers=viewer)
+        assert me.status_code == 200
+        assert me.json()["plan"] == "pro" and me.json()["requested_plan"] is None
+
+
+def test_rejecting_a_plan_request_keeps_the_plan_the_account_had():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        admin = headers_for(client)
+        viewer = headers_for(client, email="viewer@example.com")
+        viewer_id = id_of(control, "viewer@example.com")
+        client.post("/v1/auth/plan", headers=viewer, json={"plan": "max"})
+        rejected = client.patch(f"/v1/users/{viewer_id}", headers=admin, json={"plan": "free"})
+        assert rejected.json()["plan"] == "free"
+        assert rejected.json()["requested_plan"] is None
+
+
+def test_asking_again_replaces_the_request_and_asking_for_your_own_plan_withdraws_it():
+    with make_client(FakeControlStore()) as client:
+        viewer = headers_for(client, email="viewer@example.com")
+        client.post("/v1/auth/plan", headers=viewer, json={"plan": "pro"})
+        again = client.post("/v1/auth/plan", headers=viewer, json={"plan": "max"})
+        assert again.json()["requested_plan"] == "max"
+        withdrawn = client.post("/v1/auth/plan", headers=viewer, json={"plan": "free"})
+        assert withdrawn.json()["plan"] == "free"
+        assert withdrawn.json()["requested_plan"] is None
+
+
+@pytest.mark.parametrize("plan", ["enterprise", "", None, "Pro"])
+def test_there_are_three_plans(plan):
+    control = FakeControlStore()
+    with make_client(control) as client:
+        viewer = headers_for(client, email="viewer@example.com")
+        asked = client.post("/v1/auth/plan", headers=viewer, json={"plan": plan})
+        assert asked.status_code == 422
+        if plan is None:
+            return  # In a PATCH, null leaves a field alone, as it does for every other field.
+        set_ = client.patch(
+            f"/v1/users/{id_of(control, 'viewer@example.com')}",
+            headers=headers_for(client),
+            json={"plan": plan},
+        )
+        assert set_.status_code == 422
+
+
+def test_only_an_admin_sets_a_plan():
+    control = FakeControlStore()
+    with make_client(control) as client:
+        viewer = headers_for(client, email="viewer@example.com")
+        viewer_id = id_of(control, "viewer@example.com")
+        response = client.patch(f"/v1/users/{viewer_id}", headers=viewer, json={"plan": "max"})
+        assert response.status_code == 403
+        # Nor through the one route that edits your own account.
+        assert client.patch("/v1/auth/me", headers=viewer, json={"plan": "max"}).status_code == 422

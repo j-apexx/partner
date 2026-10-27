@@ -483,6 +483,8 @@ def _row_for(account: Account, *, created_at=None, updated_at=None) -> UserRow:
         created_at=moment,
         updated_at=updated_at or moment,
         approved_at=moment if account.approved else None,
+        plan=account.plan,
+        requested_plan=account.requested_plan,
     )
 
 
@@ -752,7 +754,15 @@ class FakeControlStore:
         return self.users[account.id]
 
     async def update_user(
-        self, user_id, *, name=None, role=None, password_hash=None, approved=None, now=None
+        self,
+        user_id,
+        *,
+        name=None,
+        role=None,
+        password_hash=None,
+        approved=None,
+        plan=None,
+        now=None,
     ):
         user = self.users.get(user_id)
         if user is None:
@@ -769,19 +779,43 @@ class FakeControlStore:
             changes["approved_at"] = user.approved_at or now
         elif approved is False:
             changes["approved_at"] = None
+        if plan is not None:
+            changes.update(plan=plan, requested_plan=None, plan_requested_at=None)
         self.users[user_id] = replace(user, **changes)
-        credentials = self.accounts[user.email]
-        self.accounts[user.email] = Credentials(
+        self._sync_account(user_id, password_hash)
+        return self._with_tokens(self.users[user_id])
+
+    async def request_plan(self, user_id, plan, *, now=None):
+        user = self.users.get(user_id)
+        if user is None:
+            return None
+        now = now or datetime.now(UTC)
+        same = plan == user.plan
+        self.users[user_id] = replace(
+            user,
+            requested_plan=None if same else plan,
+            plan_requested_at=None if same else now,
+            updated_at=now,
+        )
+        self._sync_account(user_id)
+        return self._with_tokens(self.users[user_id])
+
+    def _sync_account(self, user_id, password_hash=None) -> None:
+        """Bring the login path's copy of an account in step with its users row."""
+        row = self.users[user_id]
+        credentials = self.accounts[row.email]
+        self.accounts[row.email] = Credentials(
             account=Account(
                 id=user_id,
-                email=user.email,
-                name=self.users[user_id].name,
-                role=self.users[user_id].role,
-                approved=self.users[user_id].approved_at is not None,
+                email=row.email,
+                name=row.name,
+                role=row.role,
+                approved=row.approved_at is not None,
+                plan=row.plan,
+                requested_plan=row.requested_plan,
             ),
             password_hash=password_hash or credentials.password_hash,
         )
-        return self._with_tokens(self.users[user_id])
 
     async def delete_user(self, user_id):
         user = self.users.get(user_id)

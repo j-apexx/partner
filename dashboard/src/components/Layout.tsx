@@ -13,9 +13,12 @@ const NAV = [
 
 export default function Layout() {
   const { user, signOut } = useAuth()
-  // Sign-ups waiting for approval, counted on the Users tab so they are seen from any page.
+  // Sign-ups and plan requests waiting for an admin, counted on the Users tab so they are seen
+  // from any page.
   const users = useUsers()
-  const pending = (users.data ?? []).filter((account) => !account.approved).length
+  const pending = (users.data ?? []).filter(
+    (account) => !account.approved || account.requested_plan !== null,
+  ).length
 
   return (
     <div className="flex min-h-full flex-col">

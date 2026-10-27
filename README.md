@@ -133,7 +133,10 @@ on by default, and off when an operator sets `MS_SIGNUP_ENABLED=false`, which th
 off `/healthz` and hides the tab for. A new account **waits for an admin's approval** before it
 can sign in: the dashboard's Users page lists it as waiting, with Approve and Reject (Reject
 deletes it). `MS_SIGNUP_REQUIRES_APPROVAL=false` lets sign-ups sign in straight away. Accounts an
-admin creates, and every account that existed before approval did, are approved. A signed-in client puts its token in the stream hello, so
+admin creates, and every account that existed before approval did, are approved. Every account
+is on a **plan** — free, pro or max — and starts on free. A user asks for another one in the
+client's Settings → Plan; like a sign-up, it waits for an admin to approve or reject it on the
+Users page, and the account keeps its plan until then. A signed-in client puts its token in the stream hello, so
 **the meeting is recorded against that account** and the client can list and delete its own
 sessions. A delete from the client hides the session from its owner; the dashboard still shows
 it, marked "deleted by user", until an admin deletes it. A stream with no token is recorded exactly as before, owned by nobody — which is what

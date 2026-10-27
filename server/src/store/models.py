@@ -120,6 +120,13 @@ class User(Base):
     #: is approved as it is made. No server default, on purpose: whatever forgets to set it
     #: makes an account that cannot log in, which is the safe way round.
     approved_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+    #: What the account is subscribed to: free, pro or max. Every account starts on free; only
+    #: an admin changes it, either directly or by approving a request (below).
+    plan: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'free'"))
+    #: A plan the user has asked for and an admin has not yet approved or rejected, or NULL when
+    #: nothing is waiting. Settling it either way clears it, along with ``plan_requested_at``.
+    requested_plan: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plan_requested_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         _TS, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -130,6 +137,11 @@ class User(Base):
         # `uq` pattern and lose the stable, derivable name autogenerate needs.
         UniqueConstraint("email"),
         CheckConstraint("role IN ('admin', 'user')", name="role"),
+        CheckConstraint("plan IN ('free', 'pro', 'max')", name="plan"),
+        CheckConstraint(
+            "requested_plan IS NULL OR requested_plan IN ('free', 'pro', 'max')",
+            name="requested_plan",
+        ),
         CheckConstraint("email = lower(email)", name="email_lower"),
     )
 

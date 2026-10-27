@@ -1,7 +1,7 @@
 import { useState } from 'react'
 
 import { useCreateUser, useDeleteUser, useUpdateUser, useUsers } from '../api/hooks'
-import type { CreateUser, UpdateUser, User } from '../api/types'
+import { PLANS, type CreateUser, type Plan, type UpdateUser, type User } from '../api/types'
 import { useAuth } from '../auth/session'
 import {
   Badge,
@@ -21,6 +21,10 @@ import {
  * Sign-ups from the desktop client wait here for approval: they cannot log in until an admin
  * presses Approve, and Reject deletes them. Accounts made with New user are approved already.
  *
+ * Every account is on a plan -- free until somebody changes it. A user asks for another one
+ * from the desktop client's settings, and the request waits here, in the Plan column, until an
+ * admin approves it (the account moves to that plan) or rejects it (it stays where it is).
+ *
  * The page mirrors the server's refusals rather than pre-empting them. Your own row cannot be
  * deleted and the last admin cannot be demoted -- both are enforced in the database, inside the
  * transaction that would make the change, so the button is disabled *and* the 409 is displayed
@@ -37,6 +41,8 @@ export default function UsersPage() {
 
   const admins = (users.data ?? []).filter((user) => user.role === 'admin').length
   const pending = (users.data ?? []).filter((user) => !user.approved).length
+  const planRequests = (users.data ?? []).filter((user) => user.requested_plan !== null).length
+  const settlePlan = (user: User, plan: Plan) => approve.mutate({ id: user.id, body: { plan } })
 
   return (
     <div className="space-y-5">
@@ -57,6 +63,12 @@ export default function UsersPage() {
           cannot sign in until you approve them.
         </p>
       ) : null}
+      {planRequests > 0 ? (
+        <p className="rounded-md border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
+          {planRequests === 1 ? '1 account has' : `${planRequests} accounts have`} asked for a
+          different plan. They stay on their current plan until you approve.
+        </p>
+      ) : null}
 
       <div className="panel overflow-hidden">
         <table className="w-full border-collapse">
@@ -65,6 +77,7 @@ export default function UsersPage() {
               <th className="th">Email</th>
               <th className="th">Name</th>
               <th className="th">Role</th>
+              <th className="th">Plan</th>
               <th className="th">Last login</th>
               <th className="th">Created</th>
               <th className="th sr-only">Actions</th>
@@ -84,6 +97,41 @@ export default function UsersPage() {
                   <div className="flex items-center gap-1.5">
                     <Badge tone={user.role === 'admin' ? 'good' : 'neutral'}>{user.role}</Badge>
                     {user.approved ? null : <Badge tone="warn">waiting for approval</Badge>}
+                  </div>
+                </td>
+                <td className="td">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={user.plan === 'free' ? 'neutral' : 'info'}>{user.plan}</Badge>
+                    {user.requested_plan ? (
+                      <>
+                        <Badge
+                          tone="warn"
+                          title={
+                            user.plan_requested_at
+                              ? `asked ${new Date(user.plan_requested_at).toLocaleString()}`
+                              : undefined
+                          }
+                        >
+                          wants {user.requested_plan}
+                        </Badge>
+                        <button
+                          type="button"
+                          className="btn-link text-emerald-300 hover:text-emerald-200"
+                          disabled={approve.isPending}
+                          onClick={() => settlePlan(user, user.requested_plan as Plan)}
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-link text-red-300 hover:text-red-200"
+                          disabled={approve.isPending}
+                          onClick={() => settlePlan(user, user.plan)}
+                        >
+                          Reject
+                        </button>
+                      </>
+                    ) : null}
                   </div>
                 </td>
                 <td className="td text-zinc-400">
@@ -255,6 +303,7 @@ function EditDialog({
   const [role, setRole] = useState(user.role)
   const [password, setPassword] = useState('')
   const [approved, setApproved] = useState(user.approved)
+  const [plan, setPlan] = useState<Plan>(user.plan)
 
   // Only what changed, which is what PATCH means here: anything not named is left alone.
   const body: UpdateUser = {}
@@ -262,6 +311,7 @@ function EditDialog({
   if (role !== user.role) body.role = role
   if (password) body.password = password
   if (approved !== user.approved) body.approved = approved
+  if (plan !== user.plan) body.plan = plan
   // An admin is always approved; the server refuses otherwise, and approves on promotion.
   const approvalLocked = isSelf || role === 'admin'
   const nothingToDo = Object.keys(body).length === 0
@@ -318,6 +368,26 @@ function EditDialog({
           >
             <option value="approved">approved — can sign in</option>
             <option value="waiting">waiting for approval</option>
+          </select>
+        </Field>
+        <Field
+          label="Plan"
+          hint={
+            user.requested_plan
+              ? `They asked for ${user.requested_plan}. Changing the plan settles that request.`
+              : undefined
+          }
+        >
+          <select
+            className="input"
+            value={plan}
+            onChange={(event) => setPlan(event.target.value as Plan)}
+          >
+            {PLANS.map((option) => (
+              <option key={option} value={option}>
+                {option}
+              </option>
+            ))}
           </select>
         </Field>
         <Field
