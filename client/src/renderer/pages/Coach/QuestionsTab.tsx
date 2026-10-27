@@ -12,7 +12,7 @@ import { exchangeKey, liveKey, mergeWithNext, signalText, type ExchangeEdit, typ
 import type { CoachCommand } from '@shared/protocol'
 import type { CoachExchange, CoachReplay } from '@shared/types'
 
-import { Banner, Button, Card, inputStyles } from '../../ui'
+import { Banner, Button, Card, Spinner, inputStyles } from '../../ui'
 import { HIGHLIGHT_LABELS, HIGHLIGHT_STYLES, Label, Score } from './parts'
 
 const KIND_TEXT: Record<string, string> = {
@@ -154,6 +154,7 @@ export function QuestionsTab({
   onSelect,
   canEdit,
   grading,
+  running,
   send,
 }: {
   transcript: string
@@ -165,6 +166,8 @@ export function QuestionsTab({
   canEdit: boolean
   /** Still grading or replaying, so a missing grade is coming rather than missing. */
   grading: boolean
+  /** The coach is working now (not paused, not waiting for you), so "coming" can spin. */
+  running: boolean
   send: (command: CoachCommand) => Promise<string | null>
 }) {
   const refs = useRef(new Map<number, HTMLDivElement>())
@@ -173,7 +176,11 @@ export function QuestionsTab({
   }, [selected])
 
   if (!exchanges.length) {
-    return <p className="text-sm text-zinc-500">The coach is reading the transcript for the questions.</p>
+    return running ? (
+      <Spinner label="The coach is reading the transcript for the questions…" />
+    ) : (
+      <p className="text-sm text-zinc-500">The coach is reading the transcript for the questions.</p>
+    )
   }
   return (
     <div className="space-y-3">
@@ -193,12 +200,19 @@ export function QuestionsTab({
             onSelect={() => onSelect(e.idx)}
             canEdit={canEdit}
             grading={grading}
+            running={running}
             send={send}
           />
         </div>
       ))}
     </div>
   )
+}
+
+/** A grade that has not come yet: spinning while the coach works on it, said plainly otherwise. */
+function Pending({ grading, running }: { grading: boolean; running: boolean }) {
+  if (grading && running) return <Spinner size="sm" label="Grading…" />
+  return <p className="text-xs text-zinc-500">{grading ? 'Not graded yet.' : 'Not graded.'}</p>
 }
 
 function ExchangeCard({
@@ -209,6 +223,7 @@ function ExchangeCard({
   onSelect,
   canEdit,
   grading,
+  running,
   send,
 }: {
   exchange: CoachExchange
@@ -218,6 +233,7 @@ function ExchangeCard({
   onSelect: () => void
   canEdit: boolean
   grading: boolean
+  running: boolean
   send: (command: CoachCommand) => Promise<string | null>
 }) {
   const human = e.human
@@ -287,7 +303,7 @@ function ExchangeCard({
               {canEdit ? <Override exchange={e} send={send} /> : e.override?.note ? <p className="text-xs text-zinc-500">Your note: {e.override.note}</p> : null}
             </div>
           ) : (
-            <p className="text-xs text-zinc-500">{grading ? 'Grading…' : 'Not graded.'}</p>
+            <Pending grading={grading} running={running} />
           )}
         </section>
 
@@ -341,7 +357,7 @@ function ExchangeCard({
                   ) : null}
                 </div>
               ) : stored ? (
-                <p className="text-xs text-zinc-500">{grading ? 'Grading…' : 'Not graded.'}</p>
+                <Pending grading={grading} running={running} />
               ) : null}
             </div>
           ) : (

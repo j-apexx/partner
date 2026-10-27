@@ -154,11 +154,17 @@ export function Banner({ kind, children }: { kind: 'error' | 'warning' | 'info';
   )
 }
 
-export function Spinner({ label }: { label: string }) {
+/** A turning ring with a label. `size="sm"` sits in a line of 11-12px text. */
+export function Spinner({ label, size = 'md', className }: { label: string; size?: 'sm' | 'md'; className?: string }) {
+  const ring = size === 'sm' ? 'h-3 w-3 border-[1.5px]' : 'h-3.5 w-3.5 border-2'
+  const text = className ?? (size === 'sm' ? 'text-xs text-zinc-500' : 'text-sm text-zinc-400')
   return (
-    <span className="inline-flex items-center gap-2 text-sm text-zinc-400">
-      <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-zinc-700 border-t-accent-400" />
-      {label}
+    <span role="status" className={`inline-flex min-w-0 items-center gap-2 ${text}`}>
+      <span
+        aria-hidden="true"
+        className={`${ring} shrink-0 animate-spin rounded-full border-zinc-700 border-t-accent-400 motion-reduce:animate-none`}
+      />
+      <span className="min-w-0 truncate">{label}</span>
     </span>
   )
 }

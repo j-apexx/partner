@@ -75,6 +75,8 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
 
   const exchanges = run.state.exchanges ?? NO_EXCHANGES
   const working = view.active
+  // Spinners mean "the coach is doing this now": not while it is paused or waiting for you.
+  const running = working && status === 'running'
   const grading = working && ['intake', 'exchanges', 'overview', 'grading', 'review', 'replay', 'scoring'].includes(run.phase)
   const best = bestRound(run.state.rounds)
 
@@ -142,12 +144,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
           </div>
         </div>
         <Stepper phase={run.phase} status={status} />
-        {view.progress && working ? (
-          <p className="truncate text-[11px] text-zinc-500">
-            <span className="mr-1.5 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent-400 align-middle" />
-            Writing: {view.progress.label} · {(view.progress.chars / 1000).toFixed(1)}k characters
-          </p>
-        ) : null}
+        {running ? <NowLine view={view} /> : null}
       </div>
 
       <div className="shrink-0 space-y-2 px-5 pt-3 empty:hidden">
@@ -204,7 +201,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
           {/* Keyed by tab, so each tab opens at its top rather than at the last one's scroll. */}
           <div key={tab} className="min-h-0 flex-1 overflow-y-auto p-4">
             {tab === 'overview' ? (
-              <OverviewTab view={view} />
+              <OverviewTab view={view} running={running} />
             ) : tab === 'questions' ? (
               waitingAt === 'exchanges' ? (
                 <ConfirmQuestions transcript={run.transcript} exchanges={exchanges} send={send} />
@@ -217,6 +214,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
                   onSelect={setSelected}
                   canEdit={working}
                   grading={grading}
+                  running={running}
                   send={send}
                 />
               )
@@ -247,7 +245,17 @@ function Count({ n }: { n: number }) {
   return <span className="rounded-full bg-white/[0.08] px-1.5 text-[10px] text-zinc-400">{n}</span>
 }
 
-function OverviewTab({ view }: { view: CoachView }) {
+/** What the coach is doing right now, under the steps: the reply being written, else the
+ * run's latest log line ("Grading your 4 answers."). */
+function NowLine({ view }: { view: CoachView }) {
+  const latest = useMemo(() => [...view.activity].reverse().find((item) => item.kind === 'log')?.text, [view.activity])
+  const label = view.progress
+    ? `Writing: ${view.progress.label} · ${(view.progress.chars / 1000).toFixed(1)}k characters`
+    : (latest ?? 'Working…')
+  return <Spinner size="sm" label={label} className="text-[11px] text-zinc-400" />
+}
+
+function OverviewTab({ view, running }: { view: CoachView; running: boolean }) {
   const { run } = view
   const overview = run.state.overview
   const summary = run.state.summary
@@ -257,7 +265,11 @@ function OverviewTab({ view }: { view: CoachView }) {
   const mean = (values: number[]) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null)
 
   if (!overview) {
-    return <p className="text-sm text-zinc-500">{view.active ? 'The coach is reading the interview…' : 'No overview yet.'}</p>
+    return running ? (
+      <Spinner label="The coach is reading the interview…" />
+    ) : (
+      <p className="text-sm text-zinc-500">{view.active ? 'The coach is reading the interview.' : 'No overview yet.'}</p>
+    )
   }
   return (
     <div className="space-y-3">
