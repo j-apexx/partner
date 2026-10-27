@@ -151,7 +151,8 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
         {error ? <Banner kind="warning">{error}</Banner> : null}
         {status === 'failed' && run.error ? (
           <Banner kind="error">
-            The run stopped: {run.error}. Resume it to try the failed steps again; finished work is kept.
+            The run stopped: {run.error.replace(/\.+$/, '')}.
+            {/resume/i.test(run.error) ? null : ' Resume it to try the failed steps again; finished work is kept.'}
           </Banner>
         ) : null}
         {status === 'interrupted' ? (

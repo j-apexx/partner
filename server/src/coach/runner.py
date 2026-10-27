@@ -74,7 +74,26 @@ PROGRESS_EVERY = 600
 #: Seconds to wait before each retry of a replay the provider failed (a rate limit, a timeout,
 #: an outage). The coach is a background job: waiting a minute beats grading an answer that
 #: never came, and an answer that never came says nothing about the prompts.
-REPLAY_RETRY_WAITS: tuple[float, ...] = (15.0, 45.0)
+REPLAY_RETRY_WAITS: tuple[float, ...] = (15.0, 45.0, 60.0, 60.0, 60.0, 120.0, 120.0)
+#: Seconds to wait before each retry of a coach step whose model call failed. Rate limits on
+#: free-tier keys lift within a minute, so a run waits them out rather than stopping for a
+#: resume. For the failures in `KEEP_TRYING` the last wait repeats for as long as it takes;
+#: anything else a wait might fix (a reply that was not valid JSON) gets these tries only.
+#: A quota spent for the day on every key, or a bad setting, stops the run at once.
+STEP_RETRY_WAITS: tuple[float, ...] = (60.0, 60.0, 60.0, 60.0, 60.0, 120.0)
+#: Provider failures that always lift by themselves: the run never stops over them.
+KEEP_TRYING = frozenset(
+    {
+        "answer_rate_limited",
+        "answer_quota",
+        "answer_timeout",
+        "answer_stalled",
+        "answer_upstream",
+        "answer_unavailable",
+        "answer_failed",
+        "timeout",
+    }
+)
 #: Replay failures that are the provider's, not the prompt set's.
 PROVIDER_FAULTS = frozenset(
     {
@@ -88,6 +107,24 @@ PROVIDER_FAULTS = frozenset(
         "answer_auth",
     }
 )
+
+
+def _retry_wait(
+    code: str,
+    retryable: bool,
+    tries: int,
+    waits: tuple[float, ...],
+    *,
+    forever: bool | None = None,
+) -> float | None:
+    """Seconds to wait before try number ``tries + 1``, or ``None`` to give up."""
+    if not retryable:
+        return None
+    if tries < len(waits):
+        return waits[tries]
+    if forever if forever is not None else code in KEEP_TRYING:
+        return waits[-1] if waits else 60.0
+    return None
 
 
 def _has_failed_judgments(round_: dict) -> bool:
@@ -977,16 +1014,34 @@ class Runner:
                 last = received
                 await self.emit("progress", {"label": label, "chars": received}, persist=False)
 
-        try:
-            return await self.model.json(
-                schema, system=system, user=user, label=label, on_text=progress if stream else None
-            )
-        finally:
-            await self.emit("usage", {"usage": self.model.usage.to_json()}, persist=False)
-            # A switch to the fallback model and back, said where the user reads the run.
-            notices = getattr(self.model, "notices", None)
-            while notices:
-                await self.log(notices.pop(0))
+        tries = 0
+        while True:
+            wait: float | None = None
+            try:
+                return await self.model.json(
+                    schema,
+                    system=system,
+                    user=user,
+                    label=label,
+                    on_text=progress if stream else None,
+                )
+            except CoachModelError as exc:
+                wait = _retry_wait(exc.code, exc.retryable, tries, STEP_RETRY_WAITS)
+                if wait is None:
+                    raise
+                tries += 1
+                await self.log(
+                    f"The coach model failed on {label} ({exc}); retrying in {wait:.0f}s."
+                )
+            finally:
+                await self.emit("usage", {"usage": self.model.usage.to_json()}, persist=False)
+                # A switch to the fallback model and back, said where the user reads the run.
+                notices = getattr(self.model, "notices", None)
+                while notices:
+                    await self.log(notices.pop(0))
+            await asyncio.sleep(wait)
+            await self._pause_point()
+            received = last = 0
 
     async def _replay(
         self,
@@ -1004,7 +1059,8 @@ class Runner:
         async def on_delta(stage: str, text: str) -> None:
             await self.emit("replay_delta", {**where, "stage": stage, "text": text}, persist=False)
 
-        for wait in (*REPLAY_RETRY_WAITS, None):
+        tries = 0
+        while True:
             replay = await replay_ask(
                 self.registry.llm,
                 self.registry.settings,
@@ -1018,6 +1074,12 @@ class Runner:
             cut_short = not replay.primary.strip() and not replay.quick_only
             if not (cut_short and replay.error_code in PROVIDER_FAULTS):
                 break
+            # A spent quota or a refused key keeps to the listed tries: the session's own
+            # failover is already behind this replay, so it may not lift today.
+            code = replay.error_code or ""
+            forever = code in KEEP_TRYING and code != "answer_quota"
+            wait = _retry_wait(code, True, tries, REPLAY_RETRY_WAITS, forever=forever)
+            tries += 1
             if wait is None:
                 # Left undone rather than stored: an empty answer would be graded, or lose a
                 # comparison, for the provider's failure. A resume tries it again.

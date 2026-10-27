@@ -79,18 +79,17 @@ class PromptAwareEngine(FakeAnswerEngine):
 class FlakyEngine(PromptAwareEngine):
     """Rate-limits the first ``fails`` answers to the ledger question, as a busy provider does."""
 
-    def __init__(self, fails: int) -> None:
+    def __init__(self, fails: int, code: str = "answer_rate_limited") -> None:
         super().__init__()
         self.fails = fails
+        self.code = code
 
     def stream(self, *, system_prompt, transcript, **kwargs):
         if "scale the ledger" in transcript and "outbox" not in transcript and self.fails > 0:
             self.fails -= 1
 
             async def limited():
-                raise AnswerError(
-                    "answer_rate_limited", "the provider rate limited the request", status=429
-                )
+                raise AnswerError(self.code, "the provider rate limited the request", status=429)
                 yield ""
 
             return limited()
@@ -385,7 +384,11 @@ class QuotaOnJudgments(ScriptedModel):
             self.judged += 1
             if self.out_of_quota and self.judged >= 3:
                 self.calls.append("PairJudgment!")
-                raise CoachModelError("answer_quota", "gemini says this key has used up its quota")
+                raise CoachModelError(
+                    "answer_quota",
+                    "gemini says this key has used up its daily quota",
+                    retryable=False,
+                )
         return await super().json(schema, system=system, user=user, label=label, on_text=on_text)
 
 
@@ -409,6 +412,42 @@ def test_a_failed_comparison_stops_the_run_and_a_resume_finishes_it():
         round_ = run["state"]["rounds"][0]
         assert round_["gate"]["passed"]
         assert all(len(v) == 2 for v in round_["judgments"].values())
+        command(client, headers, run_id, type="cancel")
+
+
+class DropsJudgments(ScriptedModel):
+    """Fails the first few comparisons the way a dropped connection or a per-minute limit does."""
+
+    def __init__(self, fails: int, code: str = "answer_rate_limited") -> None:
+        super().__init__()
+        self.fails = fails
+        self.code = code
+
+    async def json(self, schema, *, system, user, label, on_text=None):
+        if schema is PairJudgment and self.fails > 0:
+            self.fails -= 1
+            raise CoachModelError(
+                "answer_upstream",
+                "gemini returned 503 (This model is currently experiencing high demand.)",
+            )
+        return await super().json(schema, system=system, user=user, label=label, on_text=on_text)
+
+
+def test_a_step_that_fails_for_a_minute_is_waited_out_not_stopped(monkeypatch):
+    monkeypatch.setattr("coach.runner.STEP_RETRY_WAITS", (0.0,))
+    model = DropsJudgments(fails=5)
+    client, control, prompt_set, _ = make(model=model)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
+        assert run["status"] == "waiting" and not run.get("error")
+        got = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        retried = [e for e in got if e["kind"] == "log"]
+        assert any("retrying in" in e["payload"]["text"] for e in retried)
+        assert model.fails == 0
+        round_ = run["state"]["rounds"][0]
+        assert round_["gate"]["passed"]
         command(client, headers, run_id, type="cancel")
 
 
@@ -536,32 +575,43 @@ def test_an_interrupted_run_resumes_without_redoing_finished_work():
         assert model.calls.count("Exchanges") == 1
 
 
-@pytest.mark.parametrize("fails", [1, 99])
-def test_a_replay_the_provider_failed_is_retried_and_never_graded(monkeypatch, fails):
+@pytest.mark.parametrize("fails", [1, 12])
+def test_a_rate_limited_replay_is_waited_out_and_never_graded_empty(monkeypatch, fails):
+    # Past the listed waits too: a rate limit always lifts, so the run never stops over one.
     monkeypatch.setattr("coach.runner.REPLAY_RETRY_WAITS", (0.0,))
     engine = FlakyEngine(fails)
     client, control, prompt_set, model = make(engine=engine)
     with client:
         headers = login(client)
         run_id = start(client, headers, prompt_set, auto_run=True)["id"]
-        if fails == 1:
-            run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "approve"))
-            ledger = run["state"]["exchanges"][1]  # "How did you scale the ledger?"
-            # Retried once and answered: stored and graded like the others.
-            assert engine.fails == 0
-            assert ledger["replays"]["baseline"][0]["primary"]
-            assert "session" in ledger
-        else:
-            # Never answered: the run stops for a resume rather than grading the rest without
-            # it, and what did get answered is kept.
-            run = wait_for(client, headers, run_id, finished)
-            assert (run["status"], run["phase"]) == ("failed", "replay")
-            assert "1 of 3 steps" in run["error"] and "Resume" in run["error"]
-            ledger = run["state"]["exchanges"][1]
-            assert not ledger.get("replays", {}).get("baseline")
-            others = [e for e in run["state"]["exchanges"] if e is not ledger]
-            assert all(e["replays"]["baseline"] for e in others)
-            assert not any("session" in e for e in run["state"]["exchanges"])
+        run = wait_for(
+            client, headers, run_id, lambda r: r["phase"] in ("improve", "approve") or finished(r)
+        )
+        assert run["status"] != "failed"
+        ledger = run["state"]["exchanges"][1]  # "How did you scale the ledger?"
+        assert engine.fails == 0
+        assert ledger["replays"]["baseline"][0]["primary"]
+        assert "session" in ledger
+        client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
+
+
+def test_a_replay_out_of_quota_stops_for_a_resume_and_is_never_graded(monkeypatch):
+    monkeypatch.setattr("coach.runner.REPLAY_RETRY_WAITS", (0.0,))
+    engine = FlakyEngine(99, code="answer_quota")
+    client, control, prompt_set, model = make(engine=engine)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        # Never answered: the run stops for a resume rather than grading the rest without
+        # it, and what did get answered is kept.
+        run = wait_for(client, headers, run_id, finished)
+        assert (run["status"], run["phase"]) == ("failed", "replay")
+        assert "1 of 3 steps" in run["error"] and "Resume" in run["error"]
+        ledger = run["state"]["exchanges"][1]
+        assert not ledger.get("replays", {}).get("baseline")
+        others = [e for e in run["state"]["exchanges"] if e is not ledger]
+        assert all(e["replays"]["baseline"] for e in others)
+        assert not any("session" in e for e in run["state"]["exchanges"])
         client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
 
 

@@ -441,3 +441,70 @@ def test_the_fallback_can_be_turned_off():
         )
     )
     assert model is not None and model.fallback is None
+
+
+async def test_a_dropped_connection_is_waited_out_rather_than_failing_the_call(no_sleep):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= 3:
+            raise httpx.ReadError("")
+        return httpx.Response(200, content=sse('{"winner": "A", "score": 6}'))
+
+    model = model_with(handler, keys=("k1",))
+    reply = await model.json(Verdict, system="s", user="u", label="t")
+    assert reply.winner == "A"
+    assert no_sleep and model.usage.failures == 0
+
+
+async def test_an_empty_transport_error_still_names_what_failed(no_sleep):
+    def handler(request):
+        raise httpx.ReadError("")
+
+    model = model_with(handler, keys=("k1",))
+    with pytest.raises(CoachModelError) as caught:
+        await model.json(Verdict, system="s", user="u", label="t")
+    assert caught.value.code == "answer_upstream" and caught.value.retryable
+    assert str(caught.value).endswith("ReadError")
+
+
+async def test_a_day_spent_on_every_key_is_not_worth_retrying(no_sleep):
+    model = model_with(lambda request: gemini_429("Day"), keys=("k1", "k2"))
+    with pytest.raises(CoachModelError) as caught:
+        await model.json(Verdict, system="s", user="u", label="t")
+    assert caught.value.code == "answer_quota" and not caught.value.retryable
+
+
+HIGH_DEMAND = {
+    "error": {
+        "code": 503,
+        "message": "This model is currently experiencing high demand. Spikes in demand are "
+        "usually temporary. Please try again later.",
+        "status": "UNAVAILABLE",
+    }
+}
+
+
+async def test_a_503_for_high_demand_is_waited_out(no_sleep):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= 6:
+            return httpx.Response(503, json=HIGH_DEMAND)
+        return httpx.Response(200, content=sse('{"winner": "A", "score": 6}'))
+
+    model = model_with(handler, keys=("k1",))
+    reply = await model.json(Verdict, system="s", user="u", label="t")
+    assert reply.winner == "A" and no_sleep
+
+
+async def test_a_503_that_outlasts_the_waits_is_still_one_the_run_keeps_trying(no_sleep):
+    from coach.runner import KEEP_TRYING
+
+    model = model_with(lambda request: httpx.Response(503, json=HIGH_DEMAND), keys=("k1",))
+    with pytest.raises(CoachModelError) as caught:
+        await model.json(Verdict, system="s", user="u", label="t")
+    assert "503" in str(caught.value) and caught.value.retryable
+    assert caught.value.code in KEEP_TRYING

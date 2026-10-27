@@ -12,6 +12,9 @@ import { initialView, reduce, ready, type CoachView } from '@shared/coach'
 import type { CoachCommand } from '@shared/protocol'
 import type { CoachRun } from '@shared/types'
 
+/** Statuses the server may still report for a run it has just restarted. */
+const STOPPED: ReadonlySet<string> = new Set(['failed', 'interrupted'])
+
 import { messageOf } from '../ui'
 import { CoachSocket } from './socket'
 
@@ -77,11 +80,22 @@ export function useCoachRun(runId: string): CoachRunHandle {
   )
 
   const resume = useCallback(async () => {
+    // Clear the stop at once: the server answers with the status it had stored ("failed"),
+    // and the restarted run's own status event can take a while to arrive.
+    let before: CoachRun | null = null
+    setView((current) => {
+      if (!current) return current
+      before = current.run
+      return ready({ ...current, run: { ...current.run, status: 'running', error: null } }, true)
+    })
     try {
       const run: CoachRun = await window.ms.coach.resume(runId)
-      setView((current) => (current ? ready({ ...current, run: { ...current.run, status: run.status } }, true) : current))
+      const status = STOPPED.has(run.status) ? 'running' : run.status
+      setView((current) => (current ? ready({ ...current, run: { ...current.run, status, error: null } }, true) : current))
       return null
     } catch (cause) {
+      const restore = before
+      if (restore) setView((current) => (current ? ready({ ...current, run: restore }, false) : current))
       return messageOf(cause) || 'The server could not be reached.'
     }
   }, [runId])

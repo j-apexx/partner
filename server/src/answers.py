@@ -871,7 +871,9 @@ class OpenAICompatibleAnswerEngine:
             return AnswerError("answer_stalled", f"{self._provider} stopped sending mid-answer")
         if isinstance(exc, httpx.ConnectTimeout | httpx.ConnectError):
             return AnswerError("answer_timeout", f"could not reach {self._provider}")
-        return AnswerError("answer_upstream", f"{self._provider} request failed: {exc}")
+        # Some transport errors (a dropped connection, a pool timeout) carry no message at all.
+        why = str(exc) or type(exc).__name__
+        return AnswerError("answer_upstream", f"{self._provider} request failed: {why}")
 
     def _error(self, response: httpx.Response) -> AnswerError:
         status = response.status_code

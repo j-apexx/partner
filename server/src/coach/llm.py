@@ -42,16 +42,30 @@ RATE_LIMIT_MAX_WAIT_S = 90.0
 #: keys, the last one tried may be out for the day while another is only out for the minute.
 _WAITABLE = frozenset({"answer_rate_limited", "answer_quota"})
 
+#: Failures of the request rather than the key -- a dropped connection, a stall, a 5xx -- which
+#: a short wait and another try usually fix.
+_TRANSIENT = frozenset(
+    {"answer_upstream", "answer_stalled", "answer_timeout", "answer_unavailable"}
+)
+
+#: Failures no wait will fix: the request or the configuration is wrong.
+PERMANENT = frozenset({"answer_auth", "answer_bad_request", "answer_region", "answer_too_large"})
+
 #: Called with each piece of a reply as it streams, for the live view.
 OnText = Callable[[str], Awaitable[None] | None]
 
 
 class CoachModelError(RuntimeError):
-    """A coach call that could not be completed. ``code`` is stable, the message is not."""
+    """A coach call that could not be completed. ``code`` is stable, the message is not.
 
-    def __init__(self, code: str, message: str) -> None:
+    ``retryable`` says whether trying again in a minute or two can help: false for a
+    misconfiguration, and for a quota that is out for the day on every key.
+    """
+
+    def __init__(self, code: str, message: str, *, retryable: bool | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = code not in PERMANENT if retryable is None else retryable
 
 
 @dataclass(slots=True)
@@ -280,15 +294,35 @@ class CoachLlm:
                         continue
                     if engine is self.fallback and self.pool is not None:
                         self.usage.failures += 1
-                        raise CoachModelError(exc.code, self._both_out()) from exc
+                        raise CoachModelError(exc.code, self._both_out(), retryable=False) from exc
+                    self.usage.failures += 1
+                    raise CoachModelError(
+                        exc.code, str(exc), retryable=not self._spent(engine)
+                    ) from exc
                 if engine is self.fallback and not self._fallback_open():
                     # The share ran out between choosing the fallback and asking it (another
                     # call took the last of it), which the engine reports as "no key".
                     self.usage.failures += 1
-                    raise CoachModelError("answer_quota", self._both_out()) from exc
+                    raise CoachModelError(
+                        "answer_quota", self._both_out(), retryable=False
+                    ) from exc
+                if exc.code in _TRANSIENT and waits:
+                    wait = self._wait(engine, exc, waits.pop(0))
+                    logger.info(
+                        "%s failed the coach (%s); retrying in %.0fs", engine.description, exc, wait
+                    )
+                    await asyncio.sleep(wait)
+                    continue
                 self.usage.failures += 1
                 raise CoachModelError(exc.code, str(exc)) from exc
             except TimeoutError as exc:
+                if waits:
+                    wait = waits.pop(0)
+                    logger.info(
+                        "%s timed out on the coach; retrying in %.0fs", engine.description, wait
+                    )
+                    await asyncio.sleep(wait)
+                    continue
                 self.usage.failures += 1
                 raise CoachModelError(
                     "timeout", f"the coach model took longer than {self.timeout_s:.0f}s"
@@ -313,7 +347,7 @@ class CoachLlm:
         if self.fallback is None or self.pool is None or not self.pool.spent(self.engine.model):
             return self.engine
         if not self._fallback_open():
-            raise CoachModelError("answer_quota", self._both_out())
+            raise CoachModelError("answer_quota", self._both_out(), retryable=False)
         if not self._on_fallback:
             self._on_fallback = True
             self.notices.append(self._switch_notice())
