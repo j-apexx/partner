@@ -271,6 +271,14 @@ class LlmSettings(BaseModel):
     #: alongside it. Counted from when the answer's request goes out (after any screen
     #: reading). Whichever of the two speaks first is shown, and the other is cancelled.
     answer_fallback_after_s: float = Field(default=6.0, ge=0.5)
+    #: The most the fallback's request may be, system prompt included, in characters; the
+    #: transcript is trimmed (oldest turns first) to fit. 0 means the answer proper's size.
+    #: The default fallback, Groq's gpt-oss-120b, refuses outright any request over its
+    #: free tier's 8,000 tokens a minute -- and a profile, contract and brief alone can be
+    #: 25,000 characters. 30,000 characters is about 6,500 tokens of English, leaving the
+    #: answer room. When a provider still refuses one as too large and says by how much, the
+    #: session trims to fit, retries once, and keeps to that size from then on.
+    answer_fallback_max_request_chars: int = Field(default=30000, ge=0)
 
     # The pre-answer ("quick") stage. The candidate has to start speaking within about two
     # seconds of the question and a good answer takes about five, so each ask fires a second,

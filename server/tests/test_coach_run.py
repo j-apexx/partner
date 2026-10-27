@@ -206,6 +206,7 @@ def make(
     *,
     model: ScriptedModel | None = None,
     engine: PromptAwareEngine | None = None,
+    fallback_engine: FakeAnswerEngine | None = None,
     **llm,
 ):
     control = FakeControlStore()
@@ -218,6 +219,7 @@ def make(
         transcriber=FakeTranscriber(),
         persistence=FakePersistence(control=control),
         answer_engine=engine or PromptAwareEngine(),
+        fallback_answer_engine=fallback_engine,
         quick_answer_engine=FakeAnswerEngine([f"{VERDICT_MORE}\nSure."]),
     )
     scripted = model or ScriptedModel()
@@ -407,6 +409,52 @@ def test_a_failed_comparison_stops_the_run_and_a_resume_finishes_it():
         round_ = run["state"]["rounds"][0]
         assert round_["gate"]["passed"]
         assert all(len(v) == 2 for v in round_["judgments"].values())
+        command(client, headers, run_id, type="cancel")
+
+
+def test_an_answer_that_came_is_not_a_failed_replay_whatever_the_fallback_said(monkeypatch):
+    """The answer proper was slow, the fallback was refused (Groq: request too large for its
+    per-minute token limit), and the answer proper then arrived. That replay answered."""
+    import coach.runner as runner_module
+
+    real = runner_module.replay_ask
+
+    async def with_a_refused_fallback(*args, **kwargs):
+        replay = await real(*args, **kwargs)
+        replay.error = "groq returned 413 (Request too large for model `openai/gpt-oss-120b`)"
+        replay.error_code = "answer_upstream"
+        return replay
+
+    monkeypatch.setattr(runner_module, "replay_ask", with_a_refused_fallback)
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
+        assert run["status"] == "waiting", run["error"]
+        assert run["state"]["rounds"][0]["gate"]["passed"]
+        command(client, headers, run_id, type="cancel")
+
+
+def test_replays_wait_for_a_slow_answer_rather_than_use_the_fallback():
+    """A replay grades the answer proper under the prompts being tested; the fallback (Groq
+    by default) is a different model, and on Groq's free tier refuses a long ask anyway."""
+    fallback = FakeAnswerEngine(["From the fallback."])
+    client, control, prompt_set, model = make(
+        engine=PromptAwareEngine(first_delay=0.8),
+        fallback_engine=fallback,
+        answer_fallback_after_s=0.5,
+    )
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(
+            client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"), timeout=30
+        )
+        assert run["status"] == "waiting", run["error"]
+        assert fallback.calls == []
+        replays = run["state"]["rounds"][0]["replays"]
+        assert all(r["primary"] and not r["error"] for v in replays.values() for r in v)
         command(client, headers, run_id, type="cancel")
 
 

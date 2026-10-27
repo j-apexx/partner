@@ -505,7 +505,10 @@ class Runner:
         if any(len(judgments.get(item["key"], [])) < SAMPLES for item in items):
             # `_each` stops the run when a step fails, so this is a guard, not a path.
             raise RunError("some comparisons were not finished; resume the run to finish them")
-        failures = sum(1 for k in replays for r in replays[k] if r.get("error"))
+        # Failed means no answer came. A replay can carry an error and still have answered:
+        # the answer proper was slow, the fallback started alongside it and was refused, and
+        # the answer proper then arrived and was the one shown.
+        failures = sum(1 for k in replays for r in replays[k] if not _spoken(r))
         total = sum(len(v) for v in replays.values()) or 1
         if failures / total > 0.5:
             raise RunError(

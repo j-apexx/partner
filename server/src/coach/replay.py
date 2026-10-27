@@ -2,9 +2,10 @@
 
 The coach does not re-implement answering. It builds a real :class:`session.Session` -- no
 socket, no audio -- and presses the ask key on it, so a replay goes through the same prompt
-assembly, the same pre-answer and answer stages, the same verdict short-circuit, fallback,
-models and key rotation as a candidate's ask in a live interview. That is the point of the
-feature: a prompt set graded here is graded on the pipeline it will actually run on.
+assembly, the same pre-answer and answer stages, the same verdict short-circuit, models and
+key rotation as a candidate's ask in a live interview. That is the point of the feature: a
+prompt set graded here is graded on the pipeline it will actually run on. The one part left
+out is the fallback answer, which races a slow answer with another model: see `replay_ask`.
 
 What comes back is read off the ask's own record (``Session`` hands every finished ask to its
 recorder): the pre-answer's text and verdict, the answer's text, which models answered and how
@@ -123,6 +124,11 @@ async def replay_ask(
         llm=llm,
         recorder=recorder,
         contracts=contracts,
+        # No fallback answer. A replay is judged on what the answer proper says under the
+        # prompts being tested, and no candidate is waiting on it, so a slow answer is simply
+        # waited for. The fallback (Groq's gpt-oss-120b by default) would answer instead, from a
+        # different model -- or, on Groq's free tier, refuse any ask over 8,000 tokens a minute.
+        answer_fallback=False,
     )
     run = llm.current()
     # A live ask is sent the last `ask_context_chars` of the conversation, whole turns at a

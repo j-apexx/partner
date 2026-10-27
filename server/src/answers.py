@@ -68,6 +68,23 @@ def _is_region(detail: str) -> bool:
     return any(marker in lowered for marker in _REGION_MARKERS)
 
 
+_TOO_LARGE = re.compile(r"Limit\s+(\d+),\s*Requested\s+(\d+)", re.IGNORECASE)
+
+
+def too_large_numbers(message: str) -> tuple[int, int] | None:
+    """``(limit, requested)`` tokens from a "request too large" refusal, when it says.
+
+    Groq's reads "Request too large for model ... on tokens per minute (TPM): Limit 8000,
+    Requested 8696": a request bigger than a whole minute's allowance, which no wait and no
+    other key on the same tier will ever accept. The numbers say how much smaller to make it.
+    """
+    match = _TOO_LARGE.search(message)
+    if match is None:
+        return None
+    limit, requested = int(match.group(1)), int(match.group(2))
+    return (limit, requested) if 0 < limit < requested else None
+
+
 def _json_or_none(response: httpx.Response) -> Any:
     try:
         return response.json()
@@ -912,6 +929,14 @@ class OpenAICompatibleAnswerEngine:
                 "answer_region",
                 f"{self._provider} does not serve this server's location ({detail}); "
                 f"no key or model will work from here, so set {setting} to another provider",
+                status=status,
+            )
+        if status == 413:
+            # Not a 5xx: re-sending the same request gets the same refusal, so it must not be
+            # retried; the caller can only send less (see `too_large_numbers`).
+            return AnswerError(
+                "answer_too_large",
+                f"{self._provider} says the request is too large for {self._model} ({detail})",
                 status=status,
             )
         if status in (400, 404):

@@ -380,6 +380,7 @@ async def test_stops_at_finish_reason_without_done():
         (429, "answer_rate_limited"),
         (400, "answer_bad_request"),
         (404, "answer_bad_request"),
+        (413, "answer_too_large"),
         (503, "answer_upstream"),
     ],
 )

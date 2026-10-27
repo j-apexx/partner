@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
 from conftest import FakeAnswerEngine, FakePersistence, speech
 from test_stream import ask, drain_answer, hello, make_client, next_of, send_audio
 
-from answers import AnswerError, build_fallback_answer_engine
+import session as session_module
+from answers import AnswerError, build_fallback_answer_engine, too_large_numbers, user_turn
 from config import LlmSettings
 from meeting_protocol import SOURCE_MIC
 
@@ -13,7 +15,7 @@ from meeting_protocol import SOURCE_MIC
 AFTER_S = 0.5
 
 
-def run_ask(primary, fallback, **overrides):
+def run_ask(primary, fallback, *, transcript=None, **overrides):
     """One ask through a session with both engines; returns (text, reason, stages, frames)."""
     persistence = FakePersistence(turns=[])
     frames: list[dict] = []
@@ -26,7 +28,10 @@ def run_ask(primary, fallback, **overrides):
     ) as client:
         with client.websocket_connect("/v1/stream") as ws:
             hello(ws)
-            ask(ws)
+            if transcript is None:
+                ask(ws)
+            else:
+                ask(ws, transcript=transcript)
             text, reason = "", None
             for _ in range(200):
                 message = ws.receive_json()
@@ -307,3 +312,115 @@ def test_the_defaults_are_flash_lite_with_a_120b_fallback():
     assert defaults.answer_reasoning_effort == "low"
     assert defaults.answer_fallback_provider_config()[2] == "openai/gpt-oss-120b"
     assert defaults.answer_fallback_reasoning_effort == "low"
+
+
+# ------------------------------------------------------------------ the fallback's size
+
+
+#: About 10,000 characters of interview, the newest turn last.
+LONG = "\n".join(f"They: question {i} " + "x" * 80 for i in range(100))
+
+
+@pytest.fixture(autouse=True)
+def _no_learned_sizes(monkeypatch):
+    monkeypatch.setattr(session_module, "_FALLBACK_FITS", {})
+
+
+def request_chars(engine, call: int = 0) -> int:
+    system, transcript = engine.calls[call]
+    return len(system) + len(user_turn(transcript, None, None, None))
+
+
+def test_the_fallback_is_sent_a_transcript_trimmed_to_its_own_size():
+    """Groq's free tier refuses any request over a minute's tokens; the answer's is not."""
+    # How big the request is with no trimming, from a first ask.
+    probe = FakeAnswerEngine(["x"])
+    run_ask(probe, None, transcript=LONG)
+    system = len(probe.calls[0][0])
+    budget = system + 3000
+
+    primary = FakeAnswerEngine(["Too late."], first_delay=5.0)
+    fallback = FakeAnswerEngine(["From the fallback."])
+    text, _, stages, _ = run_ask(
+        primary, fallback, transcript=LONG, answer_fallback_max_request_chars=budget
+    )
+    assert text == "From the fallback."
+    sent = fallback.calls[0][1]
+    assert len(sent) < len(primary.calls[0][1]) == len(probe.calls[0][1])
+    assert budget - 400 < request_chars(fallback) <= budget
+    # The newest turns are the ones kept.
+    assert sent.rstrip().endswith(LONG.rstrip()[-40:])
+
+
+def SYSTEM_PROBE() -> str:  # noqa: N802
+    """The system prompt an ask is sent under these tests' settings."""
+    probe = FakeAnswerEngine(["x"])
+    run_ask(probe, None, transcript=LONG)
+    return probe.calls[0][0]
+
+
+class RefusesLarge(FakeAnswerEngine):
+    """Refuses any request over ``limit`` characters the way Groq does, in tokens (1 per 4)."""
+
+    def __init__(self, limit_chars: int) -> None:
+        super().__init__(["From the fallback."], description="groq:gpt-oss-120b")
+        self.limit_chars = limit_chars
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        size = len(system_prompt) + len(user_turn(transcript, None, None, None))
+        if size > self.limit_chars:
+            self.calls.append((system_prompt, transcript))
+            message = (
+                "groq says the request is too large for openai/gpt-oss-120b (Request too large "
+                "for model `openai/gpt-oss-120b` on tokens per minute (TPM): "
+                f"Limit {self.limit_chars // 4}, Requested {size // 4}, please reduce)"
+            )
+
+            async def refused():
+                raise AnswerError("answer_too_large", message, status=413)
+                yield ""
+
+            return refused()
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+def test_a_fallback_refused_as_too_large_is_fitted_and_tried_once_more():
+    primary = FakeAnswerEngine(["Too late."], first_delay=5.0)
+    fallback = RefusesLarge(limit_chars=len(SYSTEM_PROBE()) + 8000)
+    text, reason, stages, _ = run_ask(
+        primary, fallback, transcript=LONG, answer_fallback_max_request_chars=0
+    )
+    assert (text, reason) == ("From the fallback.", "stop")
+    assert len(fallback.calls) == 2
+    assert request_chars(fallback, 1) <= fallback.limit_chars
+    assert stages["fallback"].shown and stages["fallback"].error_code is None
+    # Remembered: the next ask is sent the size that fits, first time.
+    learned = session_module._FALLBACK_FITS["groq:gpt-oss-120b"]
+    assert learned <= fallback.limit_chars
+
+    fallback.calls.clear()
+    run_ask(primary, fallback, transcript=LONG, answer_fallback_max_request_chars=0)
+    assert len(fallback.calls) == 1
+
+
+def test_a_refusal_that_cannot_be_fitted_is_reported_not_looped():
+    primary = FakeAnswerEngine(["Too late."], first_delay=5.0)
+    # Smaller than the system prompt and the question on their own.
+    fallback = RefusesLarge(limit_chars=20)
+    text, _, stages, _ = run_ask(
+        primary, fallback, transcript=LONG, answer_fallback_max_request_chars=0
+    )
+    assert len(fallback.calls) == 1
+    assert stages["fallback"].error_code == "answer_too_large"
+    # The answer proper, slow as it was, is still the answer.
+    assert text == "Too late."
+
+
+def test_the_numbers_are_read_off_groqs_refusal():
+    message = (
+        "groq returned 413 (Request too large for model `openai/gpt-oss-120b` in organization "
+        "`org_x` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested "
+        "8696, please reduce your m)"
+    )
+    assert too_large_numbers(message) == (8000, 8696)
+    assert too_large_numbers("groq returned 413 (no numbers)") is None

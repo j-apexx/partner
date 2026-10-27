@@ -67,6 +67,8 @@ from answers import (
     screen_scale,
     screen_text,
     take_quick_verdict,
+    too_large_numbers,
+    user_turn,
 )
 from audio_health import SLOW_RATIO, AudioClock
 from captions import CaptionEngine, CaptionStream
@@ -251,13 +253,80 @@ class PromptContracts:
     quick: str
 
 
-def _answer_route(run: LlmRuntime, *, from_screen: bool) -> _AnswerRoute:
+#: The fallback's request size a provider has accepted, learned from its "too large" refusals:
+#: engine description -> characters. Module-wide because the engine outlives any one session,
+#: and a refusal one session ran into is one the next should not.
+_FALLBACK_FITS: dict[str, int] = {}
+
+#: Share of a refusal's stated limit to aim for: the refusal counts tokens and this counts
+#: characters, so the conversion is an estimate, and the answer needs room within the minute.
+_FIT_MARGIN = 0.8
+
+
+def _request_chars(prompt: str, transcript: str, question, screen, note) -> int:
+    return len(prompt) + len(user_turn(transcript, question, screen, note))
+
+
+def _trim_to(prompt: str, transcript: str, max_chars: int, question, screen, note) -> str | None:
+    """``transcript`` trimmed so the whole request is at most ``max_chars``, or ``None`` when
+    even an empty one would not fit."""
+    room = max_chars - _request_chars(prompt, "", question, screen, note)
+    if room <= 0:
+        return None
+    # `recent_transcript` keeps whole turns, newest first; a limit of 0 would mean "all".
+    return recent_transcript(transcript, max_chars=room)
+
+
+def _fallback_transcript(
+    engine: AnswerEngine, settings, prompt: str, transcript: str, question, screen, note
+) -> str:
+    """The transcript the fallback is sent: trimmed to its request budget, when it has one."""
+    budgets = [b for b in (settings.answer_fallback_max_request_chars,) if b > 0]
+    if (learned := _FALLBACK_FITS.get(engine.description)) is not None:
+        budgets.append(learned)
+    if not budgets:
+        return transcript
+    trimmed = _trim_to(prompt, transcript, min(budgets), question, screen, note)
+    # Nothing left after the system prompt: send the last turn or so anyway, and let the
+    # provider say whether it fits.
+    return trimmed if trimmed is not None else recent_transcript(transcript, max_chars=2000)
+
+
+def _refit(
+    engine: AnswerEngine, exc: BaseException, prompt: str, transcript: str, question, screen, note
+) -> str | None:
+    """After a "too large" refusal that says by how much: a transcript that should fit, and
+    that size remembered for the next ask. ``None`` when there is nothing to trim to."""
+    if not isinstance(exc, AnswerError) or exc.code != "answer_too_large":
+        return None
+    numbers = too_large_numbers(str(exc))
+    if numbers is None:
+        return None
+    limit, requested = numbers
+    sent = _request_chars(prompt, transcript, question, screen, note)
+    fits = int(sent * limit / requested * _FIT_MARGIN)
+    _FALLBACK_FITS[engine.description] = min(fits, _FALLBACK_FITS.get(engine.description, fits))
+    logger.info(
+        "%s refused %d tokens (limit %d); fallback requests kept to %d characters",
+        engine.description,
+        requested,
+        limit,
+        _FALLBACK_FITS[engine.description],
+    )
+    trimmed = _trim_to(prompt, transcript, fits, question, screen, note)
+    return trimmed if trimmed is not None and len(trimmed) < len(transcript) else None
+
+
+def _answer_route(
+    run: LlmRuntime, *, from_screen: bool, answer_fallback: bool = True
+) -> _AnswerRoute:
     """The engines for one ask.
 
     A screen ask (one that announced a screenshot) is written by the screen-answer engine,
     with the normal answer engine as its fallback. Everything else is written by the normal
     engine, with the fallback engine behind it. A screen ask gets the screen-answer rules
-    either way, even when no screen-answer engine is configured.
+    either way, even when no screen-answer engine is configured. ``answer_fallback=False``
+    leaves out the fallback engine (see `Session`'s ``answer_fallback``).
     """
     assert run.answer_engine is not None
     settings = run.settings
@@ -269,13 +338,12 @@ def _answer_route(run: LlmRuntime, *, from_screen: bool) -> _AnswerRoute:
             fallback_provider=settings.answer_provider,
             from_screen=True,
         )
+    fallback = run.fallback_answer_engine if answer_fallback else None
     return _AnswerRoute(
         engine=run.answer_engine,
         provider=settings.answer_provider,
-        fallback=run.fallback_answer_engine,
-        fallback_provider=(
-            settings.answer_fallback_provider if run.fallback_answer_engine is not None else None
-        ),
+        fallback=fallback,
+        fallback_provider=settings.answer_fallback_provider if fallback is not None else None,
         from_screen=from_screen,
     )
 
@@ -474,9 +542,13 @@ class Session:
         #: The user's own output contracts, or `None` for the server's. Fixed for the life of
         #: the connection; the server's own are read per ask, as before.
         contracts: PromptContracts | None = None,
+        #: Whether a slow answer may be raced by the fallback answer engine. Live sessions
+        #: want it; the Interview Coach's replays do not (see `coach/replay.py`).
+        answer_fallback: bool = True,
     ) -> None:
         self.session_id = session_id
         self._contracts = contracts
+        self._answer_fallback = answer_fallback
         #: Everything *except* the answer settings: the segmenter, the filters, echo, the
         #: language. Fixed for the life of the connection, because changing any of it under a
         #: live session would mean rebuilding the audio pipeline mid-utterance.
@@ -1527,7 +1599,9 @@ class Session:
         """
         assert run.answer_engine is not None  # on_ask refuses the ask when there is no engine
         screen = screen if screen is not None else _ScreenStage()
-        route = _answer_route(run, from_screen=screen.requested)
+        route = _answer_route(
+            run, from_screen=screen.requested, answer_fallback=self._answer_fallback
+        )
         engine = route.engine
 
         # First, and before any request is built: the transcript is the one input both stages
@@ -2155,21 +2229,41 @@ class Session:
 
         async def pump(name: str, source: AnswerEngine) -> None:
             # Every request ends with exactly one `end` or `error`, unless it is cancelled.
-            try:
-                async for piece in source.stream(
-                    system_prompt=prompt,
-                    transcript=transcript,
-                    question=question,
-                    screen=screen,
-                    note=note,
-                    outcome=outcomes[name],
-                ):
-                    queue.put_nowait((name, "piece", piece))
-                queue.put_nowait((name, "end", None))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                queue.put_nowait((name, "error", exc))
+            text = transcript
+            if name == "fallback":
+                # The fallback's own size limit, which may be far smaller than the answer's
+                # (see `answer_fallback_max_request_chars`).
+                text = _fallback_transcript(
+                    source, run.settings, prompt, transcript, question, screen, note
+                )
+            refitted = False
+            while True:
+                said = False
+                try:
+                    async for piece in source.stream(
+                        system_prompt=prompt,
+                        transcript=text,
+                        question=question,
+                        screen=screen,
+                        note=note,
+                        outcome=outcomes[name],
+                    ):
+                        said = True
+                        queue.put_nowait((name, "piece", piece))
+                    queue.put_nowait((name, "end", None))
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    smaller = None
+                    if name == "fallback" and not said and not refitted:
+                        # A refusal of the size comes back at once, so one more try with
+                        # less costs the candidate next to nothing.
+                        smaller = _refit(source, exc, prompt, text, question, screen, note)
+                    if smaller is None:
+                        queue.put_nowait((name, "error", exc))
+                        return
+                    text, refitted = smaller, True
 
         def start_fallback(why: str) -> None:
             assert fallback_engine is not None
