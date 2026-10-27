@@ -120,10 +120,18 @@ function groupOf(name: string): string {
   if (name.startsWith('answer_fallback_')) return 'Answer fallback'
   if (name.startsWith('answer_')) return 'Answer stage'
   if (name.startsWith('screen_')) return 'Screen analysis'
+  if (name.startsWith('coach_')) return 'Interview Coach'
   return 'Shared'
 }
 
-const GROUP_ORDER = ['Answer stage', 'Answer fallback', 'Pre-answer stage', 'Screen analysis', 'Shared']
+const GROUP_ORDER = [
+  'Answer stage',
+  'Answer fallback',
+  'Pre-answer stage',
+  'Screen analysis',
+  'Interview Coach',
+  'Shared',
+]
 
 function SettingsForm({ snapshot }: { snapshot: ConfigSnapshot }) {
   const patch = usePatchConfig()
