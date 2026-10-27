@@ -5,6 +5,19 @@ import type { ReactNode } from 'react'
 import { STEPS, stepOf } from '@shared/coach'
 import type { CoachStatus } from '@shared/types'
 
+/**
+ * The questions the next round learns from, picked from either tab: the Prompt changes tab's
+ * picker and the Questions tab's checkboxes are the same selection.
+ */
+export interface QuestionPick {
+  picked: ReadonlySet<number>
+  toggle: (idx: number) => void
+  /** Pick every question, or none. */
+  setAll: (on: boolean) => void
+  /** The round the picks are for. */
+  round: number
+}
+
 export const STATUS_TEXT: Record<CoachStatus, string> = {
   queued: 'Queued',
   running: 'Running',

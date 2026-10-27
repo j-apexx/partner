@@ -1,12 +1,13 @@
 /**
  * Rewrite & verify, one round at a time. Each round learns from the questions you pick for it
- * (the rest are held out, to check it did not just fit those), rewrites both prompts, and is
+ * in the Questions tab (the rest are held out, to check it did not just fit those), rewrites
+ * both prompts, and is
  * verified against your current ones on fresh replays judged blind. After a round the run waits:
  * start a new round, edit a round (verified as a round of its own), approve one round to apply
  * its prompts and finish, or finish without changes.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 
 import {
   CONTRACT,
@@ -21,13 +22,45 @@ import {
   roundGates,
 } from '@shared/coach'
 import type { CoachCommand } from '@shared/protocol'
-import type { CoachExchange, CoachGate, CoachPart, CoachRound, CoachRun } from '@shared/types'
+import type { CoachGate, CoachPart, CoachRound, CoachRun } from '@shared/types'
 
 import { Banner, Button, Card, inputStyles } from '../../ui'
-import { Label, Score, percent, signed } from './parts'
-import { KIND_TEXT } from './QuestionsTab'
+import { Label, percent, signed } from './parts'
 
 type Send = (command: CoachCommand) => Promise<string | null>
+
+/** Opens a question's analysis in the Questions tab, by its index. */
+const OpenQuestion = createContext<((idx: number) => void) | null>(null)
+
+/** "Q3", as a link to that question's analysis in the Questions tab. */
+function QuestionLink({ idx, className = '' }: { idx: number; className?: string }) {
+  const open = useContext(OpenQuestion)
+  if (!open) return <span className={className}>Q{idx + 1}</span>
+  return (
+    <button
+      type="button"
+      title={`Open Q${idx + 1}'s analysis in the Questions tab`}
+      onClick={() => open(idx)}
+      className={`text-accent-300 hover:underline ${className}`}
+    >
+      Q{idx + 1}
+    </button>
+  )
+}
+
+/** A comma-separated list of question links. */
+function QuestionLinks({ ids }: { ids: number[] }) {
+  return (
+    <>
+      {ids.map((idx, i) => (
+        <span key={idx}>
+          {i ? ', ' : ''}
+          <QuestionLink idx={idx} />
+        </span>
+      ))}
+    </>
+  )
+}
 
 export function ChangesTab({
   run,
@@ -35,6 +68,8 @@ export function ChangesTab({
   working,
   conflict,
   send,
+  onNewRound,
+  onOpenQuestion,
 }: {
   run: CoachRun
   /** The checkpoint the run is waiting at, if any. */
@@ -43,13 +78,14 @@ export function ChangesTab({
   working: boolean
   conflict: string | null
   send: Send
+  /** Pick the questions for a new round: in the Questions tab, where the round is started. */
+  onNewRound: () => void
+  /** Show a question's analysis in the Questions tab. */
+  onOpenQuestion: (idx: number) => void
 }) {
   const rounds = run.state.rounds ?? []
-  const exchanges = run.state.exchanges ?? []
   const last = rounds[rounds.length - 1] ?? null
   const [chosen, setChosen] = useState<number | null>(null)
-  // The question picker for a new round, in place of a round's detail.
-  const [picking, setPicking] = useState(false)
   const round = rounds.find((r) => r.n === chosen) ?? last
   // A round can be started, edited or approved only while the run waits after one.
   const betweenRounds = waitingAt === 'rounds'
@@ -58,7 +94,6 @@ export function ChangesTab({
   const count = rounds.length
   useEffect(() => {
     setChosen(null)
-    setPicking(false)
   }, [count])
 
   const [busy, setBusy] = useState(false)
@@ -83,15 +118,12 @@ export function ChangesTab({
       return (
         <div className="space-y-3">
           <Banner kind="warning">
-            The replays are graded. Pick the questions the first rewrite learns from; the ones you leave out are held out, to
-            check the rewrite works on questions it was not written from.
+            The replays are graded. Pick the questions the first rewrite learns from, in the Questions tab; the ones you
+            leave out are held out, to check the rewrite works on questions it was not written from.
+            <Button size="sm" variant="primary" className="ml-2" disabled={busy} onClick={onNewRound}>
+              Pick the questions
+            </Button>
           </Banner>
-          <QuestionPicker
-            exchanges={exchanges}
-            action="Start Rewrite & verify"
-            busy={busy}
-            onRun={(selected) => void act({ type: 'new_round', selected })}
-          />
           {error ? <Banner kind="error">{error}</Banner> : null}
           <div className="flex justify-end">
             <Button variant="subtle" size="sm" disabled={busy} onClick={() => void act({ type: 'reject' })}>
@@ -132,12 +164,9 @@ export function ChangesTab({
           <button
             key={r.n}
             type="button"
-            onClick={() => {
-              setChosen(r.n)
-              setPicking(false)
-            }}
+            onClick={() => setChosen(r.n)}
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
-              !picking && round?.n === r.n
+              round?.n === r.n
                 ? 'bg-white/[0.08] text-zinc-100 ring-white/[0.12]'
                 : 'text-zinc-400 ring-white/[0.06] hover:text-zinc-200'
             }`}
@@ -151,41 +180,30 @@ export function ChangesTab({
           <button
             type="button"
             disabled={!betweenRounds || busy}
-            title={betweenRounds ? 'Rewrite & verify once more' : 'Once the last round is done'}
-            onClick={() => setPicking(true)}
-            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors disabled:pointer-events-none disabled:opacity-40 ${
-              picking ? 'bg-accent-500/15 text-accent-200 ring-accent-500/30' : 'text-accent-300 ring-accent-500/25 hover:bg-accent-500/10'
-            }`}
+            title={betweenRounds ? 'Pick the questions for another round, in the Questions tab' : 'Once the last round is done'}
+            onClick={onNewRound}
+            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-accent-300 ring-1 ring-inset ring-accent-500/25 transition-colors hover:bg-accent-500/10 disabled:pointer-events-none disabled:opacity-40"
           >
             + New round
           </button>
         ) : null}
       </div>
 
-      {picking && betweenRounds ? (
-        <>
-          <QuestionPicker
-            exchanges={exchanges}
-            action={`Run round ${rounds.length + 1}`}
-            busy={busy}
-            onRun={(selected) => void act({ type: 'new_round', selected })}
-            onCancel={() => setPicking(false)}
+      {round ? (
+        <OpenQuestion.Provider value={onOpenQuestion}>
+          <RoundDetail
+            key={round.n}
+            run={run}
+            round={round}
+            canAct={betweenRounds && !decision}
+            conflict={conflict}
+            send={send}
+            onPick={setChosen}
           />
-          {error ? <Banner kind="error">{error}</Banner> : null}
-        </>
-      ) : round ? (
-        <RoundDetail
-          key={round.n}
-          run={run}
-          round={round}
-          canAct={betweenRounds && !decision}
-          conflict={conflict}
-          send={send}
-          onPick={setChosen}
-        />
+        </OpenQuestion.Provider>
       ) : null}
 
-      {betweenRounds && !decision && !picking ? (
+      {betweenRounds && !decision ? (
         <div className="flex justify-end border-t border-white/[0.06] pt-3">
           <Button variant="subtle" size="sm" disabled={busy} onClick={() => void act({ type: 'reject' })}>
             Finish without changes
@@ -193,92 +211,6 @@ export function ChangesTab({
         </div>
       ) : null}
     </div>
-  )
-}
-
-/** Which questions a round learns from. Every one is picked to begin with. */
-function QuestionPicker({
-  exchanges,
-  action,
-  busy,
-  onRun,
-  onCancel,
-}: {
-  exchanges: CoachExchange[]
-  action: string
-  busy: boolean
-  onRun: (selected: number[]) => void
-  onCancel?: () => void
-}) {
-  const [picked, setPicked] = useState<Set<number>>(() => new Set(exchanges.map((e) => e.idx)))
-  const toggle = (idx: number) =>
-    setPicked((now) => {
-      const next = new Set(now)
-      if (next.has(idx)) next.delete(idx)
-      else next.add(idx)
-      return next
-    })
-  const all = picked.size === exchanges.length
-  const heldOut = exchanges.length - picked.size
-
-  return (
-    <Card className="px-4 py-3">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <Label>Questions this round learns from</Label>
-        <Button
-          size="sm"
-          variant="subtle"
-          onClick={() => setPicked(all ? new Set() : new Set(exchanges.map((e) => e.idx)))}
-        >
-          {all ? 'Clear all' : 'Pick all'}
-        </Button>
-      </div>
-      <ul className="space-y-1">
-        {exchanges.map((e) => (
-          <li key={e.idx}>
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-white/[0.03]">
-              <input
-                type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-accent-500"
-                checked={picked.has(e.idx)}
-                onChange={() => toggle(e.idx)}
-              />
-              <span className="mt-px rounded bg-white/[0.06] px-1.5 font-mono text-[11px] text-zinc-400">Q{e.idx + 1}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12.5px] text-zinc-200">{e.question}</span>
-                <span className="block text-[11px] text-zinc-500">
-                  {KIND_TEXT[e.kind] ?? e.kind}
-                  {e.topic ? ` · ${e.topic}` : ''}
-                </span>
-              </span>
-              <span className="flex shrink-0 items-center gap-1.5">
-                <Score value={e.override?.overall ?? e.human?.overall} label="you" />
-                <Score value={e.session?.overall} label="session" />
-              </span>
-            </label>
-          </li>
-        ))}
-      </ul>
-      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
-        <span className="mr-auto text-xs text-zinc-500">
-          {picked.size} of {exchanges.length} picked
-          {heldOut ? ` · ${heldOut} held out to check the rewrite` : ' · none held out, so there is no held-out check'}
-        </span>
-        {onCancel ? (
-          <Button size="sm" variant="subtle" disabled={busy} onClick={onCancel}>
-            Cancel
-          </Button>
-        ) : null}
-        <Button
-          size="sm"
-          variant="primary"
-          disabled={busy || picked.size === 0}
-          onClick={() => onRun([...picked].sort((a, b) => a - b))}
-        >
-          {busy ? 'Starting…' : action}
-        </Button>
-      </div>
-    </Card>
   )
 }
 
@@ -347,13 +279,15 @@ function RoundDetail({
     <div className="space-y-3">
       {round.selected ? (
         <p className="text-xs text-zinc-500">
-          Learned from {round.selected.map((i) => `Q${i + 1}`).join(', ') || 'no question'}
-          {round.selected.length < exchanges.length
-            ? ` · held out ${exchanges
-                .filter((e) => !round.selected!.includes(e.idx))
-                .map((e) => `Q${e.idx + 1}`)
-                .join(', ')}`
-            : ' · nothing held out'}
+          Learned from {round.selected.length ? <QuestionLinks ids={round.selected} /> : 'no question'}
+          {round.selected.length < exchanges.length ? (
+            <>
+              {' · held out '}
+              <QuestionLinks ids={exchanges.filter((e) => !round.selected!.includes(e.idx)).map((e) => e.idx)} />
+            </>
+          ) : (
+            ' · nothing held out'
+          )}
         </p>
       ) : null}
 
@@ -379,7 +313,9 @@ function RoundDetail({
                 <span className="text-zinc-100">{c.change}</span>
                 <span className="text-zinc-400"> — {c.why}</span>
                 {c.addresses.length ? (
-                  <span className="ml-1 font-mono text-[11px] text-zinc-500">({c.addresses.map((n) => `Q${n}`).join(', ')})</span>
+                  <span className="ml-1 font-mono text-[11px] text-zinc-500">
+                    (<QuestionLinks ids={c.addresses.map((n) => n - 1).filter((i) => i >= 0 && i < exchanges.length)} />)
+                  </span>
                 ) : null}
               </li>
             ))}
@@ -658,7 +594,9 @@ function Verification({ round, part, gate }: { round: CoachRound; part: CoachPar
             <tbody className="text-zinc-300">
               {perQuestion.map((q) => (
                 <tr key={q.key} className="border-t border-white/[0.04] align-top">
-                  <td className="py-1 pr-2 font-mono text-[11px]">{q.key.toUpperCase()}</td>
+                  <td className="py-1 pr-2 font-mono text-[11px]">
+                    {/^q\d+$/.test(q.key) ? <QuestionLink idx={Number(q.key.slice(1)) - 1} /> : q.key.toUpperCase()}
+                  </td>
                   <td className="py-1 pr-2">
                     {q.wins} of {q.wins + q.losses}
                   </td>

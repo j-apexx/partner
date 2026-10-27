@@ -13,7 +13,7 @@ import type { CoachCommand } from '@shared/protocol'
 import type { CoachExchange, CoachReplay } from '@shared/types'
 
 import { Banner, Button, Card, Spinner, inputStyles } from '../../ui'
-import { HIGHLIGHT_LABELS, HIGHLIGHT_STYLES, Label, Score } from './parts'
+import { HIGHLIGHT_LABELS, HIGHLIGHT_STYLES, Label, Score, type QuestionPick } from './parts'
 
 export const KIND_TEXT: Record<string, string> = {
   technical: 'Technical',
@@ -160,6 +160,7 @@ export function QuestionsTab({
   grading,
   running,
   send,
+  pick,
 }: {
   transcript: string
   exchanges: CoachExchange[]
@@ -173,10 +174,15 @@ export function QuestionsTab({
   /** The coach is working now (not paused, not waiting for you), so "coming" can spin. */
   running: boolean
   send: (command: CoachCommand) => Promise<string | null>
+  /** Set while the questions for a round are being picked: each card gets a checkbox. The
+   *  count and the button that starts the round are in the run's banner above the tabs. */
+  pick?: QuestionPick
 }) {
   const refs = useRef(new Map<number, HTMLDivElement>())
   useEffect(() => {
-    if (selected !== null) refs.current.get(selected)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    // To the top of the question, so its analysis reads from its start: it may have been
+    // opened from the Prompt changes tab, with this tab freshly opened at its top.
+    if (selected !== null) refs.current.get(selected)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }, [selected])
 
   if (!exchanges.length) {
@@ -191,6 +197,7 @@ export function QuestionsTab({
       {exchanges.map((e) => (
         <div
           key={e.idx}
+          className="scroll-mt-4"
           ref={(node) => {
             if (node) refs.current.set(e.idx, node)
             else refs.current.delete(e.idx)
@@ -206,6 +213,7 @@ export function QuestionsTab({
             grading={grading}
             running={running}
             send={send}
+            pick={pick ? { checked: pick.picked.has(e.idx), onToggle: () => pick.toggle(e.idx) } : undefined}
           />
         </div>
       ))}
@@ -229,6 +237,7 @@ function ExchangeCard({
   grading,
   running,
   send,
+  pick,
 }: {
   exchange: CoachExchange
   question: string
@@ -239,6 +248,8 @@ function ExchangeCard({
   grading: boolean
   running: boolean
   send: (command: CoachCommand) => Promise<string | null>
+  /** Whether the round being picked learns from this question, while one is. */
+  pick?: { checked: boolean; onToggle: () => void }
 }) {
   const human = e.human
   const session = e.session
@@ -249,28 +260,44 @@ function ExchangeCard({
 
   return (
     <Card className={`overflow-hidden ${selected ? 'ring-1 ring-accent-500/40' : ''}`}>
-      <button type="button" onClick={onSelect} className="flex w-full items-start gap-3 px-4 pt-3.5 text-left">
-        <span className="mt-0.5 rounded bg-white/[0.06] px-1.5 font-mono text-[11px] text-zinc-400">Q{e.idx + 1}</span>
-        <div className="min-w-0 flex-1">
-          <p className="text-[13px] font-medium leading-snug text-zinc-100">{question}</p>
-          <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500">
-            <span>{KIND_TEXT[e.kind] ?? e.kind}</span>
-            {e.topic ? <span>· {e.topic}</span> : null}
-            {e.split === 'holdout' ? (
-              <span
-                title="Never shown to the rewriter: it checks a rewrite works on questions it was not written from"
-                className="rounded bg-sky-500/10 px-1 text-sky-300"
-              >
-                held out
-              </span>
-            ) : null}
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Score value={yourScore} label="you" title={e.override?.overall !== undefined ? 'Your answer (your override)' : 'Your answer'} />
-          <Score value={session?.overall} label="session" title="The session’s answer" />
-        </div>
-      </button>
+      <div className="flex items-start gap-3 px-4 pt-3.5">
+        {pick ? (
+          <input
+            type="checkbox"
+            aria-label={`Learn from Q${e.idx + 1}`}
+            title={pick.checked ? 'The round learns from this question' : 'Held out: the round is checked on it'}
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-accent-500"
+            checked={pick.checked}
+            onChange={pick.onToggle}
+          />
+        ) : null}
+        <button type="button" onClick={onSelect} className="flex min-w-0 flex-1 items-start gap-3 text-left">
+          <span className="mt-0.5 rounded bg-white/[0.06] px-1.5 font-mono text-[11px] text-zinc-400">Q{e.idx + 1}</span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-medium leading-snug text-zinc-100">{question}</p>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-500">
+              <span>{KIND_TEXT[e.kind] ?? e.kind}</span>
+              {e.topic ? <span>· {e.topic}</span> : null}
+              {(pick ? !pick.checked : e.split === 'holdout') ? (
+                <span
+                  title={
+                    pick
+                      ? 'Left out of this round: it checks the rewrite on a question it was not written from'
+                      : 'Never shown to the rewriter: it checks a rewrite works on questions it was not written from'
+                  }
+                  className="rounded bg-sky-500/10 px-1 text-sky-300"
+                >
+                  held out
+                </span>
+              ) : null}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Score value={yourScore} label="you" title={e.override?.overall !== undefined ? 'Your answer (your override)' : 'Your answer'} />
+            <Score value={session?.overall} label="session" title="The session’s answer" />
+          </div>
+        </button>
+      </div>
 
       <div className="grid gap-4 px-4 pb-4 pt-3 md:grid-cols-2">
         <section className="min-w-0">

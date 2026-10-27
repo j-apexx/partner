@@ -18,7 +18,7 @@ import { useCoachRun } from '../../coach/useCoachRun'
 import { ChangesTab } from './ChangesTab'
 import { ConfirmQuestions, QuestionsTab } from './QuestionsTab'
 import { TranscriptPanel } from './TranscriptPanel'
-import { BackButton, Label, Score, StatusBadge, Stepper, Tabs, signed } from './parts'
+import { BackButton, Label, Score, StatusBadge, Stepper, Tabs, signed, type QuestionPick } from './parts'
 
 type Tab = 'overview' | 'questions' | 'changes' | 'activity'
 
@@ -36,6 +36,44 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
   const run = view?.run
   const waitingAt = status === 'waiting' ? run?.phase : null
 
+  // The questions the next round learns from, ticked in the Questions tab and started from the
+  // banner above it. Every one is picked to begin with, and again once a round starts.
+  // `picking` is "+ New round" pressed between rounds; before the first round the run is
+  // picking as soon as it waits for it.
+  const exchangeIds = (run?.state.exchanges ?? NO_EXCHANGES).map((e) => e.idx).join(',')
+  const roundCount = run?.state.rounds?.length ?? 0
+  const [picked, setPicked] = useState<ReadonlySet<number>>(() => new Set())
+  const [picking, setPicking] = useState(false)
+  const pickedFor = useRef<string | null>(null)
+  useEffect(() => {
+    const key = `${exchangeIds}|${roundCount}`
+    if (key === pickedFor.current) return
+    pickedFor.current = key
+    setPicked(new Set(exchangeIds ? exchangeIds.split(',').map(Number) : []))
+    setPicking(false)
+  }, [exchangeIds, roundCount])
+  const pick = useMemo<QuestionPick>(
+    () => ({
+      picked,
+      round: roundCount + 1,
+      toggle: (idx) =>
+        setPicked((now) => {
+          const next = new Set(now)
+          if (next.has(idx)) next.delete(idx)
+          else next.add(idx)
+          return next
+        }),
+      setAll: (on) => setPicked(new Set(on && exchangeIds ? exchangeIds.split(',').map(Number) : [])),
+    }),
+    [picked, roundCount, exchangeIds],
+  )
+  // Picking: before the first round, or once "+ New round" is opened after one.
+  const isPicking = !run?.state.decision && (waitingAt === 'replayed' || (waitingAt === 'rounds' && picking))
+  const openQuestion = (idx: number) => {
+    setSelected(idx)
+    setTab('questions')
+  }
+
   // Show the rewrites as they are written and verified, from the moment the run gets there.
   const phase = run?.phase
   const lastPhase = useRef<string | undefined>(undefined)
@@ -45,13 +83,14 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
     if (phase === 'improve') setTab('changes')
   }, [phase])
 
-  // Go where the run needs you: the prompt changes to pick a round's questions, or after one.
+  // Go where the run needs you: the questions to pick the first round's, the prompt changes
+  // after a round.
   const lastWait = useRef<string | null | undefined>(undefined)
   useEffect(() => {
     if (waitingAt === lastWait.current) return
     lastWait.current = waitingAt
-    if (waitingAt === 'replayed' || waitingAt === 'rounds') setTab('changes')
-    if (waitingAt === 'exchanges' || waitingAt === 'review') setTab('questions')
+    if (waitingAt === 'rounds') setTab('changes')
+    if (waitingAt === 'exchanges' || waitingAt === 'review' || waitingAt === 'replayed') setTab('questions')
   }, [waitingAt])
 
   const act = async (command: CoachCommand) => {
@@ -88,6 +127,17 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
   const running = working && status === 'running'
   const grading = working && ['intake', 'exchanges', 'overview', 'grading', 'review', 'replay', 'scoring'].includes(run.phase)
   const best = bestRound(run.state.rounds)
+
+  const pickedCount = exchanges.filter((e) => picked.has(e.idx)).length
+  const newRound = () => {
+    setPicking(true)
+    setTab('questions')
+  }
+  // Started: back to the prompt changes, to watch the round being written and verified.
+  const startRound = async () => {
+    const selected = exchanges.map((e) => e.idx).filter((idx) => picked.has(idx))
+    if (!(await act({ type: 'new_round', selected }))) setTab('changes')
+  }
 
   return (
     <Frame onBack={onBack}>
@@ -175,11 +225,52 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
             </Button>
           </Banner>
         ) : null}
-        {(waitingAt === 'replayed' || waitingAt === 'rounds') && tab !== 'changes' ? (
+        {isPicking && tab === 'questions' ? (
           <Banner kind="warning">
-            {CHECKPOINT_TEXT[waitingAt]}
+            <p>
+              Tick the questions round {pick.round} learns from. The ones you leave out are held out, to check the rewrite works
+              on questions it was not written from.
+            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="mr-auto text-xs text-amber-200/80">
+                {pickedCount} of {exchanges.length} picked
+                {exchanges.length - pickedCount
+                  ? ` · ${exchanges.length - pickedCount} held out`
+                  : ' · none held out, so there is no held-out check'}
+              </span>
+              <Button size="sm" variant="subtle" disabled={busy} onClick={() => pick.setAll(pickedCount !== exchanges.length)}>
+                {pickedCount === exchanges.length ? 'Clear all' : 'Pick all'}
+              </Button>
+              {waitingAt === 'rounds' ? (
+                <Button
+                  size="sm"
+                  variant="subtle"
+                  disabled={busy}
+                  onClick={() => {
+                    setPicking(false)
+                    setTab('changes')
+                  }}
+                >
+                  Cancel
+                </Button>
+              ) : null}
+              <Button size="sm" variant="primary" disabled={busy || pickedCount === 0} onClick={() => void startRound()}>
+                {busy ? 'Starting…' : `Start round ${pick.round}`}
+              </Button>
+            </div>
+          </Banner>
+        ) : isPicking ? (
+          <Banner kind="warning">
+            {waitingAt === 'replayed' ? CHECKPOINT_TEXT.replayed : `Picking the questions round ${pick.round} learns from.`}
+            <Button size="sm" className="ml-2" onClick={() => setTab('questions')}>
+              Pick the questions
+            </Button>
+          </Banner>
+        ) : waitingAt === 'rounds' && tab !== 'changes' ? (
+          <Banner kind="warning">
+            {CHECKPOINT_TEXT.rounds}
             <Button size="sm" className="ml-2" onClick={() => setTab('changes')}>
-              {waitingAt === 'replayed' ? 'Pick the questions' : 'See the rounds'}
+              See the rounds
             </Button>
           </Banner>
         ) : null}
@@ -226,10 +317,19 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
                   grading={grading}
                   running={running}
                   send={send}
+                  pick={isPicking ? pick : undefined}
                 />
               )
             ) : tab === 'changes' ? (
-              <ChangesTab run={run} waitingAt={waitingAt ?? null} working={working} conflict={view.conflict} send={send} />
+              <ChangesTab
+                run={run}
+                waitingAt={waitingAt ?? null}
+                working={working}
+                conflict={view.conflict}
+                send={send}
+                onNewRound={newRound}
+                onOpenQuestion={openQuestion}
+              />
             ) : (
               <ActivityTab view={view} working={working} send={send} />
             )}
