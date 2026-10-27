@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 
-import { bestRound, diffLines } from '@shared/coach'
+import { bestRound, diffLines, diffWords, keptShare } from '@shared/coach'
 import type { CoachCommand } from '@shared/protocol'
 import type { CoachRound, CoachRun } from '@shared/types'
 
@@ -338,12 +338,59 @@ function Metric({ label, value, hint }: { label: string; value: string; hint?: s
   )
 }
 
+type DiffItem =
+  | { kind: 'same'; text: string }
+  | { kind: 'change'; before: string; after: string }
+  | { kind: 'fold'; count: number }
+
+/** Unchanged lines, and blocks of changed ones (what went, what came). */
+function diffItems(before: string, after: string): DiffItem[] {
+  const items: DiffItem[] = []
+  let dels: string[] = []
+  let adds: string[] = []
+  const flush = () => {
+    if (dels.length || adds.length) items.push({ kind: 'change', before: dels.join('\n'), after: adds.join('\n') })
+    dels = []
+    adds = []
+  }
+  for (const line of diffLines(before, after)) {
+    if (line.op === 'same') {
+      flush()
+      items.push({ kind: 'same', text: line.text })
+    } else if (line.op === 'del') {
+      dels.push(line.text)
+    } else {
+      adds.push(line.text)
+    }
+  }
+  flush()
+  return items
+}
+
+/** Unchanged lines more than two from a change fold into one line. */
+function fold(items: DiffItem[]): DiffItem[] {
+  const CONTEXT = 2
+  const near = items.map((_, i) => items.slice(Math.max(0, i - CONTEXT), i + CONTEXT + 1).some((it) => it.kind === 'change'))
+  const out: DiffItem[] = []
+  let run = 0
+  items.forEach((item, i) => {
+    if (near[i]) {
+      if (run) out.push({ kind: 'fold', count: run })
+      run = 0
+      out.push(item)
+    } else {
+      run += 1
+    }
+  })
+  if (run) out.push({ kind: 'fold', count: run })
+  return out
+}
+
 function Diff({ label, before, after }: { label: string; before: string; after: string }) {
-  const lines = useMemo(() => diffLines(before, after), [before, after])
-  const changed = lines.some((l) => l.op !== 'same')
+  const items = useMemo(() => diffItems(before, after), [before, after])
+  const changed = items.some((item) => item.kind === 'change')
   const [all, setAll] = useState(false)
-  // Unchanged stretches fold to a line, unless asked for in full.
-  const shown = all ? lines.map((line) => ({ line, folded: 0 })) : fold(lines)
+  const shown = all ? items : fold(items)
   return (
     <div>
       <div className="mb-1 flex items-center justify-between">
@@ -357,22 +404,18 @@ function Diff({ label, before, after }: { label: string; before: string; after: 
         )}
       </div>
       {changed ? (
-        <div className="selectable max-h-80 overflow-auto rounded-md bg-black/20 py-1 font-mono text-[11.5px] leading-relaxed">
-          {shown.map(({ line, folded }, i) =>
-            folded ? (
+        <div className="selectable max-h-96 overflow-auto rounded-md bg-black/20 py-1.5 font-mono text-[11.5px] leading-relaxed">
+          {shown.map((item, i) =>
+            item.kind === 'fold' ? (
               <div key={i} className="px-2.5 text-zinc-600">
-                ⋯ {folded} unchanged line{folded === 1 ? '' : 's'}
+                ⋯ {item.count} unchanged line{item.count === 1 ? '' : 's'}
+              </div>
+            ) : item.kind === 'same' ? (
+              <div key={i} className="whitespace-pre-wrap px-2.5 text-zinc-500">
+                {item.text || ' '}
               </div>
             ) : (
-              <div
-                key={i}
-                className={`whitespace-pre-wrap px-2.5 ${
-                  line.op === 'add' ? 'bg-emerald-500/10 text-emerald-200' : line.op === 'del' ? 'bg-red-500/10 text-red-300 line-through decoration-red-400/40' : 'text-zinc-400'
-                }`}
-              >
-                <span className="mr-2 select-none text-zinc-600">{line.op === 'add' ? '+' : line.op === 'del' ? '−' : ' '}</span>
-                {line.text || ' '}
-              </div>
+              <ChangeBlock key={i} before={item.before} after={item.after} />
             ),
           )}
         </div>
@@ -381,22 +424,55 @@ function Diff({ label, before, after }: { label: string; before: string; after: 
   )
 }
 
-function fold(lines: ReturnType<typeof diffLines>): { line: ReturnType<typeof diffLines>[number]; folded: number }[] {
-  const CONTEXT = 2
-  const near = lines.map((_, i) => lines.slice(Math.max(0, i - CONTEXT), i + CONTEXT + 1).some((l) => l.op !== 'same'))
-  const out: { line: ReturnType<typeof diffLines>[number]; folded: number }[] = []
-  let run = 0
-  lines.forEach((line, i) => {
-    if (near[i]) {
-      if (run) out.push({ line, folded: run })
-      run = 0
-      out.push({ line, folded: 0 })
-    } else {
-      run += 1
-    }
-  })
-  if (run) out.push({ line: lines[lines.length - 1]!, folded: run })
-  return out
+/**
+ * A changed block, word by word: removed words struck out in red, new ones in green. A block that
+ * was mostly rewritten shows the old text and the new one whole instead.
+ */
+function ChangeBlock({ before, after }: { before: string; after: string }) {
+  const words = useMemo(() => {
+    if (!before || !after) return null
+    const diff = diffWords(before, after)
+    return keptShare(diff) < 0.5 ? null : diff
+  }, [before, after])
+  if (!words) {
+    return (
+      <>
+        {before ? <WholeBlock text={before} removed /> : null}
+        {after ? <WholeBlock text={after} /> : null}
+      </>
+    )
+  }
+  return (
+    <div className="whitespace-pre-wrap border-l-2 border-accent-400/50 bg-white/[0.02] px-2.5 text-zinc-300">
+      {words.map((word, i) =>
+        word.op === 'same' ? (
+          <span key={i}>{word.text}</span>
+        ) : word.op === 'add' ? (
+          <span key={i} className="rounded-sm bg-emerald-500/15 text-emerald-200">
+            {word.text}
+          </span>
+        ) : (
+          <span key={i} className="rounded-sm bg-red-500/10 text-red-300/80 line-through decoration-red-400/50">
+            {word.text}
+          </span>
+        ),
+      )}
+    </div>
+  )
+}
+
+function WholeBlock({ text, removed = false }: { text: string; removed?: boolean }) {
+  return (
+    <div
+      className={`whitespace-pre-wrap border-l-2 px-2.5 ${
+        removed
+          ? 'border-red-500/60 bg-red-500/[0.06] text-red-300/80 line-through decoration-red-400/40'
+          : 'border-emerald-500/60 bg-emerald-500/[0.06] text-emerald-200'
+      }`}
+    >
+      {text}
+    </div>
+  )
 }
 
 function ContractEditor({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {

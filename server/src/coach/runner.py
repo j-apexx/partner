@@ -226,6 +226,13 @@ class Runner:
                 )
                 if not kept:
                     raise RunError("no usable question was left after the edit")
+                dropped = len([e for e in edited if isinstance(e, dict)]) - len(kept)
+                if dropped > 0:
+                    await self.log(
+                        f"{dropped} of your edited questions could not be used (an answer has to "
+                        "come after its question, and no turn can be in two questions); the "
+                        "others are kept."
+                    )
                 self._set_exchanges(kept[:MAX_EXCHANGES])
                 await self.emit("exchanges", {"exchanges": self._exchange_shapes()})
         self.state["exchanges_confirmed"] = True

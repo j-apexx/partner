@@ -323,6 +323,29 @@ def test_a_run_stops_at_each_checkpoint_and_applies_a_verified_rewrite():
         assert summary["summary"]["passed"] and summary["summary"]["decision"] == "applied"
 
 
+def test_edited_questions_are_kept_and_an_unusable_edit_is_reported():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set)["id"]
+        wait_for(client, headers, run_id, at("exchanges"))
+        edits = [
+            # The second and third questions merged the way the client does it: both answers,
+            # the follow-up question left between them as context.
+            {"question_turns": [2], "answer_turns": [3, 5], "reaction_turn": 6},
+            # Unusable: an answer turn before one of its question turns.
+            {"question_turns": [0, 2], "answer_turns": [1]},
+        ]
+        command(client, headers, run_id, type="confirm_exchanges", exchanges=edits)
+        run = wait_for(client, headers, run_id, at("review"))
+        assert [(e["question_turns"], e["answer_turns"]) for e in run["state"]["exchanges"]] == [
+            ([2], [3, 5])
+        ]
+        events = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        assert any("could not be used" in e["payload"].get("text", "") for e in events)
+        command(client, headers, run_id, type="cancel")
+
+
 def test_a_rewrite_that_never_wins_changes_nothing():
     client, control, prompt_set, model = make(
         model=ScriptedModel(rewrite_wins=False), coach_max_rounds=2

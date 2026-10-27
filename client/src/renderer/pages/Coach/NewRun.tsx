@@ -21,7 +21,39 @@ const TRANSCRIPT_MAX = 200_000
 const TITLE_MAX = 120
 const PROFILE_MAX = 20_000
 
-const SELECT = `${inputStyles} cursor-pointer`
+/** A native select, drawn like the rest of the app's: its own chevron, clear of the edge. */
+function Select({
+  value,
+  onChange,
+  label,
+  disabled,
+  className = '',
+  children,
+}: {
+  value: string
+  onChange: (value: string) => void
+  label: string
+  disabled?: boolean
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <div className={`relative min-w-0 ${className}`}>
+      <select
+        className={`${inputStyles} cursor-pointer appearance-none truncate pr-9`}
+        value={value}
+        disabled={disabled}
+        aria-label={label}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {children}
+      </select>
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500">
+        <path d="M4 6l4 4 4-4" />
+      </svg>
+    </div>
+  )
+}
 
 export function NewRun({
   onCancel,
@@ -207,13 +239,13 @@ export function NewRun({
               The coach tunes one of your own prompt sets. Create one from the dashboard first (Prompt set → New).
             </Banner>
           ) : (
-            <select className={SELECT} value={setId} onChange={(e) => setSetId(e.target.value)} aria-label="Prompt set">
+            <Select value={setId} onChange={setSetId} label="Prompt set">
               {sets.map((set) => (
                 <option key={set.id} value={set.id}>
                   {set.tag}
                 </option>
               ))}
-            </select>
+            </Select>
           )}
         </Card>
 
@@ -230,13 +262,13 @@ export function NewRun({
             />
           </div>
           {profileMode === 'saved' ? (
-            <select className={SELECT} value={profileId} onChange={(e) => setProfileId(e.target.value)} aria-label="Profile">
+            <Select value={profileId} onChange={setProfileId} label="Profile">
               {profiles.map((profile) => (
                 <option key={profile.id} value={profile.id}>
                   {profile.title}
                 </option>
               ))}
-            </select>
+            </Select>
           ) : (
             <div className="space-y-2">
               <div className="flex gap-2">
@@ -275,12 +307,12 @@ export function NewRun({
             <StepTitle n={3} title="The interview" hint={source ?? 'Every turn starts with who said it.'} />
             <div className="flex items-center gap-2">
               {sessions && sessions.length ? (
-                <select
-                  className={`${SELECT} h-8 w-56 py-0 text-xs`}
+                <Select
+                  className="w-56 [&>select]:h-8 [&>select]:py-0 [&>select]:text-xs"
                   value=""
                   disabled={loadingSession}
-                  aria-label="Use a recorded session"
-                  onChange={(e) => void fromSession(e.target.value)}
+                  label="Use a recorded session"
+                  onChange={(id) => void fromSession(id)}
                 >
                   <option value="">{loadingSession ? 'Loading…' : 'Use a recorded session…'}</option>
                   {sessions.map((row) => (
@@ -289,7 +321,7 @@ export function NewRun({
                       {row.profile ? ` · ${row.profile.title}` : ''} · {row.turn_count} lines
                     </option>
                   ))}
-                </select>
+                </Select>
               ) : null}
               <Button
                 onClick={() =>
@@ -392,12 +424,12 @@ function Shell({ onCancel, children }: { onCancel: () => void; children: ReactNo
 
 function StepTitle({ n, title, hint }: { n: number; title: string; hint?: string }) {
   return (
-    <div className="flex items-baseline gap-2">
+    <div className="flex min-w-0 flex-1 items-baseline gap-2">
       <span className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded-full bg-accent-500/20 text-[11px] font-semibold text-accent-300">
         {n}
       </span>
-      <h3 className="text-[14px] font-semibold tracking-tight text-zinc-100">{title}</h3>
-      {hint ? <span className="truncate text-xs text-zinc-500">{hint}</span> : null}
+      <h3 className="shrink-0 whitespace-nowrap text-[14px] font-semibold tracking-tight text-zinc-100">{title}</h3>
+      {hint ? <span className="min-w-0 truncate text-xs text-zinc-500">{hint}</span> : null}
     </div>
   )
 }

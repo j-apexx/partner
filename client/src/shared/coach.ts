@@ -238,8 +238,10 @@ export type ExchangeEdit = Pick<
 >
 
 /**
- * Exchange `i` and the one after it as one: a follow-up that belongs to the same question. The
- * follow-up's turns join the answer, which is what the candidate was still answering.
+ * Exchange `i` and the one after it as one: a follow-up that belongs to the same question. Both
+ * answers become the answer; the follow-up question stays in the transcript between them, as
+ * context. (It cannot join the question: the server wants every answer turn after every
+ * question turn, and drops an exchange that is not.)
  */
 export function mergeWithNext(exchanges: ExchangeEdit[], i: number): ExchangeEdit[] {
   const a = exchanges[i]
@@ -247,9 +249,6 @@ export function mergeWithNext(exchanges: ExchangeEdit[], i: number): ExchangeEdi
   if (!a || !b) return exchanges
   const merged: ExchangeEdit = {
     ...a,
-    // The server requires answer turns to be the candidate's, so the follow-up's question turns
-    // stay questions of the merged exchange.
-    question_turns: [...a.question_turns, ...b.question_turns],
     answer_turns: [...a.answer_turns, ...b.answer_turns],
     reaction_turn: b.reaction_turn,
   }
@@ -362,6 +361,9 @@ export function reduce(view: CoachView, frame: CoachEventFrame): CoachView {
     const item = { seq: frame.seq, at: frame.at, kind: frame.kind, text, tone }
     next.activity = [...next.activity, item].slice(-ACTIVITY_LIMIT)
   }
+
+  // What the model was writing is done once anything it was writing for is stored.
+  if (frame.seq !== null && frame.kind !== 'note' && frame.kind !== 'override') next.progress = null
 
   switch (frame.kind) {
     case 'status': {
@@ -584,32 +586,55 @@ export function bestRound(rounds: CoachRound[] | undefined): CoachRound | null {
 
 // ---------------------------------------------------------------- diff
 
-export interface DiffLine {
+export interface DiffWord {
   op: 'same' | 'add' | 'del'
   text: string
 }
 
-/** A line diff of `before` to `after`: the longest common subsequence, then the rest. */
-export function diffLines(before: string, after: string): DiffLine[] {
-  const a = before.split('\n')
-  const b = after.split('\n')
-  // Trim the common head and tail first: a rewrite usually keeps most of a prompt, and the
-  // table below is only built for what changed.
+/**
+ * A word diff of `before` to `after`, whitespace kept: for a changed paragraph, where a line diff
+ * can only say the whole thing went and came back.
+ */
+export function diffWords(before: string, after: string): DiffWord[] {
+  const a = before.split(/(\s+)/).filter(Boolean)
+  const b = after.split(/(\s+)/).filter(Boolean)
+  const out: DiffWord[] = []
+  for (const piece of lcsDiff(a, b)) {
+    const last = out[out.length - 1]
+    if (last && last.op === piece.op) last.text += piece.text
+    else out.push({ ...piece })
+  }
+  return out
+}
+
+/**
+ * How much of the new text was kept from the old, by non-space characters, from 0 to 1. Below
+ * about half, a word diff is mostly noise and the block reads better as old and new whole.
+ */
+export function keptShare(words: DiffWord[]): number {
+  let kept = 0
+  let total = 0
+  for (const word of words) {
+    if (word.op === 'del') continue
+    const size = word.text.replace(/\s+/g, '').length
+    total += size
+    if (word.op === 'same') kept += size
+  }
+  return total === 0 ? 1 : kept / total
+}
+
+/** Longest-common-subsequence diff of two token lists, common head and tail trimmed first. */
+function lcsDiff(a: string[], b: string[]): DiffWord[] {
   let head = 0
   while (head < a.length && head < b.length && a[head] === b[head]) head += 1
   let tail = 0
-  while (
-    tail < a.length - head &&
-    tail < b.length - head &&
-    a[a.length - 1 - tail] === b[b.length - 1 - tail]
-  ) {
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
     tail += 1
   }
   const midA = a.slice(head, a.length - tail)
   const midB = b.slice(head, b.length - tail)
   const n = midA.length
   const m = midB.length
-  // lcs(i, j): the longest common run of midA[i:] and midB[j:], in one flat table.
   const table = new Int32Array((n + 1) * (m + 1))
   const lcs = (i: number, j: number) => table[i * (m + 1) + j] ?? 0
   for (let i = n - 1; i >= 0; i -= 1) {
@@ -617,7 +642,7 @@ export function diffLines(before: string, after: string): DiffLine[] {
       table[i * (m + 1) + j] = midA[i] === midB[j] ? lcs(i + 1, j + 1) + 1 : Math.max(lcs(i + 1, j), lcs(i, j + 1))
     }
   }
-  const out: DiffLine[] = a.slice(0, head).map((text) => ({ op: 'same', text }))
+  const out: DiffWord[] = a.slice(0, head).map((text) => ({ op: 'same', text }))
   let i = 0
   let j = 0
   while (i < n && j < m) {
@@ -639,4 +664,14 @@ export function diffLines(before: string, after: string): DiffLine[] {
   for (; j < m; j += 1) out.push({ op: 'add', text: midB[j] ?? '' })
   for (const text of a.slice(a.length - tail)) out.push({ op: 'same', text })
   return out
+}
+
+export interface DiffLine {
+  op: 'same' | 'add' | 'del'
+  text: string
+}
+
+/** A line diff of `before` to `after`: the longest common subsequence, then the rest. */
+export function diffLines(before: string, after: string): DiffLine[] {
+  return lcsDiff(before.split('\n'), after.split('\n'))
 }

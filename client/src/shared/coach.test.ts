@@ -5,8 +5,10 @@ import {
   bestRound,
   detectSpeakers,
   diffLines,
+  diffWords,
   initialView,
   isLabelled,
+  keptShare,
   mergeWithNext,
   ready,
   reduce,
@@ -116,8 +118,10 @@ describe('mergeWithNext', () => {
       ],
       0,
     )
+    // The follow-up question (turn 2) stays between the answers as context: the server drops an
+    // exchange with an answer turn before one of its question turns.
     expect(merged).toEqual([
-      { question_turns: [0, 2], answer_turns: [1, 3], reaction_turn: 4, kind: 'x', topic: '', question: 'a' },
+      { question_turns: [0], answer_turns: [1, 3], reaction_turn: 4, kind: 'x', topic: '', question: 'a' },
     ])
   })
 })
@@ -260,6 +264,14 @@ describe('reduce', () => {
     expect(shownStatus(view)).toBe('running')
   })
 
+  it('drops the "writing" line once what it was writing for arrives', () => {
+    let view = initialView(run())
+    view = reduce(view, event('progress', { label: 'grading answer 1', chars: 1200 }, false))
+    expect(view.progress?.label).toBe('grading answer 1')
+    view = reduce(view, event('status', { status: 'waiting', phase: 'review' }))
+    expect(view.progress).toBeNull()
+  })
+
   it('records a conflict, and clears it once applied', () => {
     let view = initialView(run())
     view = reduce(view, event('conflict', { message: 'the set was edited' }))
@@ -279,6 +291,25 @@ describe('bestRound', () => {
     expect(bestRound(rounds)?.n).toBe(2)
     expect(bestRound([rounds[0]!])?.n).toBe(1)
     expect(bestRound([])).toBeNull()
+  })
+})
+
+describe('diffWords', () => {
+  it('marks the words that changed inside a paragraph', () => {
+    const before = 'Keep it under 150 words.'
+    const after = 'Keep it under 120 words, always.'
+    const words = diffWords(before, after)
+    expect(words[0]).toEqual({ op: 'same', text: 'Keep it under ' })
+    expect(words.filter((w) => w.op !== 'add').map((w) => w.text).join('')).toBe(before)
+    expect(words.filter((w) => w.op !== 'del').map((w) => w.text).join('')).toBe(after)
+    expect(words.filter((w) => w.op === 'del').map((w) => w.text)).toContain('150')
+    expect(words.filter((w) => w.op === 'add').map((w) => w.text)).toContain('120')
+  })
+
+  it('tells a small edit from a rewrite', () => {
+    expect(keptShare(diffWords('Keep it under 150 words.', 'Keep it under 120 words.'))).toBeGreaterThan(0.5)
+    expect(keptShare(diffWords('Speak as the candidate.', 'Answer with one concrete example from your past.'))).toBeLessThan(0.5)
+    expect(keptShare([])).toBe(1)
   })
 })
 

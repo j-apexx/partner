@@ -201,7 +201,8 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
               { key: 'activity', label: 'Activity' },
             ]}
           />
-          <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          {/* Keyed by tab, so each tab opens at its top rather than at the last one's scroll. */}
+          <div key={tab} className="min-h-0 flex-1 overflow-y-auto p-4">
             {tab === 'overview' ? (
               <OverviewTab view={view} />
             ) : tab === 'questions' ? (
@@ -363,7 +364,7 @@ function ActivityTab({
   const tone = { info: 'text-zinc-300', good: 'text-emerald-300', bad: 'text-red-300', warn: 'text-amber-300', you: 'text-accent-300' }
 
   return (
-    <div className="flex h-full flex-col gap-3">
+    <div className="flex min-h-full flex-col gap-3">
       {streaming.length ? (
         <div className="space-y-2">
           {streaming.map((r) => (
@@ -381,11 +382,11 @@ function ActivityTab({
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 space-y-1">
+      <div className="flex-1 space-y-1">
         {view.activity.length === 0 ? <p className="text-sm text-zinc-500">Nothing yet.</p> : null}
         {view.activity.map((item, i) => (
           <div key={`${item.seq ?? 'live'}-${i}`} className="flex gap-3 text-[12.5px] leading-relaxed">
-            <span className="w-14 shrink-0 font-mono text-[11px] text-zinc-600">
+            <span className="w-[4.5rem] shrink-0 whitespace-nowrap pt-px font-mono text-[11px] text-zinc-600">
               {new Date(item.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
             </span>
             <span className={tone[item.tone]}>{item.text}</span>
@@ -395,7 +396,8 @@ function ActivityTab({
       </div>
 
       {working ? (
-        <div className="shrink-0 space-y-1.5 border-t border-white/[0.06] pt-3">
+        // Pinned to the bottom of the tab, over the feed as it scrolls.
+        <div className="sticky -bottom-4 -mx-4 -mb-4 shrink-0 space-y-1.5 border-t border-white/[0.06] bg-zinc-900 px-4 pb-4 pt-3">
           <p className="text-xs text-zinc-500">
             Steer the coach: “focus on the system design answers”, “I prefer shorter answers”. It reads notes before
             rewriting the prompts.
