@@ -39,6 +39,9 @@ dependencies = [
     # Password hashing for the users table. argon2id hashes are self-describing, so there is
     # no algorithm column and a bcrypt hash would verify through the same dispatch.
     "argon2-cffi>=23.1,<26",
+    # AES for scripts/mega_db.py, which backs the database up to Mega and imports it back:
+    # Mega encrypts every file on the client, so the script has to as well.
+    "cryptography>=42,<51",
     "meeting-protocol",
 ]
 

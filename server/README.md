@@ -484,7 +484,7 @@ the server and its migrations cannot disagree about which database they mean. If
 missing; the server itself compares its applied revision against head at startup and **disables
 the Postgres half with a loud log line** rather than writing against a schema it does not match.
 
-**Backups.** `python3 scripts/mega_db.py` asks whether to back up or import, then for a Mega
+**Backups.** `uv run python scripts/mega_db.py` asks whether to back up or import, then for a Mega
 account. A backup is a `pg_dump` uploaded to the root of the drive as `Partner` (the previous one
 goes to the Rubbish Bin); an import restores `Partner` over `MS_DATABASE_URL` in one transaction,
 after saving the current database to `~/meeting-support-backups/`. Stop the server first.

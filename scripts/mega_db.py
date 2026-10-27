@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["cryptography>=3.4"]
-# ///
 """Back up the database to Mega, or import it back from there.
 
-usage: python3 scripts/mega_db.py [ENV_FILE]        (ENV_FILE defaults to server/.env)
+usage, from the repository root: uv run python scripts/mega_db.py [ENV_FILE]
+       (ENV_FILE defaults to server/.env)
 
 It asks what to do, then for the Mega account's email and password (and a two-factor code
 when the account has one):
@@ -19,8 +16,9 @@ when the account has one):
              Stop the server before importing (pm2 stop msupport); it holds locks the import
              has to wait for.
 
-Needs pg_dump and pg_restore (the postgresql-client package) and the `cryptography` package
-(python3-cryptography on Ubuntu). Mega encrypts the file on this machine before it is sent,
+Needs pg_dump and pg_restore (the postgresql-client package). Its one Python package,
+`cryptography`, is a server dependency in server/pyproject.toml, so `uv run` (or `make install`)
+provides it. Mega encrypts the file on this machine before it is sent,
 with a key only the account can open; the dump itself holds live provider API keys.
 
 Mega is spoken to directly rather than through a library or MEGAcmd: the Python libraries are
@@ -52,7 +50,7 @@ try:
     from cryptography.hazmat.backends import default_backend
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 except ImportError:  # pragma: no cover - depends on the machine
-    sys.exit("This needs the cryptography package: apt install python3-cryptography")
+    sys.exit("The cryptography package is missing. Run this with: uv run python scripts/mega_db.py")
 
 FILE_NAME = "Partner"
 # Python 3.10 has no datetime.UTC.
