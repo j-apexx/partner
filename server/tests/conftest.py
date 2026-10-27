@@ -13,9 +13,13 @@ import pytest
 from meeting_protocol import SAMPLE_RATE
 from passwords import hash_password
 from store.control import (
+    COACH_ACTIVE_STATUSES,
     NULL_CONTROL,
     Account,
     AskRow,
+    CoachEventRow,
+    CoachRunRow,
+    CoachRunSummary,
     ConnectionRow,
     Credentials,
     LastAdmin,
@@ -23,6 +27,7 @@ from store.control import (
     MeetingRow,
     ProfileRow,
     PromptSetRow,
+    PromptSetVersionRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -650,6 +655,11 @@ class FakeControlStore:
         self.profiles: dict[uuid.UUID, tuple[uuid.UUID, ProfileRow]] = {}
         #: Prompt sets, each with the account that owns it.
         self.prompt_sets: dict[uuid.UUID, tuple[uuid.UUID, PromptSetRow]] = {}
+        #: Every prompt set version, each with its owner, oldest first.
+        self.versions: list[tuple[uuid.UUID, PromptSetVersionRow]] = []
+        #: Coach runs and their events.
+        self.coach_runs: dict[uuid.UUID, CoachRunRow] = {}
+        self.coach_events: dict[uuid.UUID, dict[int, CoachEventRow]] = {}
 
     def _touch(self, by) -> None:
         self.written = True
@@ -940,26 +950,165 @@ class FakeControlStore:
         tag=None,
         answer_contract=None,
         quick_contract=None,
+        source="manual",
+        coach_run_id=None,
         now=None,
     ):
         row = self._prompt_set(prompt_set_id, owner_id)
         if row is None:
             return None
-        changes = {"updated_at": now or datetime.now(UTC)}
+        now = now or datetime.now(UTC)
+        changes = {"updated_at": now}
         if tag is not None:
             changes["tag"] = tag
         if answer_contract is not None:
             changes["answer_contract"] = answer_contract
         if quick_contract is not None:
             changes["quick_contract"] = quick_contract
-        self.prompt_sets[prompt_set_id] = (owner_id, replace(row, **changes))
-        return self.prompt_sets[prompt_set_id][1]
+        mine = [v for _, v in self.versions if v.prompt_set_id == prompt_set_id]
+        if not mine:
+            self._add_version(owner_id, row, 1, "initial", None, row.updated_at)
+        after = replace(row, **changes)
+        self.prompt_sets[prompt_set_id] = (owner_id, after)
+        version = self._add_version(
+            owner_id, after, len(mine) + (1 if mine else 2), source, coach_run_id, now
+        )
+        return replace(after, version_id=version.id)
+
+    def _add_version(self, owner_id, row, version_no, source, coach_run_id, at):
+        version = PromptSetVersionRow(
+            id=uuid.uuid4(),
+            prompt_set_id=row.id,
+            version_no=version_no,
+            tag=row.tag,
+            answer_contract=row.answer_contract,
+            quick_contract=row.quick_contract,
+            source=source,
+            coach_run_id=coach_run_id,
+            created_at=at,
+        )
+        self.versions.append((owner_id, version))
+        return version
 
     async def delete_prompt_set(self, prompt_set_id, *, owner_id):
         if self._prompt_set(prompt_set_id, owner_id) is None:
             return False
         del self.prompt_sets[prompt_set_id]
+        self.versions = [(o, v) for o, v in self.versions if v.prompt_set_id != prompt_set_id]
         return True
+
+    async def list_prompt_set_versions(self, prompt_set_id, *, owner_id):
+        if self._prompt_set(prompt_set_id, owner_id) is None:
+            return None
+        mine = [v for _, v in self.versions if v.prompt_set_id == prompt_set_id]
+        return sorted(mine, key=lambda v: v.version_no, reverse=True)
+
+    async def get_prompt_set_version(self, version_id, *, owner_id):
+        for owner, version in self.versions:
+            if version.id == version_id and owner == owner_id:
+                return version
+        return None
+
+    # ------------------------------------------------------------------ the interview coach
+
+    async def create_coach_run(self, owner_id, *, now=None, **fields):
+        now = now or datetime.now(UTC)
+        row = CoachRunRow(
+            id=uuid.uuid4(),
+            user_id=owner_id,
+            status="queued",
+            phase="intake",
+            state={},
+            usage={},
+            error=None,
+            applied_version_id=None,
+            created_at=now,
+            updated_at=now,
+            finished_at=None,
+            **fields,
+        )
+        self.coach_runs[row.id] = row
+        return row
+
+    async def get_coach_run(self, run_id, *, owner_id=None):
+        row = self.coach_runs.get(run_id)
+        if row is None or (owner_id is not None and row.user_id != owner_id):
+            return None
+        return row
+
+    async def list_coach_runs(self, owner_id, *, limit=100):
+        rows = sorted(
+            (r for r in self.coach_runs.values() if r.user_id == owner_id),
+            key=lambda r: r.created_at,
+            reverse=True,
+        )[:limit]
+        return [
+            CoachRunSummary(
+                id=r.id,
+                prompt_set_id=r.prompt_set_id,
+                prompt_set_tag=r.prompt_set_tag,
+                status=r.status,
+                phase=r.phase,
+                profile_title=r.profile_title,
+                summary=r.state.get("summary") or {},
+                error=r.error,
+                applied_version_id=r.applied_version_id,
+                created_at=r.created_at,
+                updated_at=r.updated_at,
+                finished_at=r.finished_at,
+            )
+            for r in rows
+        ]
+
+    async def list_finished_coach_runs_for_set(self, prompt_set_id, *, owner_id, limit):
+        rows = [
+            r
+            for r in self.coach_runs.values()
+            if r.prompt_set_id == prompt_set_id
+            and r.user_id == owner_id
+            and r.status == "completed"
+        ]
+        return sorted(rows, key=lambda r: r.created_at, reverse=True)[:limit]
+
+    async def update_coach_run(self, run_id, *, finished=False, now=None, **fields):
+        row = self.coach_runs.get(run_id)
+        if row is None:
+            return
+        now = now or datetime.now(UTC)
+        changes = {name: value for name, value in fields.items() if value is not None}
+        changes["updated_at"] = now
+        if finished:
+            changes["finished_at"] = now
+        self.coach_runs[run_id] = replace(row, **changes)
+
+    async def delete_coach_run(self, run_id, *, owner_id):
+        if await self.get_coach_run(run_id, owner_id=owner_id) is None:
+            return False
+        del self.coach_runs[run_id]
+        self.coach_events.pop(run_id, None)
+        return True
+
+    async def count_coach_runs_since(self, owner_id, since):
+        return sum(
+            1 for r in self.coach_runs.values() if r.user_id == owner_id and r.created_at >= since
+        )
+
+    async def interrupt_coach_runs(self, *, now=None):
+        count = 0
+        for run_id, row in list(self.coach_runs.items()):
+            if row.status in COACH_ACTIVE_STATUSES:
+                self.coach_runs[run_id] = replace(row, status="interrupted")
+                count += 1
+        return count
+
+    async def append_coach_events(self, run_id, events):
+        stored = self.coach_events.setdefault(run_id, {})
+        for event in events:
+            stored.setdefault(event.seq, event)
+
+    async def list_coach_events(self, run_id, *, after_seq=0, limit=10000):
+        stored = self.coach_events.get(run_id, {})
+        return [stored[seq] for seq in sorted(stored) if seq > after_seq][:limit]
 
 
 class BoomRecorder(FakeRecorder):

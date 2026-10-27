@@ -183,3 +183,45 @@ def test_only_an_admin_reads_someone_elses_sets():
         )
     assert response.status_code == 403
     assert missing.status_code == 404
+
+
+def test_every_change_is_a_version_and_any_version_can_be_restored():
+    client, _ = client_on("max")
+    with client:
+        headers = headers_for(client, VIEWER)
+        row = client.post("/v1/prompt-sets", json=A_SET, headers=headers).json()
+        base = f"/v1/prompt-sets/{row['id']}"
+        assert client.get(f"{base}/versions", headers=headers).json() == {"versions": []}
+
+        client.patch(base, json={"answer_contract": "Two lines."}, headers=headers)
+        client.patch(base, json={"answer_contract": "Three lines."}, headers=headers)
+        versions = client.get(f"{base}/versions", headers=headers).json()["versions"]
+        # The text before the first change is kept, then one version per change, newest first.
+        assert [(v["version_no"], v["source"], v["answer_contract"]) for v in versions] == [
+            (3, "manual", "Three lines."),
+            (2, "manual", "Two lines."),
+            (1, "initial", "One line."),
+        ]
+
+        restored = client.post(f"{base}/versions/{versions[-1]['id']}/restore", headers=headers)
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["answer_contract"] == "One line."
+        latest = client.get(f"{base}/versions", headers=headers).json()["versions"][0]
+        assert (latest["version_no"], latest["source"]) == (4, "restore")
+
+
+def test_versions_are_the_owners_only():
+    client, control = client_on("max")
+    with client:
+        headers = headers_for(client, VIEWER)
+        row = client.post("/v1/prompt-sets", json=A_SET, headers=headers).json()
+        client.patch(f"/v1/prompt-sets/{row['id']}", json={"tag": "Renamed"}, headers=headers)
+        version_id = control.versions[0][1].id
+        other = next(email for email in control.accounts if email != VIEWER)
+        asyncio.run(control.update_user(control.accounts[other].account.id, plan="max"))
+        theirs = headers_for(client, other)
+        assert (
+            client.get(f"/v1/prompt-sets/{row['id']}/versions", headers=theirs).status_code == 404
+        )
+        restore = f"/v1/prompt-sets/{row['id']}/versions/{version_id}/restore"
+        assert client.post(restore, headers=theirs).status_code == 404

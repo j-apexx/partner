@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from config import Settings
 from passwords import hash_password
 from store.backend import StorePersistence, build_persistence
-from store.control import ControlUnavailable, LastAdmin, ProfileSnapshot
+from store.control import CoachEventRow, ControlUnavailable, LastAdmin, ProfileSnapshot
 from store.control_db import PostgresControlStore
 from store.db import Database, create_engine
 from store.models import User, meeting_id_for
@@ -60,6 +60,9 @@ ALEMBIC_INI = REPO_ROOT / "server" / "alembic.ini"
 
 TABLES = (
     "answer_stages",
+    "coach_events",
+    "coach_runs",
+    "prompt_set_versions",
     "asks",
     "auth_tokens",
     "llm_config",
@@ -1841,4 +1844,120 @@ async def test_a_meeting_keeps_its_profile_copy_through_edits_deletes_and_reconn
         assert listed[0].profile_title == "Backend"
     finally:
         await db.close()
+        await engine.dispose()
+
+
+# ------------------------------------------------------------ prompt set history and the coach
+
+
+async def test_prompt_set_changes_are_versioned_in_order():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        row = await control.create_prompt_set(
+            user.id, tag="Terse", answer_contract="One line.", quick_contract="Hi."
+        )
+        assert await control.list_prompt_set_versions(row.id, owner_id=user.id) == []
+        first = await control.update_prompt_set(row.id, owner_id=user.id, answer_contract="Two.")
+        second = await control.update_prompt_set(
+            row.id, owner_id=user.id, quick_contract="Yo.", source="coach"
+        )
+        assert first is not None and second is not None and second.version_id is not None
+        versions = await control.list_prompt_set_versions(row.id, owner_id=user.id)
+        assert [
+            (v.version_no, v.source, v.answer_contract, v.quick_contract) for v in versions
+        ] == [
+            (3, "coach", "Two.", "Yo."),
+            (2, "manual", "Two.", "Hi."),
+            (1, "initial", "One line.", "Hi."),
+        ]
+        assert versions[0].id == second.version_id
+        other = await _a_user(control)
+        assert await control.list_prompt_set_versions(row.id, owner_id=other.id) is None
+        assert await control.get_prompt_set_version(versions[0].id, owner_id=other.id) is None
+    finally:
+        await engine.dispose()
+
+
+async def test_a_coach_run_round_trips_with_its_events():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        prompt_set = await control.create_prompt_set(
+            user.id, tag="Terse", answer_contract="One line.", quick_contract="Hi."
+        )
+        run = await control.create_coach_run(
+            user.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_tag=prompt_set.tag,
+            profile_title="Senior SWE",
+            profile_content="Ten years of Go.",
+            transcript="They: Hi\nYou: Hello",
+            baseline_answer_contract=prompt_set.answer_contract,
+            baseline_quick_contract=prompt_set.quick_contract,
+            options={"auto_run": True},
+        )
+        assert run.status == "queued"
+        await control.update_coach_run(
+            run.id, status="completed", state={"summary": {"delta": 1.2}}, finished=True
+        )
+        stored = await control.get_coach_run(run.id, owner_id=user.id)
+        assert stored is not None and stored.status == "completed" and stored.finished_at
+        [summary] = await control.list_coach_runs(user.id)
+        assert summary.summary == {"delta": 1.2}
+        assert await control.count_coach_runs_since(user.id, run.created_at) == 1
+        finished = await control.list_finished_coach_runs_for_set(
+            prompt_set.id, owner_id=user.id, limit=5
+        )
+        assert [r.id for r in finished] == [run.id]
+
+        now = datetime.now(UTC)
+        await control.append_coach_events(
+            run.id,
+            [CoachEventRow(seq=n, type="log", payload={"n": n}, at=now) for n in (1, 2, 3)],
+        )
+        # A replayed seq is ignored, not an error.
+        await control.append_coach_events(
+            run.id, [CoachEventRow(seq=2, type="log", payload={"n": 99}, at=now)]
+        )
+        events = await control.list_coach_events(run.id, after_seq=1)
+        assert [(e.seq, e.payload["n"]) for e in events] == [(2, 2), (3, 3)]
+
+        other = await _a_user(control)
+        assert await control.get_coach_run(run.id, owner_id=other.id) is None
+        assert not await control.delete_coach_run(run.id, owner_id=other.id)
+        assert await control.delete_coach_run(run.id, owner_id=user.id)
+        assert await control.list_coach_events(run.id) == []
+    finally:
+        await engine.dispose()
+
+
+async def test_a_restart_interrupts_active_coach_runs_only():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        user = await _a_user(control)
+        prompt_set = await control.create_prompt_set(
+            user.id, tag="T", answer_contract="A.", quick_contract="Q."
+        )
+        fields = dict(
+            prompt_set_id=prompt_set.id,
+            prompt_set_tag="T",
+            profile_title="P",
+            profile_content="C",
+            transcript="They: Hi",
+            baseline_answer_contract="A.",
+            baseline_quick_contract="Q.",
+            options={},
+        )
+        running = await control.create_coach_run(user.id, **fields)
+        done = await control.create_coach_run(user.id, **fields)
+        await control.update_coach_run(running.id, status="waiting")
+        await control.update_coach_run(done.id, status="completed")
+        assert await control.interrupt_coach_runs() == 1
+        assert (await control.get_coach_run(running.id)).status == "interrupted"
+        assert (await control.get_coach_run(done.id)).status == "completed"
+    finally:
         await engine.dispose()

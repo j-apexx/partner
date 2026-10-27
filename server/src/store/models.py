@@ -267,6 +267,138 @@ class PromptSet(Base):
     )
 
 
+class PromptSetVersion(Base):
+    """One saved state of a prompt set: what it said before a change, or after one.
+
+    Written on every change to a set, by hand or by the Interview Coach, so a set's history is
+    complete and any version can be restored. The first change to a set that has no versions yet
+    also snapshots what it said *before* that change (``source = 'initial'``), so a set created
+    before this table existed still gets its original text back on a rollback.
+    """
+
+    __tablename__ = "prompt_set_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    prompt_set_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("prompt_sets.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    #: 1, 2, 3... per set, in the order the versions were written.
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    tag: Mapped[str] = mapped_column(Text, nullable=False)
+    answer_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    quick_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    #: What wrote it: the set as it was before its first recorded change, a hand edit, the
+    #: Interview Coach, or a restore of an earlier version.
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The coach run that wrote it, for ``source = 'coach'``. SET NULL: deleting a run's
+    #: history must not delete the prompt history it produced.
+    coach_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("coach_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("prompt_set_id", "version_no"),
+        CheckConstraint("source IN ('initial', 'manual', 'coach', 'restore')", name="source"),
+    )
+
+
+#: What a coach run can be doing. `waiting` is a checkpoint: the run is parked until the user
+#: answers. `interrupted` is a run the server stopped under (a restart); it can be resumed.
+COACH_STATUSES = (
+    "queued",
+    "running",
+    "waiting",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+)
+
+
+class CoachRun(Base):
+    """One run of the Interview Coach: an interview, graded, replayed, and a prompt set tuned.
+
+    Everything the run was given is copied in (the profile, the transcript, the prompt set's
+    text at the start), so the record says what it was run on even after the profile or set is
+    edited or deleted. Everything the run produced -- the exchanges with their grades and
+    replays, every candidate prompt with its verification -- is one JSONB document, ``state``,
+    rewritten as the run goes: it is read and written whole, never queried into, and keeping it
+    one document is what makes "resume from where it stopped" a single read.
+    """
+
+    __tablename__ = "coach_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    #: The set being tuned. SET NULL: the run's record outlives the set.
+    prompt_set_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("prompt_sets.id", ondelete="SET NULL"), nullable=True
+    )
+    #: The set's tag when the run started, for the history list after the set is gone.
+    prompt_set_tag: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'queued'"))
+    phase: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'intake'"))
+    profile_title: Mapped[str] = mapped_column(Text, nullable=False)
+    profile_content: Mapped[str] = mapped_column(Text, nullable=False)
+    transcript: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The set's two contracts as they were when the run started: the baseline.
+    baseline_answer_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    baseline_quick_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    options: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'"))
+    state: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'"))
+    #: Tokens spent on the coach's own model, `{"prompt": n, "completion": n, "calls": n}`.
+    usage: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'"))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The version this run wrote when the user applied its prompts, if they did.
+    applied_version_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(_TS, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in COACH_STATUSES) + ")", name="status"
+        ),
+        Index("coach_runs_user_id_created_at_idx", "user_id", created_at.desc()),
+    )
+
+
+class CoachEvent(Base):
+    """One entry of a coach run's activity log, in order.
+
+    The live view is these, streamed; a client that reconnects asks for everything after the
+    last ``seq`` it saw. Only events worth keeping are stored -- the token-by-token text of a
+    replayed answer is streamed but not written, its finished text is.
+    """
+
+    __tablename__ = "coach_events"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("coach_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True)
+    type: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'"))
+    at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+
+
 class LlmConfig(Base):
     """The one row of answer configuration this server reads at startup, if it has a database.
 

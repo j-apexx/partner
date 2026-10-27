@@ -13,6 +13,10 @@ set starts from in the client. The verdict line the pre-answer contract asks for
 server (``answers.take_quick_verdict``); a set whose quick prompt drops it simply never ends an
 ask early, which is the safe direction.
 
+**History**: every change writes a version (``prompt_set_versions``), by hand or by the Interview
+Coach, and ``GET /{id}/versions`` lists them; ``POST /{id}/versions/{vid}/restore`` puts one back,
+as a new version of its own.
+
 **Your own to change**: every route here filters on the account in SQL, and somebody else's set
 is the same 404 a missing one is, admins included. An admin can *read* any account's sets on the
 dashboard's Users page, through ``GET /v1/users/{id}/prompt-sets``. Every route here also
@@ -29,7 +33,7 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from auth import ControlDep, PromptSetsDep, error
-from store.control import PromptSetRow
+from store.control import PromptSetRow, PromptSetVersionRow
 from store.models import PROMPT_SET_CONTRACT_MAX, PROMPT_SET_TAG_MAX
 
 logger = logging.getLogger(__name__)
@@ -157,3 +161,50 @@ async def delete_prompt_set(
     if not await control.delete_prompt_set(prompt_set_id, owner_id=account.id):
         raise error(404, "unknown_prompt_set", "no prompt set with that id")
     return Response(status_code=204)
+
+
+def version_json(row: PromptSetVersionRow) -> dict:
+    return {
+        "id": str(row.id),
+        "prompt_set_id": str(row.prompt_set_id),
+        "version_no": row.version_no,
+        "tag": row.tag,
+        "answer_contract": row.answer_contract,
+        "quick_contract": row.quick_contract,
+        "source": row.source,
+        "coach_run_id": None if row.coach_run_id is None else str(row.coach_run_id),
+        "created_at": row.created_at,
+    }
+
+
+@router.get("/{prompt_set_id}/versions")
+async def list_versions(
+    prompt_set_id: uuid.UUID, control: ControlDep, account: PromptSetsDep
+) -> dict:
+    """Every saved state of the set, newest first. Empty until the set is first changed."""
+    rows = await control.list_prompt_set_versions(prompt_set_id, owner_id=account.id)
+    if rows is None:
+        raise error(404, "unknown_prompt_set", "no prompt set with that id")
+    return {"versions": [version_json(row) for row in rows]}
+
+
+@router.post("/{prompt_set_id}/versions/{version_id}/restore")
+async def restore_version(
+    prompt_set_id: uuid.UUID, version_id: uuid.UUID, control: ControlDep, account: PromptSetsDep
+) -> dict:
+    """Put a set back the way one of its versions had it. The restore is itself a version, so
+    it can be undone the same way."""
+    version = await control.get_prompt_set_version(version_id, owner_id=account.id)
+    if version is None or version.prompt_set_id != prompt_set_id:
+        raise error(404, "unknown_version", "no version with that id for this prompt set")
+    row = await control.update_prompt_set(
+        prompt_set_id,
+        owner_id=account.id,
+        tag=version.tag,
+        answer_contract=version.answer_contract,
+        quick_contract=version.quick_contract,
+        source="restore",
+    )
+    if row is None:
+        raise error(404, "unknown_prompt_set", "no prompt set with that id")
+    return prompt_set_json(row)

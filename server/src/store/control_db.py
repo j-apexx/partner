@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -28,8 +29,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from store.control import (
+    COACH_ACTIVE_STATUSES,
     Account,
     AskRow,
+    CoachEventRow,
+    CoachRunRow,
+    CoachRunSummary,
     ConnectionRow,
     Credentials,
     LastAdmin,
@@ -37,6 +42,7 @@ from store.control import (
     MeetingRow,
     ProfileRow,
     PromptSetRow,
+    PromptSetVersionRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -46,11 +52,14 @@ from store.models import (
     AnswerStage,
     Ask,
     AuthToken,
+    CoachEvent,
+    CoachRun,
     Connection,
     LlmConfig,
     Meeting,
     Profile,
     PromptSet,
+    PromptSetVersion,
     TranscriptTurn,
     User,
 )
@@ -451,9 +460,12 @@ class PostgresControlStore:
         tag: str | None = None,
         answer_contract: str | None = None,
         quick_contract: str | None = None,
+        source: str = "manual",
+        coach_run_id: uuid.UUID | None = None,
         now: datetime | None = None,
     ) -> PromptSetRow | None:
-        values: dict[str, Any] = {"updated_at": now or datetime.now(UTC)}
+        now = now or datetime.now(UTC)
+        values: dict[str, Any] = {"updated_at": now}
         if tag is not None:
             values["tag"] = tag
         if answer_contract is not None:
@@ -461,13 +473,57 @@ class PostgresControlStore:
         if quick_contract is not None:
             values["quick_contract"] = quick_contract
         async with self._session() as session, session.begin():
+            # Locked first, so two writers to one set number their versions one after the
+            # other rather than both taking the same `version_no`.
+            before = await session.scalar(
+                select(PromptSet)
+                .where(PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id)
+                .with_for_update()
+            )
+            if before is None:
+                return None
+            last = await session.scalar(
+                select(func.max(PromptSetVersion.version_no)).where(
+                    PromptSetVersion.prompt_set_id == prompt_set_id
+                )
+            )
+            version_no = last or 0
+            if last is None:
+                # The set's first recorded change: keep what it said before it.
+                version_no += 1
+                session.add(
+                    PromptSetVersion(
+                        prompt_set_id=prompt_set_id,
+                        user_id=owner_id,
+                        version_no=version_no,
+                        tag=before.tag,
+                        answer_contract=before.answer_contract,
+                        quick_contract=before.quick_contract,
+                        source="initial",
+                        created_at=before.updated_at,
+                    )
+                )
             row = await session.scalar(
                 update(PromptSet)
                 .where(PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id)
                 .values(**values)
                 .returning(PromptSet)
+                .execution_options(populate_existing=True)
             )
-            return None if row is None else _prompt_set_row(row)
+            version = PromptSetVersion(
+                prompt_set_id=prompt_set_id,
+                user_id=owner_id,
+                version_no=version_no + 1,
+                tag=row.tag,
+                answer_contract=row.answer_contract,
+                quick_contract=row.quick_contract,
+                source=source,
+                coach_run_id=coach_run_id,
+                created_at=now,
+            )
+            session.add(version)
+            await session.flush()
+            return replace(_prompt_set_row(row), version_id=version.id)
 
     async def delete_prompt_set(self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
         async with self._session() as session, session.begin():
@@ -477,6 +533,242 @@ class PostgresControlStore:
                 )
             )
             return bool(result.rowcount)
+
+    async def list_prompt_set_versions(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> list[PromptSetVersionRow] | None:
+        async with self._session() as session:
+            owned = await session.scalar(
+                select(PromptSet.id).where(
+                    PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id
+                )
+            )
+            if owned is None:
+                return None
+            rows = (
+                await session.scalars(
+                    select(PromptSetVersion)
+                    .where(PromptSetVersion.prompt_set_id == prompt_set_id)
+                    .order_by(PromptSetVersion.version_no.desc())
+                )
+            ).all()
+        return [_version_row(row) for row in rows]
+
+    async def get_prompt_set_version(
+        self, version_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> PromptSetVersionRow | None:
+        async with self._session() as session:
+            row = await session.scalar(
+                select(PromptSetVersion).where(
+                    PromptSetVersion.id == version_id, PromptSetVersion.user_id == owner_id
+                )
+            )
+        return None if row is None else _version_row(row)
+
+    # ------------------------------------------------------------------ the interview coach
+
+    async def create_coach_run(
+        self,
+        owner_id: uuid.UUID,
+        *,
+        prompt_set_id: uuid.UUID,
+        prompt_set_tag: str,
+        profile_title: str,
+        profile_content: str,
+        transcript: str,
+        baseline_answer_contract: str,
+        baseline_quick_contract: str,
+        options: dict,
+        now: datetime | None = None,
+    ) -> CoachRunRow:
+        now = now or datetime.now(UTC)
+        row = CoachRun(
+            user_id=owner_id,
+            prompt_set_id=prompt_set_id,
+            prompt_set_tag=prompt_set_tag,
+            status="queued",
+            phase="intake",
+            profile_title=profile_title,
+            profile_content=profile_content,
+            transcript=transcript,
+            baseline_answer_contract=baseline_answer_contract,
+            baseline_quick_contract=baseline_quick_contract,
+            options=options,
+            state={},
+            usage={},
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._session() as session, session.begin():
+            session.add(row)
+            await session.flush()
+            return _coach_run_row(row)
+
+    async def get_coach_run(
+        self, run_id: uuid.UUID, *, owner_id: uuid.UUID | None = None
+    ) -> CoachRunRow | None:
+        query = select(CoachRun).where(CoachRun.id == run_id)
+        if owner_id is not None:
+            query = query.where(CoachRun.user_id == owner_id)
+        async with self._session() as session:
+            row = await session.scalar(query)
+        return None if row is None else _coach_run_row(row)
+
+    async def list_coach_runs(
+        self, owner_id: uuid.UUID, *, limit: int = 100
+    ) -> list[CoachRunSummary]:
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        CoachRun.id,
+                        CoachRun.prompt_set_id,
+                        CoachRun.prompt_set_tag,
+                        CoachRun.status,
+                        CoachRun.phase,
+                        CoachRun.profile_title,
+                        CoachRun.state["summary"],
+                        CoachRun.error,
+                        CoachRun.applied_version_id,
+                        CoachRun.created_at,
+                        CoachRun.updated_at,
+                        CoachRun.finished_at,
+                    )
+                    .where(CoachRun.user_id == owner_id)
+                    .order_by(CoachRun.created_at.desc(), CoachRun.id)
+                    .limit(limit)
+                )
+            ).all()
+        return [
+            CoachRunSummary(
+                id=r[0],
+                prompt_set_id=r[1],
+                prompt_set_tag=r[2],
+                status=r[3],
+                phase=r[4],
+                profile_title=r[5],
+                summary=r[6] or {},
+                error=r[7],
+                applied_version_id=r[8],
+                created_at=r[9],
+                updated_at=r[10],
+                finished_at=r[11],
+            )
+            for r in rows
+        ]
+
+    async def list_finished_coach_runs_for_set(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID, limit: int
+    ) -> list[CoachRunRow]:
+        async with self._session() as session:
+            rows = (
+                await session.scalars(
+                    select(CoachRun)
+                    .where(
+                        CoachRun.prompt_set_id == prompt_set_id,
+                        CoachRun.user_id == owner_id,
+                        CoachRun.status == "completed",
+                    )
+                    .order_by(CoachRun.created_at.desc())
+                    .limit(limit)
+                )
+            ).all()
+        return [_coach_run_row(row) for row in rows]
+
+    async def update_coach_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        status: str | None = None,
+        phase: str | None = None,
+        state: dict | None = None,
+        usage: dict | None = None,
+        error: str | None = None,
+        applied_version_id: uuid.UUID | None = None,
+        finished: bool = False,
+        now: datetime | None = None,
+    ) -> None:
+        now = now or datetime.now(UTC)
+        values: dict[str, Any] = {"updated_at": now}
+        for name, value in (
+            ("status", status),
+            ("phase", phase),
+            ("state", state),
+            ("usage", usage),
+            ("error", error),
+            ("applied_version_id", applied_version_id),
+        ):
+            if value is not None:
+                values[name] = value
+        if finished:
+            values["finished_at"] = now
+        async with self._session() as session, session.begin():
+            await session.execute(update(CoachRun).where(CoachRun.id == run_id).values(**values))
+
+    async def delete_coach_run(self, run_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        async with self._session() as session, session.begin():
+            result = await session.execute(
+                delete(CoachRun).where(CoachRun.id == run_id, CoachRun.user_id == owner_id)
+            )
+            return bool(result.rowcount)
+
+    async def count_coach_runs_since(self, owner_id: uuid.UUID, since: datetime) -> int:
+        async with self._session() as session:
+            return int(
+                await session.scalar(
+                    select(func.count())
+                    .select_from(CoachRun)
+                    .where(CoachRun.user_id == owner_id, CoachRun.created_at >= since)
+                )
+                or 0
+            )
+
+    async def interrupt_coach_runs(self, *, now: datetime | None = None) -> int:
+        async with self._session() as session, session.begin():
+            result = await session.execute(
+                update(CoachRun)
+                .where(CoachRun.status.in_(sorted(COACH_ACTIVE_STATUSES)))
+                .values(status="interrupted", updated_at=now or datetime.now(UTC))
+            )
+            return int(result.rowcount or 0)
+
+    async def append_coach_events(self, run_id: uuid.UUID, events: list[CoachEventRow]) -> None:
+        if not events:
+            return
+        async with self._session() as session, session.begin():
+            await session.execute(
+                insert(CoachEvent)
+                .values(
+                    [
+                        {
+                            "run_id": run_id,
+                            "seq": event.seq,
+                            "type": event.type,
+                            "payload": event.payload,
+                            "at": event.at,
+                        }
+                        for event in events
+                    ]
+                )
+                .on_conflict_do_nothing()
+            )
+
+    async def list_coach_events(
+        self, run_id: uuid.UUID, *, after_seq: int = 0, limit: int = 10000
+    ) -> list[CoachEventRow]:
+        async with self._session() as session:
+            rows = (
+                await session.scalars(
+                    select(CoachEvent)
+                    .where(CoachEvent.run_id == run_id, CoachEvent.seq > after_seq)
+                    .order_by(CoachEvent.seq)
+                    .limit(limit)
+                )
+            ).all()
+        return [
+            CoachEventRow(seq=row.seq, type=row.type, payload=row.payload, at=row.at)
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------ the meeting record
 
@@ -739,6 +1031,44 @@ def _prompt_set_row(row: PromptSet) -> PromptSetRow:
         quick_contract=row.quick_contract,
         created_at=row.created_at,
         updated_at=row.updated_at,
+    )
+
+
+def _version_row(row: PromptSetVersion) -> PromptSetVersionRow:
+    return PromptSetVersionRow(
+        id=row.id,
+        prompt_set_id=row.prompt_set_id,
+        version_no=row.version_no,
+        tag=row.tag,
+        answer_contract=row.answer_contract,
+        quick_contract=row.quick_contract,
+        source=row.source,
+        coach_run_id=row.coach_run_id,
+        created_at=row.created_at,
+    )
+
+
+def _coach_run_row(row: CoachRun) -> CoachRunRow:
+    return CoachRunRow(
+        id=row.id,
+        user_id=row.user_id,
+        prompt_set_id=row.prompt_set_id,
+        prompt_set_tag=row.prompt_set_tag,
+        status=row.status,
+        phase=row.phase,
+        profile_title=row.profile_title,
+        profile_content=row.profile_content,
+        transcript=row.transcript,
+        baseline_answer_contract=row.baseline_answer_contract,
+        baseline_quick_contract=row.baseline_quick_contract,
+        options=dict(row.options or {}),
+        state=dict(row.state or {}),
+        usage=dict(row.usage or {}),
+        error=row.error,
+        applied_version_id=row.applied_version_id,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        finished_at=row.finished_at,
     )
 
 

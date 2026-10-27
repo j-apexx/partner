@@ -78,6 +78,15 @@ SCREEN_ANSWER_DEFAULT_MODELS: dict[str, str] = {
 #: text-only "Say hi" -- 3.6-flash dropped parts of the code, and gemini-flash-latest took 10s.
 #: A listed model is not a working one: a model that hangs shows up as `timeout` on the screen
 #: stage, and `screen_model` on the settings page overrides this without a deployment.
+#: Default model for the *Interview Coach* (see ``coach/``), per provider. The coach grades
+#: answers and rewrites prompts, which wants the strongest reasoner a provider has rather than
+#: the fastest: nothing it does is waited on by a candidate mid-sentence.
+COACH_DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.5-pro",
+    "groq": "openai/gpt-oss-120b",
+    "openrouter": "google/gemini-2.5-pro",
+}
+
 SCREEN_DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-3.5-flash",
     "groq": "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -471,6 +480,29 @@ class LlmSettings(BaseModel):
     #: clamped to that limit regardless, as a backstop.
     ask_context_chars: int = 12000
 
+    # ------------------------------------------------------------------ interview coach
+    # The Max plan's Interview Coach (``coach/``): grades a real interview, replays it through
+    # the answer stages above, and tunes the user's prompt set. Its own model calls -- the
+    # analysis, the grading, the rewriting -- go to this provider, on the same keys and the
+    # same rotation as the answers; the replays go through the answer stages as configured.
+    coach_provider: Literal["gemini", "groq", "openrouter"] = "gemini"
+    #: Empty means COACH_DEFAULT_MODELS for the provider.
+    coach_model: str = ""
+    #: Sent as `reasoning_effort`. Grading and rewriting prompts is where thinking pays.
+    coach_reasoning_effort: str = "high"
+    #: Patience for one of the coach's own requests, whole. A graded exchange or a rewritten
+    #: prompt pair is a long answer from a thinking model.
+    coach_timeout_s: float = 240.0
+    #: Rewrite-and-verify rounds before a run settles for "no verified improvement".
+    coach_max_rounds: int = Field(default=3, ge=1, le=6)
+    #: Runs one account may start per 24 hours. 0 means no limit.
+    coach_daily_runs: int = Field(default=5, ge=0)
+    #: Runs that may work at once, server-wide; the rest queue. They share the event loop
+    #: with live sessions, so this stays small.
+    coach_max_concurrent: int = Field(default=2, ge=1, le=10)
+    #: Questions one run replays or grades at once.
+    coach_concurrency: int = Field(default=3, ge=1, le=8)
+
     @field_validator(
         "answer_max_tokens",
         "answer_quick_max_tokens",
@@ -530,6 +562,15 @@ class LlmSettings(BaseModel):
             base_url=self.answer_quick_base_url,
             model=self.answer_quick_model,
             default_model=ANSWER_QUICK_DEFAULT_MODELS.get(self.answer_quick_provider, ""),
+        )
+
+    def coach_provider_config(self) -> tuple[str, tuple[str, ...], str]:
+        """The same, for the Interview Coach's own requests."""
+        return self._provider_config(
+            self.coach_provider,
+            base_url="",
+            model=self.coach_model,
+            default_model=COACH_DEFAULT_MODELS.get(self.coach_provider, ""),
         )
 
     def screen_provider_config(self) -> tuple[str, tuple[str, ...], str]:

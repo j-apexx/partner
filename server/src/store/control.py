@@ -62,6 +62,9 @@ PLANS: tuple[str, ...] = ("free", "pro", "max")
 #: The plans that may keep their own prompt sets (``/v1/prompt-sets``) and start a session
 #: with one. Every other plan is answered under the server's output contracts.
 PROMPT_SET_PLANS: frozenset[str] = frozenset({"pro", "max"})
+#: The plans that may run the Interview Coach (``/v1/coach``), which grades an interview and
+#: tunes a prompt set on it. Max only: it is the one feature that costs real model time per use.
+COACH_PLANS: frozenset[str] = frozenset({"max"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +109,11 @@ class Account:
     def has_prompt_sets(self) -> bool:
         """Whether this account's plan lets it keep and use its own prompt sets."""
         return self.plan in PROMPT_SET_PLANS
+
+    @property
+    def has_coach(self) -> bool:
+        """Whether this account's plan lets it run the Interview Coach."""
+        return self.plan in COACH_PLANS
 
     @property
     def display_name(self) -> str:
@@ -224,6 +232,87 @@ class PromptSetRow:
     quick_contract: str
     created_at: datetime
     updated_at: datetime
+    #: The version row an update wrote, on the row ``update_prompt_set`` returns; ``None``
+    #: everywhere else. Not part of the API shape.
+    version_id: uuid.UUID | None = None
+
+
+#: What can write a prompt set version. See ``store.models.PromptSetVersion``.
+VERSION_SOURCES: tuple[str, ...] = ("initial", "manual", "coach", "restore")
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSetVersionRow:
+    """One saved state of a prompt set. See ``store.models.PromptSetVersion``."""
+
+    id: uuid.UUID
+    prompt_set_id: uuid.UUID
+    version_no: int
+    tag: str
+    answer_contract: str
+    quick_contract: str
+    source: str
+    coach_run_id: uuid.UUID | None
+    created_at: datetime
+
+
+#: A coach run that is still going, in any of the ways it can be. On a restart every one of
+#: these becomes ``interrupted``: the task that was running it is gone.
+COACH_ACTIVE_STATUSES: frozenset[str] = frozenset({"queued", "running", "waiting", "paused"})
+
+
+@dataclass(frozen=True, slots=True)
+class CoachRunRow:
+    """One Interview Coach run, whole. See ``store.models.CoachRun``."""
+
+    id: uuid.UUID
+    user_id: uuid.UUID
+    prompt_set_id: uuid.UUID | None
+    prompt_set_tag: str
+    status: str
+    phase: str
+    profile_title: str
+    profile_content: str
+    transcript: str
+    baseline_answer_contract: str
+    baseline_quick_contract: str
+    options: dict
+    state: dict
+    usage: dict
+    error: str | None
+    applied_version_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class CoachRunSummary:
+    """A coach run as the history list shows it: without the transcript or the work."""
+
+    id: uuid.UUID
+    prompt_set_id: uuid.UUID | None
+    prompt_set_tag: str
+    status: str
+    phase: str
+    profile_title: str
+    #: ``state["summary"]``: the headline numbers, written when the run finishes.
+    summary: dict
+    error: str | None
+    applied_version_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class CoachEventRow:
+    """One entry of a coach run's activity log."""
+
+    seq: int
+    type: str
+    payload: dict
+    at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,12 +622,97 @@ class ControlStore(Protocol):
         tag: str | None = None,
         answer_contract: str | None = None,
         quick_contract: str | None = None,
+        source: str = "manual",
+        coach_run_id: uuid.UUID | None = None,
         now: datetime | None = None,
     ) -> PromptSetRow | None:
-        """Change what was named and nothing else. ``None`` when the account has no such set."""
+        """Change what was named and nothing else. ``None`` when the account has no such set.
+
+        Writes a version row for the result in the same transaction, after first snapshotting
+        the set as it was (``source = 'initial'``) when it has no versions yet. The returned
+        row's ``version_id`` is the version written for the result.
+        """
 
     async def delete_prompt_set(self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
         """Delete a prompt set. ``False`` when the account has no such set."""
+
+    async def list_prompt_set_versions(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> list[PromptSetVersionRow] | None:
+        """A set's versions, newest first, or ``None`` when the account has no such set."""
+
+    async def get_prompt_set_version(
+        self, version_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> PromptSetVersionRow | None:
+        """One version of one of the account's sets, or ``None``."""
+
+    # ------------------------------------------------------------------ the interview coach
+    #
+    # Owner-filtered in SQL like everything a user owns, except where ``owner_id`` is optional:
+    # those are the runner's own reads and writes, for a run it already holds.
+
+    async def create_coach_run(
+        self,
+        owner_id: uuid.UUID,
+        *,
+        prompt_set_id: uuid.UUID,
+        prompt_set_tag: str,
+        profile_title: str,
+        profile_content: str,
+        transcript: str,
+        baseline_answer_contract: str,
+        baseline_quick_contract: str,
+        options: dict,
+        now: datetime | None = None,
+    ) -> CoachRunRow:
+        """Record a new run, ``queued``."""
+
+    async def get_coach_run(
+        self, run_id: uuid.UUID, *, owner_id: uuid.UUID | None = None
+    ) -> CoachRunRow | None:
+        """One run, whole. ``owner_id`` ``None`` is the runner's read and skips the owner check."""
+
+    async def list_coach_runs(
+        self, owner_id: uuid.UUID, *, limit: int = 100
+    ) -> list[CoachRunSummary]:
+        """The account's runs, newest first."""
+
+    async def list_finished_coach_runs_for_set(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID, limit: int
+    ) -> list[CoachRunRow]:
+        """The set's completed runs, newest first: where the regression suite comes from."""
+
+    async def update_coach_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        status: str | None = None,
+        phase: str | None = None,
+        state: dict | None = None,
+        usage: dict | None = None,
+        error: str | None = None,
+        applied_version_id: uuid.UUID | None = None,
+        finished: bool = False,
+        now: datetime | None = None,
+    ) -> None:
+        """Write what was named. ``finished`` stamps ``finished_at``."""
+
+    async def delete_coach_run(self, run_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        """Delete a run and its events. ``False`` when the account has no such run."""
+
+    async def count_coach_runs_since(self, owner_id: uuid.UUID, since: datetime) -> int:
+        """How many runs the account has started since ``since``, for the daily limit."""
+
+    async def interrupt_coach_runs(self, *, now: datetime | None = None) -> int:
+        """Mark every still-active run ``interrupted``. Called at startup; returns how many."""
+
+    async def append_coach_events(self, run_id: uuid.UUID, events: list[CoachEventRow]) -> None:
+        """Store events. Their ``seq`` is the caller's; a duplicate is ignored."""
+
+    async def list_coach_events(
+        self, run_id: uuid.UUID, *, after_seq: int = 0, limit: int = 10000
+    ) -> list[CoachEventRow]:
+        """A run's events with ``seq`` above ``after_seq``, in order."""
 
     # ------------------------------------------------------------------ the meeting record
 
@@ -728,11 +902,50 @@ class NullControlStore:
         tag=None,
         answer_contract=None,
         quick_contract=None,
+        source="manual",
+        coach_run_id=None,
         now=None,
     ):
         self._fail()
 
     async def delete_prompt_set(self, prompt_set_id, *, owner_id):
+        self._fail()
+
+    async def list_prompt_set_versions(self, prompt_set_id, *, owner_id):
+        self._fail()
+
+    async def get_prompt_set_version(self, version_id, *, owner_id):
+        self._fail()
+
+    async def create_coach_run(self, owner_id, **fields):
+        self._fail()
+
+    async def get_coach_run(self, run_id, *, owner_id=None):
+        self._fail()
+
+    async def list_coach_runs(self, owner_id, *, limit=100):
+        self._fail()
+
+    async def list_finished_coach_runs_for_set(self, prompt_set_id, *, owner_id, limit):
+        self._fail()
+
+    async def update_coach_run(self, run_id, **fields):
+        self._fail()
+
+    async def delete_coach_run(self, run_id, *, owner_id):
+        self._fail()
+
+    async def count_coach_runs_since(self, owner_id, since):
+        self._fail()
+
+    async def interrupt_coach_runs(self, *, now=None) -> int:
+        # Startup calls this unconditionally; with no database there is nothing to interrupt.
+        return 0
+
+    async def append_coach_events(self, run_id, events):
+        self._fail()
+
+    async def list_coach_events(self, run_id, *, after_seq=0, limit=10000):
         self._fail()
 
 
