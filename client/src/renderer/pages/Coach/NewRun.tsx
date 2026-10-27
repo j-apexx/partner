@@ -443,7 +443,7 @@ export function NewRun({
 function Shell({ onCancel, backLabel, children }: { onCancel: () => void; backLabel: string; children: ReactNode }) {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl px-6 py-5">
+      <div className="w-full px-5 py-5">
         <div className="mb-4 flex items-center gap-1.5">
           <BackButton label={backLabel} onClick={onCancel} />
           <h2 className="text-[15px] font-semibold tracking-tight">New coach run</h2>

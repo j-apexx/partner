@@ -386,7 +386,8 @@ export function Dashboard({
         />
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-5 gap-5 p-5">
-          <section className="col-span-3 flex min-h-0 flex-col">
+          <section className="col-span-3 flex min-h-0 flex-col gap-4">
+            {hasCoach(user) ? <CoachCard onOpen={() => setCoach({ kind: 'home' })} /> : null}
             {openSession ? (
               <SessionView
                 key={openSession}
@@ -417,7 +418,6 @@ export function Dashboard({
           </section>
 
           <section className="col-span-2 flex min-h-0 flex-col gap-4">
-            {hasCoach(user) ? <CoachCard onOpen={() => setCoach({ kind: 'home' })} /> : null}
             {paid ? (
               <PromptSetPicker
                 sets={promptSets}

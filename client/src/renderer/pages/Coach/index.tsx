@@ -89,7 +89,7 @@ function CoachHome({
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl px-6 py-5">
+      <div className="w-full px-5 py-5">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-1.5">
             <BackButton label="Back to sessions" onClick={onClose} />
