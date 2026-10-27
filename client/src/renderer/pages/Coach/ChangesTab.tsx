@@ -58,6 +58,11 @@ export function ChangesTab({
   const open = PARTS.filter(
     (part) => !decision && bestRoundFor(rounds, run.baseline, part) && applied[part] === undefined && !declined.includes(part),
   )
+  // Prompts some round rewrote but none could test: no verdict on them either way.
+  const gatesFor = (part: CoachPart) =>
+    rounds.map((r) => roundGates(r, run.baseline)[part]).filter((g): g is CoachGate => Boolean(g))
+  const rewritten = PARTS.filter((part) => gatesFor(part).length)
+  const untested = rewritten.filter((part) => gatesFor(part).every((g) => g.untested))
   if (!rounds.length) {
     return (
       <p className="text-sm text-zinc-500">
@@ -85,8 +90,13 @@ export function ChangesTab({
         <Banner kind="info">You kept your current prompts. Your prompt set is unchanged.</Banner>
       ) : run.state.improve_done && !best?.gate?.passed ? (
         <Banner kind="warning">
-          No rewrite beat your current prompts on the replays, so nothing will change. The failed rounds and why they failed
-          are below.
+          {untested.length === rewritten.length
+            ? 'The rewrites could not be tested, so nothing will change. '
+            : 'No rewrite beat your current prompts on the replays, so nothing will change. '}
+          {untested.includes('quick')
+            ? 'The pre-answer rewrite was never tested: the replays got no pre-answers (usually its keys are out of requests for the day). Run the coach again once they have some to spare. '
+            : ''}
+          The rounds and why they did not pass are below.
         </Banner>
       ) : null}
       {waiting && open.length ? (
@@ -132,10 +142,13 @@ export function ChangesTab({
 function RoundMark({ run, round }: { run: CoachRun; round: CoachRound }) {
   if (round.status === 'lint_failed') return <span className="text-red-400">✗</span>
   if (round.status === 'verifying') return <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent-400" />
-  const gates = Object.values(roundGates(round, run.baseline)).filter((g): g is CoachGate => Boolean(g))
+  const all = Object.values(roundGates(round, run.baseline)).filter((g): g is CoachGate => Boolean(g))
+  // A prompt its replays never got to is no verdict either way.
+  const gates = all.filter((g) => !g.untested)
   const passed = gates.filter((g) => g.passed).length
   if (gates.length && passed === gates.length) return <span className="text-emerald-400">✓</span>
   if (passed) return <span className="text-amber-300" title="One prompt passed">½</span>
+  if (!gates.length && all.length) return <span className="text-amber-300" title="Not tested">?</span>
   return <span className="text-red-400">✗</span>
 }
 
@@ -386,6 +399,9 @@ function PartStatus({ round, changed, gate }: { round: CoachRound; changed: bool
   if (!gate) {
     return <span className="rounded-full bg-accent-500/15 px-2 py-0.5 text-[11px] font-semibold text-accent-300">Verifying…</span>
   }
+  if (gate.untested) {
+    return <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300">Not tested</span>
+  }
   return (
     <span
       className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
@@ -426,6 +442,15 @@ function Verification({ round, part, gate }: { round: CoachRound; part: CoachPar
           : `Verifying: replaying every question under the old and the new prompts and comparing the ${
               part === 'quick' ? 'pre-answers' : 'answers'
             } blind. ${perQuestion.length ? `${perQuestion.length} questions compared so far.` : ''}`}
+      </p>
+    )
+  }
+  if (gate.untested) {
+    // Its numbers are of comparisons that never happened.
+    return (
+      <p className="text-[12.5px] text-amber-300/90">
+        This rewrite was {gate.reasons[0] ?? 'not tested'}. It is neither better nor worse than yours as far as
+        anyone knows, so it is not offered.
       </p>
     )
   }

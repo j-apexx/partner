@@ -12,6 +12,7 @@ from email.utils import format_datetime
 from keypool import (
     MAX_COOLDOWN_S,
     KeyPool,
+    Lease,
     fingerprint,
     is_key_fault,
     key_ending,
@@ -305,6 +306,38 @@ def test_requests_are_counted_per_key_and_model_until_midnight_pacific():
     assert p.used_today(fp, "lite") == 3 and p.used_today(fp, "flash") == 1
     wall[0] += 120  # 00:01 Pacific
     assert p.used_today(fp, "lite") == 0
+
+
+def test_a_days_cap_is_learned_from_the_count_only_once_the_pool_has_counted_a_whole_day():
+    # 2026-10-27 06:59 UTC is 23:59 the day before in Los Angeles.
+    wall = [1793084340.0]
+    p = KeyPool("groq", ("k1", "k2"), wall=lambda: wall[0])
+    fp1, fp2 = fingerprint("k1"), fingerprint("k2")
+    for _ in range(3):
+        p.report_ok(Lease("k1", fp1, model="m"))
+    # The pool started partway through this day: three requests is not k1's day.
+    p.report_failure(Lease("k1", fp1, model="m"), "answer_rate_limited", day_window=True)
+    assert p.daily_limit("m") is None
+    wall[0] += 120  # 00:01 Pacific: from here the pool counts every request of the day.
+    for _ in range(5):
+        p.report_ok(Lease("k2", fp2, model="m"))
+    p.report_failure(Lease("k2", fp2, model="m"), "answer_rate_limited", day_window=True)
+    assert p.daily_limit("m") == 5
+    assert p.used_today(fp2, "m") == 5
+
+
+def test_a_replacement_pool_knows_whether_the_old_one_counted_a_whole_day():
+    wall = [1793084340.0]
+    old = KeyPool("groq", ("k1",), wall=lambda: wall[0])
+    wall[0] += 120
+    old.used_today(fingerprint("k1"), "m")  # the day turns
+    new = KeyPool("groq", ("k1", "k2"), wall=lambda: wall[0])
+    new.adopt(old)
+    fp = fingerprint("k1")
+    for _ in range(4):
+        new.report_ok(Lease("k1", fp, model="m"))
+    new.report_failure(Lease("k1", fp, model="m"), "answer_rate_limited", day_window=True)
+    assert new.daily_limit("m") == 4
 
 
 def test_the_providers_daily_limit_is_learned_and_marks_the_key_used_up():

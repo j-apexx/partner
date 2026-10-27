@@ -36,6 +36,16 @@ def test_the_share_keeps_the_rest_of_each_keys_day_for_live_interviews():
     assert keys.acquire(tried, model=MODEL) is None
 
 
+def test_a_share_of_a_small_limit_is_never_rounded_down_to_nothing():
+    pool = KeyPool("groq", ("k1", "k2"))
+    pool.learn_daily_limit(MODEL, 1)
+    keys = QuickShare(pool, MODEL, share=0.5)
+    assert keys.cap() == 1
+    assert keys.acquire(model=MODEL) is not None
+    # No share is still none.
+    assert QuickShare(pool, MODEL, share=0.0).cap() == 0
+
+
 def test_until_the_day_is_known_the_replays_spend_one_key_at_a_time():
     pool = KeyPool("groq", ("k1", "k2", "k3"))
     used(pool, "k2", 3)

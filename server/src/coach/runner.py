@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 import copy
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
@@ -451,12 +452,19 @@ class Runner:
                 continue
             await self._verify(current)
         passed = self._passed_parts()
-        if not passed:
+        for part in PARTS:
+            if part in self._untested_parts():
+                await self.log(
+                    f"The {PART_LABEL[part]} rewrite could not be tested, as the replays got no "
+                    "pre-answers, so it stays as it is. Run the coach again once the keys have "
+                    "requests to spare."
+                )
+        if not passed and (self._tried_parts() or not self._untested_parts()):
             await self.log(
                 "No rewrite beat your current prompts on the replays, so nothing will be changed. "
                 "Your answers' grades and the session's are still worth reading."
             )
-        else:
+        elif passed:
             for part in PARTS:
                 if part not in passed and part in self._tried_parts():
                     await self.log(
@@ -648,6 +656,11 @@ class Runner:
                 continue
             result = decide([self._question_result(item, round_, part) for item in items])
             gates[part] = result.to_json()
+            untested = self._quick_untested(items, round_) if part == "quick" else None
+            if untested:
+                # Lost to no one: its pre-answers never came. The gate's own reasons would read
+                # as a verdict on the rewrite ("no comparison had a winner"), which it is not.
+                gates[part].update(passed=False, untested=True, reasons=[untested])
         round_["gates"] = gates
         round_["gate"] = _overall(gates)
         round_["status"] = "verified" if round_["gate"]["passed"] else "failed"
@@ -661,7 +674,9 @@ class Runner:
                 continue
             metrics = gate["metrics"]
             name = PART_LABEL[part][0].upper() + PART_LABEL[part][1:]
-            if gate["passed"]:
+            if gate.get("untested"):
+                await self.log(f"Round {round_['n']}: {name} was {gate['reasons'][0]}.")
+            elif gate["passed"]:
                 await self.log(
                     f"Round {round_['n']}: {name} passed -- won {metrics['wins']} of "
                     f"{metrics['decided']} comparisons, mean score {metrics['mean_gain']:+.2f}."
@@ -951,6 +966,35 @@ class Runner:
             ]
         return result
 
+    def _quick_untested(self, items: list[dict], round_: dict) -> str | None:
+        """Why the pre-answer prompt was not tested in ``round_``, or None when it was.
+
+        A pre-answer whose provider failed counts for neither prompt (see `_quick_outcome`).
+        When that leaves fewer than half the comparisons, the gate is deciding on what got
+        through, if anything: that is not a test of the rewrite."""
+        pairs = compared = 0
+        errors: list[str] = []
+        baseline = self.state["verify_baseline"]
+        for item in items:
+            key = item["key"]
+            for i, pair in enumerate(round_["judgments"].get(key, [])):
+                if _unusable(pair):
+                    continue
+                pairs += 1
+                if pair.get("quick") is not None:
+                    compared += 1
+                    continue
+                for replay in (round_["replays"][key][i], baseline[key][i]):
+                    if replay.get("quick_error"):
+                        errors.append(replay["quick_error"])
+        if not errors or compared * 2 >= pairs:
+            return None
+        why = Counter(errors).most_common(1)[0][0]
+        return (
+            f"not tested: {compared} of {pairs} comparisons had a pre-answer from both "
+            f"prompts ({why})"
+        )
+
     def _lint(self, round_: dict, *, edited: bool = False) -> list[str]:
         """Deterministic checks a rewrite must pass before it is worth replaying."""
         problems: list[str] = []
@@ -1022,7 +1066,9 @@ class Runner:
             return "It was refused before testing: " + "; ".join(previous.get("lint", []))
         gates = self._gates(previous)
         lines = [
-            f"Why the {PART_LABEL[p]} failed: " + "; ".join(g.get("reasons", []))
+            f"The {PART_LABEL[p]} was {g['reasons'][0]}; nothing is known about how it did."
+            if g.get("untested")
+            else f"Why the {PART_LABEL[p]} failed: " + "; ".join(g.get("reasons", []))
             for p, g in gates.items()
             if g and not g.get("passed")
         ] or ["Why it failed: " + "; ".join((previous.get("gate") or {}).get("reasons", []))]
@@ -1459,14 +1505,25 @@ class Runner:
         }
 
     def _tried_parts(self) -> set[str]:
-        """Prompts some verified round changed."""
+        """Prompts some verified round changed and tested. One whose replays never got to it
+        (see `_quick_untested`) is not counted: another round would not get to it either."""
         return {
             p
             for r in self.state.get("rounds", [])
             if r.get("status") in ("verified", "failed")
             for p, g in self._gates(r).items()
-            if g
+            if g and not g.get("untested")
         }
+
+    def _untested_parts(self) -> set[str]:
+        """Prompts some round changed, but no round could test."""
+        untested = {
+            p
+            for r in self.state.get("rounds", [])
+            for p, g in self._gates(r).items()
+            if g and g.get("untested")
+        }
+        return untested - self._tried_parts()
 
     def _open_parts(self) -> list[str]:
         """Prompts with a rewrite that passed, not yet applied or kept as they are."""
@@ -1504,6 +1561,7 @@ class Runner:
             "win_rate": best["gate"]["metrics"].get("win_rate") if best else None,
             "decision": self.state.get("decision"),
             "parts_passed": [p for p in PARTS if p in self._passed_parts()],
+            "parts_untested": [p for p in PARTS if p in self._untested_parts()],
             "applied_parts": dict(self.state.get("applied_parts", {})),
         }
 

@@ -165,9 +165,14 @@ class FallbackShare:
         return self.configured_limit or self.pool.daily_limit(self.model)
 
     def cap(self) -> int | None:
-        """Requests per key per day the coach may bring a key to, or ``None`` when unknown."""
+        """Requests per key per day the coach may bring a key to, or ``None`` when unknown.
+
+        At least one whenever there is a share at all: half of a small limit rounding down to
+        nothing would leave the coach with no requests while every key had some to spare."""
         limit = self.limit()
-        return None if limit is None else int(limit * self.share)
+        if limit is None:
+            return None
+        return max(1, int(limit * self.share)) if self.share > 0 else 0
 
     def allowed(self, key_fingerprint: str) -> bool:
         cap = self.cap()

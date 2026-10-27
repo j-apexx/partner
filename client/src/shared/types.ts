@@ -392,6 +392,8 @@ export interface CoachOverview {
 
 export interface CoachGate {
   passed: boolean
+  /** The prompt's replays never got to it (its pre-answers failed), so this is no verdict. */
+  untested?: boolean
   reasons: string[]
   metrics: {
     questions?: number
@@ -465,6 +467,8 @@ export interface CoachSummary {
   rounds: number
   passed: boolean
   best_round: number | null
+  /** Prompts some round rewrote but no round could test (their pre-answers never came). */
+  parts_untested?: CoachPart[]
   mean_gain: number | null
   win_rate: number | null
   decision: 'applied' | 'rejected' | null

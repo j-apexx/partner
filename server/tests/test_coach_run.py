@@ -851,12 +851,43 @@ def test_replays_go_on_without_pre_answers_once_the_coachs_share_is_used():
         got = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
         logs = [e["payload"].get("text", "") for e in got if e["kind"] == "log"]
         assert not any("replaying again" in t for t in logs)  # nothing waited for
-        assert sum("used its share" in t for t in logs) == 1  # said once, not per replay
+        # Said once, not per replay.
+        assert sum(t.startswith("The pre-answer stopped") for t in logs) == 1
         round_ = run["state"]["rounds"][0]
         # The answer prompt is verified as usual; the pre-answers were not compared.
         assert round_["gates"]["answer"]["passed"]
-        assert round_["gates"]["quick"]["metrics"]["comparisons"] == 0
+        quick = round_["gates"]["quick"]
+        assert quick["metrics"]["comparisons"] == 0
+        # Not a loss: it was never tested, and says why.
+        assert quick["untested"] and not quick["passed"]
+        assert quick["reasons"] == [
+            f"not tested: 0 of {quick['metrics']['questions'] * 2} comparisons had a pre-answer "
+            "from both prompts (the coach has used its share of gpt-oss today)"
+        ]
+        # The answer passed and the untested pre-answer is not "still failing": no more rounds.
+        assert len(run["state"]["rounds"]) == 1
+        assert any("could not be tested" in t for t in logs)
         command(client, headers, run_id, type="cancel")
+
+
+def test_a_run_whose_pre_answers_never_came_does_not_say_its_rewrite_lost():
+    model = ScriptedModel(rewrite_wins=False)
+    client, control, prompt_set, _ = make(
+        model=model, quick_engine=SpentQuick(), coach_max_rounds=2
+    )
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, finished)
+        assert run["status"] == "completed", run["error"]
+        rounds = run["state"]["rounds"]
+        assert all(r["gates"]["quick"]["untested"] for r in rounds)
+        reasons = [reason for r in rounds for reason in r["gate"]["reasons"]]
+        assert not any("no comparison had a winner" in reason for reason in reasons)
+        got = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        logs = [e["payload"].get("text", "") for e in got if e["kind"] == "log"]
+        assert any("pre-answer prompt rewrite could not be tested" in t for t in logs)
+        assert run["state"]["summary"]["parts_untested"] == ["quick"]
 
 
 def test_cancel_stops_a_run():

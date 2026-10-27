@@ -1354,7 +1354,10 @@ GROQ_TPD = {
 
 
 async def test_a_groq_daily_token_cap_is_a_rate_limit_the_pool_learns_a_day_from():
-    p = KeyPool("groq", ("k1",))
+    # Made at 23:59 Pacific, so the pool counts the whole of the next day.
+    wall = [1793084340.0]
+    p = KeyPool("groq", ("k1",), wall=lambda: wall[0])
+    wall[0] += 120
     for _ in range(40):
         p.report_ok(p.acquire(model="test-model"))
 
@@ -1369,6 +1372,25 @@ async def test_a_groq_daily_token_cap_is_a_rate_limit_the_pool_learns_a_day_from
     assert "tokens per day" in str(caught.value) and caught.value.retry_after == 1505
     # In requests, the key's day was what it managed today.
     assert p.daily_limit("test-model") == 40
+
+
+async def test_a_groq_token_cap_after_a_restart_is_not_taken_for_the_days_limit():
+    # Made partway through the day, on a key earlier requests had nearly spent: one request
+    # gets through, then the cap. That is not a day of one request.
+    p = KeyPool("groq", ("k1",))
+    p.report_ok(p.acquire(model="test-model"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=GROQ_TPD, headers={"Retry-After": "1505"})
+
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as caught:
+        await collect(eng)
+    await eng.shutdown()
+    assert caught.value.day_window
+    assert p.daily_limit("test-model") is None
+    # It still cools, as any key the provider has turned away does.
+    assert p.ready_in("test-model") > 60
 
 
 async def test_a_groq_daily_request_cap_names_the_limit():

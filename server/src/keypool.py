@@ -266,6 +266,9 @@ class KeyPool:
         self._day = quota_day(wall())
         #: ``(fingerprint, model) -> successful requests`` in ``_day``.
         self._used: dict[tuple[str, str], int] = {}
+        #: Whether ``_used`` counts the whole of ``_day``: not on the day the pool was made, which
+        #: started before it. A count short of the day is no daily limit (see `report_failure`).
+        self._whole_day = False
         #: ``model -> requests per key per day``, as the provider last said.
         self._daily_limits: dict[str, int] = {}
 
@@ -413,11 +416,14 @@ class KeyPool:
             self._used[slot] = max(self._used.get(slot, 0), daily_limit)
         if day_window and lease.model is not None:
             # A daily cap (Groq's tokens or requests per day). In requests, it is what this key
-            # managed today -- unless the provider said so outright. Kept to the largest seen:
-            # a count since a restart is short of the key's whole day.
+            # managed today -- unless the provider said so outright. Kept to the largest seen.
+            # A count that started partway through the day (a restart) is not the key's day:
+            # after a restart on keys that were nearly spent it is 1, and a background job
+            # keeping to half of 1 gets nothing, today and every day after. Not learned then;
+            # the key still cools, as for any limit.
             self._roll()
             slot = (lease.fingerprint, lease.model)
-            limit = daily_limit or self._used.get(slot, 0)
+            limit = daily_limit or (self._used.get(slot, 0) if self._whole_day else 0)
             if limit:
                 self.learn_daily_limit(
                     lease.model, max(limit, self._daily_limits.get(lease.model, 0))
@@ -445,6 +451,7 @@ class KeyPool:
         if day != self._day:
             self._day = day
             self._used.clear()
+            self._whole_day = True
 
     def used_today(self, key_fingerprint: str, model: str) -> int:
         """Successful requests this key has made to ``model`` this quota day, as counted here."""
@@ -516,6 +523,7 @@ class KeyPool:
                     key.copy_from(before)
         mine_fps = set(self.fingerprints)
         self._day = previous._day
+        self._whole_day = previous._whole_day
         self._used = {slot: n for slot, n in previous._used.items() if slot[0] in mine_fps}
         self._daily_limits = dict(previous._daily_limits)
 
