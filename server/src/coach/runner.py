@@ -46,7 +46,9 @@ from coach.schemas import Exchanges, HumanGrade, Overview, PairJudgment, Rewrite
 from coach.transcript import (
     Transcript,
     candidate_exchanges,
+    fill_gaps,
     locate,
+    most_important,
     parse,
     text_of,
     validate_exchanges,
@@ -206,14 +208,21 @@ class Runner:
                 exchange.setdefault(
                     "question", text_of(self.transcript, exchange["question_turns"])[:200]
                 )
+        else:
+            proposed, added = fill_gaps(self.transcript, proposed)
+            if added:
+                await self.log(
+                    f"Added {added} answered follow-up{'s' if added != 1 else ''} the first pass "
+                    "left out."
+                )
         if not proposed:
             raise RunError("the transcript has no question the candidate answered")
         if len(proposed) > MAX_EXCHANGES:
             await self.log(
-                f"The interview has {len(proposed)} questions; the coach works on the first "
-                f"{MAX_EXCHANGES}."
+                f"The interview has {len(proposed)} questions; the coach works on the "
+                f"{MAX_EXCHANGES} that matter most (logistics and small talk go first)."
             )
-            proposed = proposed[:MAX_EXCHANGES]
+            proposed = most_important(self.transcript, proposed, MAX_EXCHANGES)
         self._set_exchanges(proposed)
         await self._save()
         await self.emit("exchanges", {"exchanges": self._exchange_shapes()})

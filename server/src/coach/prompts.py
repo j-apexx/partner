@@ -60,16 +60,42 @@ def segment(transcript: Transcript) -> tuple[str, str]:
     system = f"""{_ROLE}
 
 You are given an interview transcript, one numbered turn per line. "They" is the interviewer
-(there may be more than one); "You" is the candidate. Group it into exchanges: an interviewer's
-question, the candidate's answer to it, and the interviewer's reaction.
+(there may be more than one); "You" is the candidate. The transcript comes from live captions,
+so turns can be cut or joined in odd places and words misheard. Group it into exchanges: what
+the interviewer gave the candidate to respond to, the candidate's response, and the
+interviewer's reaction. Every one is graded and used to tune the candidate's answers, so a
+missed exchange is a lesson lost.
 
-- question_turns: the interviewer turn(s) that pose the question. Usually one; more when the
-  candidate only said something like "sure" or "can you repeat that" in between.
-- answer_turns: the candidate turn(s) that answer it. More than one when the interviewer only
-  prompted ("go on", "mm-hm") in between.
-- reaction_turn: the interviewer's next turn after the answer, or null if there is none.
-- Leave out small talk that asks nothing ("thanks for joining", "can you hear me") unless the
-  candidate's reply is something an interviewer would judge, like "tell me about yourself".
+What counts as a question -- anything the interviewer says that the candidate is expected to
+respond to, whether or not it ends in a question mark:
+- a direct question or request ("walk me through...", "how would you...");
+- a scenario, or a change to one ("let's say you already restored it", "now the whole US
+  can't log in");
+- new facts or constraints added to the problem being discussed ("no deployment for two
+  months", "it's peak season, the load is heavy"), which ask the candidate to adjust;
+- pushback, a correction or a challenge to the last answer ("that's not it", "who would that
+  be?", "the app people don't know either");
+- a request to go deeper or be specific ("what tool?", "what on the box itself?").
+
+Rules:
+- Each of those that the candidate answered is its own exchange, even when it is a short
+  follow-up inside a longer scenario. Do not fold a follow-up into the previous exchange's
+  answer: the candidate's reply to it is a separate answer to a separate prompt.
+- question_turns: the interviewer turn(s) that pose it. Several only when the candidate said
+  nothing of substance in between ("sure", "sorry, can you repeat that", a half-sentence cut
+  off).
+- answer_turns: the candidate turn(s) that answer it. Several only when the interviewer said
+  nothing of substance in between ("go on", "mm-hm", "right", "okay").
+- reaction_turn: the interviewer's next turn after the answer, or null if there is none. It can
+  also be the next exchange's question.
+- question: what the candidate was asked to respond to, in one sentence that stands on its own.
+  For a follow-up, include the facts it builds on ("With no deployment in two months and peak
+  season load, what else would you check?").
+- Leave out only what asks nothing of the candidate: greetings, the interviewer describing the
+  company or the process, scheduling, goodbyes. Keep "tell me about yourself" and "any
+  questions for me?".
+- Before answering, check every candidate turn with substance: it should be in an exchange
+  unless it answers nothing the interviewer said.
 - A turn belongs to at most one exchange. Use the turn numbers exactly as given."""
     user = f"<transcript>\n{numbered(transcript)}\n</transcript>"
     return system, user

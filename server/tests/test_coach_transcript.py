@@ -7,8 +7,10 @@ import pytest
 from coach.transcript import (
     TranscriptError,
     candidate_exchanges,
+    fill_gaps,
     from_turns,
     locate,
+    most_important,
     parse,
     validate_exchanges,
 )
@@ -134,3 +136,77 @@ def test_a_recorded_session_becomes_a_transcript_without_its_screen_turns():
         "It records every money movement. On Postgres.",
         "Why Postgres?",
     ]
+
+
+# ------------------------------------------------------------------ what the model missed
+
+#: From a real interview, shortened: a scenario the interviewer kept adding to.
+SCENARIO = "\n".join(
+    [
+        "They: A public app on Azure is down for users. How would you handle the incident?",
+        "You: " + "I would establish the scope and severity, check recent deployments and " * 3,
+        "They: no, recent deployment for two months.",
+        "You: Are you really making this hard for me, huh?",
+        "They: It is peak season between April and September and the heavy load kicks in on "
+        "the app, so it is not a change that broke it, it is the consumption.",
+        "You: "
+        + "Then I would look at scaling limits, the database DTUs and the cache hit rate " * 3,
+        "They: Let's say you already restored it. You rolled it back, right?",
+        "You: Then I would escalate to the right subject matter experts and keep the bridge open.",
+        "They: Who would that be?",
+        "You: It could be the app team, the database team or the network people, depending.",
+        "They: Thanks, that's all from me.",
+        "You: Thank you too.",
+    ]
+)
+
+#: What a model looking only for questions returned: the first one, follow-ups folded in.
+FIRST_PASS = [
+    {"question_turns": [0], "answer_turns": [1], "kind": "technical", "question": "Incident?"},
+    {"question_turns": [6], "answer_turns": [7, 9], "kind": "technical", "question": "Restored?"},
+]
+
+
+def test_answered_follow_ups_the_model_left_out_are_added():
+    t = parse(SCENARIO)
+    kept, added = fill_gaps(t, validate_exchanges(t, FIRST_PASS))
+    questions = [e["question_turns"] for e in kept]
+    # The added facts the candidate had to adjust to, and the probe folded into an answer.
+    assert questions == [[0], [4], [6], [8]]
+    assert added == 2
+    assert kept[1]["answer_turns"] == [5] and "peak season" in kept[1]["question"]
+    assert kept[3]["answer_turns"] == [9]
+    # Neither a short quip nor a goodbye becomes a question.
+    assert all(3 not in e["answer_turns"] and 11 not in e["answer_turns"] for e in kept)
+
+
+def test_a_clarification_is_not_split_from_the_answer_it_led_to():
+    t = parse(
+        "\n".join(
+            [
+                "They: Users across the US have issues logging in. Where do you start?",
+                "You: People having problems logging in, in Florida?",
+                "They: No, no, the app serves the entire US, from the East Coast to the West "
+                "Coast, everyone is logging in from everywhere.",
+                "You: " + "Okay, so I would start with the authentication path and sessions " * 3,
+            ]
+        )
+    )
+    exchanges = [{"question_turns": [0], "answer_turns": [1, 3], "kind": "technical"}]
+    kept, added = fill_gaps(t, validate_exchanges(t, exchanges))
+    assert added == 0 and kept[0]["answer_turns"] == [1, 3]
+
+
+def test_over_the_limit_the_most_important_questions_are_kept_in_order():
+    lines = []
+    kinds = ["logistics", "technical", "other", "behavioral", "technical"]
+    for i, _ in enumerate(kinds):
+        lines += [f"They: question {i}?", "You: " + "word " * (10 + i)]
+    t = parse("\n".join(lines))
+    exchanges = [
+        {"question_turns": [2 * i], "answer_turns": [2 * i + 1], "kind": kind}
+        for i, kind in enumerate(kinds)
+    ]
+    kept = most_important(t, exchanges, 3)
+    assert [e["kind"] for e in kept] == ["technical", "behavioral", "technical"]
+    assert [e["idx"] for e in kept] == [0, 1, 2]

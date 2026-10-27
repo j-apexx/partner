@@ -42,7 +42,10 @@ class ProposedExchange(BaseModel):
     reaction_turn: int | None = None
     kind: Literal["technical", "system_design", "behavioral", "experience", "logistics", "other"]
     topic: str = Field(description="Three to six words")
-    question: str = Field(description="What was asked, in one sentence")
+    question: str = Field(
+        description="What the candidate was asked to respond to, in one sentence that stands on "
+        "its own -- for a follow-up, with the facts it builds on"
+    )
 
 
 class Exchanges(BaseModel):
