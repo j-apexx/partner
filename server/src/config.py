@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from contracts import (
@@ -1000,6 +1000,27 @@ class Settings(BaseSettings):
     #: same origin as the API, and so keeps CORS, a preflight per write and a cross-site bearer
     #: token out of the design entirely. See `routes/dashboard.py`.
     dashboard_dir: str = ""
+
+    # --- database backups to Mega, run by this process (see `backup.py`)
+
+    #: How often the database is backed up to Mega while the server runs. Ten minutes; 0 turns
+    #: it off. The first backup runs a minute after startup. Backups also need `database_url`
+    #: and both Mega settings below; without them the loop logs once that it is off.
+    backup_interval_s: float = 600.0
+    #: The Mega account the backups go to. The password is a SecretStr so it never shows up in
+    #: a repr or a log line; the .env holding it should be chmod 600.
+    mega_email: str = ""
+    mega_password: SecretStr = SecretStr("")
+    #: How many older backups the Mega Rubbish Bin keeps; older ones are deleted. 144 is a day.
+    mega_keep: int = Field(default=144, ge=0)
+
+    def backup_enabled(self) -> bool:
+        return bool(
+            self.backup_interval_s > 0
+            and self.database_url
+            and self.mega_email.strip()
+            and self.mega_password.get_secret_value()
+        )
 
     def dashboard_enabled(self) -> bool:
         return bool(self.dashboard_dir)

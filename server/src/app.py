@@ -18,6 +18,7 @@ from answers import (
     build_screen_engine,
 )
 from auth import LoginThrottle
+from backup import backup_loop
 from captions import build_engine
 from coach.registry import CoachRegistry
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
@@ -96,6 +97,9 @@ def create_app(
         # read so the two cannot overlap, and before `yield` so it is running by the time any
         # client is served.
         reload_task = asyncio.create_task(_reload_loop(app), name="llm-config-reload")
+        # Database backups to Mega, every MS_BACKUP_INTERVAL_S (`backup.py`). Its own process
+        # per run, so a backup never stalls the event loop.
+        backup_task = asyncio.create_task(backup_loop(settings), name="db-backup")
         # Housekeeping, and the only write this server makes without being asked. Suppressed
         # and unawaited-on-failure like everything else at startup: a database that cannot be
         # tidied is not a reason to refuse to transcribe.
@@ -118,6 +122,10 @@ def create_app(
             preload.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await preload
+            # Kills a backup in progress; the previous one on Mega is left as it was.
+            backup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await backup_task
             # Coach runs first: they write their state through the control plane and replay
             # through the answer engines, both of which go below.
             with contextlib.suppress(Exception):

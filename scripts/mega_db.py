@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Back up the database to Mega, or import it back from there.
 
-usage, from the repository root: uv run python scripts/mega_db.py [ENV_FILE]
+usage, from the repository root: uv run python scripts/mega_db.py [--backup] [ENV_FILE]
        (ENV_FILE defaults to server/.env)
 
 It asks what to do, then for the Mega account's email and password (and a two-factor code
@@ -16,6 +16,16 @@ when the account has one):
              Stop the server before importing (pm2 stop msupport); it holds locks the import
              has to wait for.
 
+With --backup it asks nothing and makes one backup. The server runs it this way every
+MS_BACKUP_INTERVAL_S (server/src/backup.py); `make backup` runs it by hand. The account comes from MS_MEGA_EMAIL and MS_MEGA_PASSWORD, in the environment or
+ENV_FILE. It prints one line, or the error, and exits non-zero on failure. The Mega session is
+kept in ~/.cache/meeting-support/ so it does not log in, and solve a proof of work, every run.
+An account with two-factor login works if the first --backup is run by hand in a terminal, to
+type the code; the session it saves is reused until Mega ends it.
+
+The Rubbish Bin keeps the newest MS_MEGA_KEEP older copies of "Partner" (144, a day of backups
+every ten minutes); older ones are deleted for good.
+
 Needs pg_dump and pg_restore (the postgresql-client package). Its one Python package,
 `cryptography`, is a server dependency in server/pyproject.toml, so `uv run` (or `make install`)
 provides it. Mega encrypts the file on this machine before it is sent,
@@ -29,6 +39,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import fcntl
 import getpass
 import hashlib
 import json
@@ -57,6 +68,9 @@ FILE_NAME = "Partner"
 UTC = dt.timezone(dt.timedelta(0))
 REPO = Path(__file__).resolve().parent.parent
 SAFETY_DIR = Path.home() / "meeting-support-backups"
+STATE_DIR = Path.home() / ".cache" / "meeting-support"
+SESSION_FILE = STATE_DIR / "mega-session.json"
+DEFAULT_KEEP = 144
 API_URL = "https://g.api.mega.co.nz/cs"
 USER_AGENT = "meeting-support-db/1"
 
@@ -75,6 +89,15 @@ MEGA_ERRORS = {
     -18: "Mega is temporarily unavailable; try again later",
     -26: "a two-factor code is needed",
 }
+
+
+# --backup turns off the progress lines; the server's log gets one line per run.
+QUIET = False
+
+
+def say(*args, **kwargs) -> None:
+    if not QUIET:
+        print(*args, **kwargs)
 
 
 class MegaError(Exception):
@@ -241,7 +264,7 @@ class Mega:
             except urllib.error.HTTPError as error:
                 challenge = error.headers.get("X-Hashcash")
                 if error.code == 402 and challenge and attempt < 2:
-                    print("  Mega asked for a proof of work; solving it (a few seconds)...")
+                    say("  Mega asked for a proof of work; solving it (a few seconds)...")
                     headers["X-Hashcash"] = solve_hashcash(challenge)
                     continue
                 if error.code >= 500 and attempt < 3:
@@ -278,6 +301,12 @@ class Mega:
         except MegaError as error:
             if error.code != -26:
                 raise login_error(error) from None
+            if not sys.stdin.isatty():
+                raise MegaError(
+                    "this account needs a two-factor code; run the backup once by hand in a "
+                    "terminal to type it, and the session it saves is reused after that",
+                    error.code,
+                ) from None
             command["mfa"] = input("Two-factor code: ").strip()
             try:
                 result = self.api(command)
@@ -340,10 +369,10 @@ class Mega:
                 macs += chunk_mac(key, nonce, plain)
                 answer = self._post_chunk(f"{target}/{offset}", ctr.update(plain))
                 sent += len(plain)
-                print(f"\r  uploaded {human(sent)} of {human(size)}", end="", flush=True)
+                say(f"\r  uploaded {human(sent)} of {human(size)}", end="", flush=True)
                 if answer:
                     handle = answer
-        print()
+        say()
         if not handle:
             raise MegaError("Mega did not confirm the upload")
         mac = meta_mac(key, macs)
@@ -417,6 +446,28 @@ class Mega:
     def move(self, handle: str, parent: str) -> None:
         self.api({"a": "m", "n": handle, "t": parent, "i": request_id()})
 
+    def delete(self, handle: str) -> None:
+        self.api({"a": "d", "n": handle, "i": request_id()})
+
+    # -- a saved session, so it does not log in every run
+
+    def save_session(self, email: str) -> None:
+        STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        data = {"email": email, "sid": self.sid, "user": self.user, "key": b64e(self.master_key)}
+        fd = os.open(SESSION_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out)
+
+    def load_session(self, email: str) -> bool:
+        try:
+            data = json.loads(SESSION_FILE.read_text())
+        except (OSError, ValueError):
+            return False
+        if data.get("email") != email or not data.get("sid"):
+            return False
+        self.sid, self.user, self.master_key = data["sid"], data["user"], b64d(data["key"])
+        return True
+
 
 def login_error(error: MegaError) -> MegaError:
     if error.code == -9:
@@ -450,16 +501,22 @@ def human(size: float) -> str:
 # --------------------------------------------------------------------------- database
 
 
-def database_url(env_file: Path) -> str:
-    url = os.environ.get("MS_DATABASE_URL", "")
-    if not url and env_file.is_file():
+def env_value(env_file: Path, key: str) -> str:
+    """KEY from the environment, else from ENV_FILE; empty when neither sets it."""
+    found = os.environ.get(key, "")
+    if not found and env_file.is_file():
         for line in env_file.read_text().splitlines():
             name, sep, value = line.strip().partition("=")
-            if sep and name.strip() == "MS_DATABASE_URL":
+            if sep and name.strip() == key:
                 value = value.strip()
                 if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
                     value = value[1:-1]
-                url = value
+                found = value
+    return found
+
+
+def database_url(env_file: Path) -> str:
+    url = env_value(env_file, "MS_DATABASE_URL")
     if not url:
         sys.exit(f"MS_DATABASE_URL is not set (looked in the environment and {env_file}).")
     return url
@@ -519,21 +576,40 @@ def when(node: dict) -> str:
 
 
 def backup(
-    mega: Mega, env: dict, db_name: str, root: str, rubbish: str | None, old: list[dict]
-) -> None:
+    mega: Mega,
+    env: dict,
+    db_name: str,
+    nodes: list[dict],
+    root: str,
+    rubbish: str | None,
+    keep: int,
+) -> str:
+    """Upload a fresh dump, then retire the older copies. Returns a one-line summary."""
+    old = partner_files(nodes, root)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / FILE_NAME
-        print(f"Dumping {db_name}...")
+        say(f"Dumping {db_name}...")
         dump(env, path)
         tables = check_dump(env, path)
-        print(f"  {human(path.stat().st_size)}, {tables} tables")
-        print(f'Uploading to the root of the Mega drive as "{FILE_NAME}"...')
+        size = human(path.stat().st_size)
+        say(f"  {size}, {tables} tables")
+        say(f'Uploading to the root of the Mega drive as "{FILE_NAME}"...')
         mega.upload(path, FILE_NAME, root)
+    summary = f"backed up {db_name}: {size}, {tables} tables"
     if old and rubbish:
         for node in old:
             mega.move(node["h"], rubbish)
-        print(f'Moved the previous "{FILE_NAME}" ({when(old[-1])}) to the Rubbish Bin.')
-    print("Backup done.")
+        say(f'Moved the previous "{FILE_NAME}" ({when(old[-1])}) to the Rubbish Bin.')
+        # Sorted oldest first; what was just moved is the newest.
+        binned = partner_files(nodes, rubbish) + old
+        expired = binned[: max(len(binned) - keep, 0)]
+        for node in expired:
+            mega.delete(node["h"])
+        if expired:
+            say(f"Deleted {len(expired)} older copies from the Rubbish Bin (it keeps {keep}).")
+            summary += f"; deleted {len(expired)} expired copies"
+    say("Backup done.")
+    return summary
 
 
 def restore(mega: Mega, env: dict, db_name: str, found: list[dict]) -> None:
@@ -579,12 +655,66 @@ def restore(mega: Mega, env: dict, db_name: str, found: list[dict]) -> None:
     print(f"Import done. The previous database is saved at {safety}.")
 
 
+def drive(mega: Mega) -> tuple[list[dict], str, str | None]:
+    nodes = mega.nodes()
+    root = next((n["h"] for n in nodes if n.get("t") == 2), None)
+    rubbish = next((n["h"] for n in nodes if n.get("t") == 4), None)
+    if not root:
+        raise MegaError("could not find the root of the Mega drive")
+    return nodes, root, rubbish
+
+
+def unattended(env_file: Path, env: dict, db_name: str) -> None:
+    """--backup: one backup with no questions, for the server's backup loop."""
+    email = env_value(env_file, "MS_MEGA_EMAIL").strip().lower()
+    password = env_value(env_file, "MS_MEGA_PASSWORD")
+    if not email or not password:
+        sys.exit(f"Set MS_MEGA_EMAIL and MS_MEGA_PASSWORD in {env_file} for --backup.")
+    keep_text = env_value(env_file, "MS_MEGA_KEEP") or str(DEFAULT_KEEP)
+    if not keep_text.isdigit():
+        sys.exit(f"MS_MEGA_KEEP must be a whole number, not {keep_text!r}.")
+
+    # Two runs at once would each move the other's upload to the Rubbish Bin.
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = (STATE_DIR / "backup.lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"{stamp()} skipped: the previous backup is still running")
+        return
+
+    mega = Mega()
+    try:
+        if not mega.load_session(email):
+            raise MegaError("no saved session", -15)
+        found = drive(mega)
+    except MegaError as error:
+        if error.code not in (-15, -11):
+            raise
+        mega = Mega()
+        mega.login(email, password)
+        mega.save_session(email)
+        found = drive(mega)
+    print(f"{stamp()} {backup(mega, env, db_name, *found, keep=int(keep_text))}")
+
+
+def stamp() -> str:
+    return f"{dt.datetime.now(UTC):%Y-%m-%d %H:%M:%SZ}"
+
+
 def main() -> None:
-    env_file = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "server" / ".env"
+    global QUIET
+    args = sys.argv[1:]
+    QUIET = "--backup" in args
+    args = [a for a in args if a != "--backup"]
+    env_file = Path(args[0]) if args else REPO / "server" / ".env"
     env, db_name = pg_settings(database_url(env_file))
     for tool in ("pg_dump", "pg_restore"):
         if not shutil.which(tool):
             sys.exit(f"{tool} is not installed (apt install postgresql-client).")
+    if QUIET:
+        unattended(env_file, env, db_name)
+        return
 
     print("1. backup")
     print("2. import")
@@ -599,23 +729,26 @@ def main() -> None:
     mega = Mega()
     print("Logging in to Mega...")
     mega.login(email, password)
-    nodes = mega.nodes()
-    root = next((n["h"] for n in nodes if n.get("t") == 2), None)
-    rubbish = next((n["h"] for n in nodes if n.get("t") == 4), None)
-    if not root:
-        raise MegaError("could not find the root of the Mega drive")
-    found = partner_files(nodes, root)
+    nodes, root, rubbish = drive(mega)
 
     if choice == "1":
-        backup(mega, env, db_name, root, rubbish, found)
+        keep = env_value(env_file, "MS_MEGA_KEEP")
+        backup(
+            mega, env, db_name, nodes, root, rubbish, int(keep) if keep.isdigit() else DEFAULT_KEEP
+        )
     else:
-        restore(mega, env, db_name, found)
+        restore(mega, env, db_name, partner_files(nodes, root))
 
 
 if __name__ == "__main__":
     try:
         main()
     except MegaError as error:
-        sys.exit(f"Mega: {error}")
+        sys.exit(f"{stamp()} Mega: {error}" if QUIET else f"Mega: {error}")
+    except SystemExit as stop:
+        # In the log, a failure needs its time like every other line.
+        if QUIET and isinstance(stop.code, str):
+            sys.exit(f"{stamp()} {stop.code}")
+        raise
     except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped.")

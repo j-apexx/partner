@@ -31,7 +31,7 @@ require_node = @node -e 'const [a,b]=process.versions.node.split(".").map(Number
 
 .DEFAULT_GOAL := help
 .PHONY: check-node check-node-client help install install-server setup run-server run-backend run-frontend run-client serve \
-        build package-client redis createdb migrate adduser first-admin fetch-models test test-integration test-wire lint format clean
+        build package-client redis createdb migrate backup adduser first-admin fetch-models test test-integration test-wire lint format clean
 
 help: ## Show this help
 	@echo "meeting-support"
@@ -123,6 +123,9 @@ createdb: ## Create the database in MS_DATABASE_URL if it does not exist
 
 migrate: createdb ## Create the database if needed, and apply the migrations
 	$(UV) run $(ENV_ARG) alembic -c server/alembic.ini upgrade head
+
+backup: ## Back up the database to Mega now (the server also does, every MS_BACKUP_INTERVAL_S)
+	$(UV) run python scripts/mega_db.py --backup $(ENV_FILE)
 
 first-admin: ## Create an admin only if there are no accounts yet (prompts; EMAIL= skips the email prompt)
 	$(UV) run $(ENV_ARG) python server/src/adduser.py --if-none \

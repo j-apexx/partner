@@ -489,6 +489,15 @@ account. A backup is a `pg_dump` uploaded to the root of the drive as `Partner` 
 goes to the Rubbish Bin); an import restores `Partner` over `MS_DATABASE_URL` in one transaction,
 after saving the current database to `~/meeting-support-backups/`. Stop the server first.
 
+**The server backs the database up by itself** every ten minutes while it runs, once
+`MS_MEGA_EMAIL` and `MS_MEGA_PASSWORD` are in `server/.env` (`chmod 600` it). The first backup is
+a minute after startup. Each one runs `mega_db.py --backup` in its own process, so pg_dump and
+the upload never stall the audio path, and logs one line, or the error, in the server log.
+`MS_BACKUP_INTERVAL_S` changes the interval (0 turns it off). The Mega session is reused between
+runs, and the Rubbish Bin keeps the newest `MS_MEGA_KEEP` older copies (144, a day) and deletes
+the rest. `make backup` runs one now. With two-factor login, run `make backup` by hand once to
+type the code; the server then reuses the session it saved.
+
 Run Redis with `maxmemory-policy noeviction`. Under any evicting policy the live transcript can
 be thrown away mid-meeting and the model then reads a silently shortened one, with no error
 anywhere. A three-hour meeting is roughly half a megabyte, so this costs nothing to get right;
