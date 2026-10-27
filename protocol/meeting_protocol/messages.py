@@ -541,3 +541,68 @@ GuestServerMessage = (
     | Warning_
     | Error
 )
+
+
+# ---------------------------------------------------------------- the interview coach
+#
+# ``WS /v1/coach/stream``: one coach run's live view (see ``server/src/routes/coach.py``). The
+# client says which run and the last event it saw; the server sends what was stored after that,
+# then new events as the run emits them. Commands go back over the same socket.
+
+
+class CoachHello(TypedDict):
+    type: Literal["hello"]
+    token: str
+    run_id: str
+    #: The last stored event this client has; the server sends the ones after it. 0 for all.
+    after_seq: NotRequired[int]
+
+
+class CoachReady(TypedDict):
+    type: Literal["ready"]
+    run_id: str
+    #: A task is working on the run now. False for a finished or interrupted one.
+    active: bool
+    status: str
+
+
+class CoachEvent(TypedDict):
+    """One thing a run did. ``seq`` orders the stored ones and is null for live-only events
+    (streaming answer text, progress), which are never replayed."""
+
+    type: Literal["event"]
+    seq: int | None
+    #: status, log, exchanges, overview, human_grade, override, note, replay_start,
+    #: replay_delta, replay_done, session_grade, round, judgment, gate, checkpoint, conflict,
+    #: applied, problem, progress, usage.
+    kind: str
+    payload: dict
+    at: str
+
+
+class CoachProblem(TypedDict):
+    """A command the run could not take, and why. The socket stays open."""
+
+    type: Literal["problem"]
+    command: NotRequired[str]
+    message: str
+
+
+class CoachCommand(TypedDict, total=False):
+    """confirm_exchanges (exchanges?), review_done, override (idx, overall?, note?),
+    note (text), pause, resume, cancel, approve (round?, answer_contract?, quick_contract?,
+    force?), reject."""
+
+    type: str
+    exchanges: list[dict]
+    idx: int
+    overall: float
+    note: str
+    text: str
+    round: int
+    answer_contract: str
+    quick_contract: str
+    force: bool
+
+
+CoachServerMessage = CoachReady | CoachEvent | CoachProblem | Error

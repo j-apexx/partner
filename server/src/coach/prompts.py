@@ -1,0 +1,329 @@
+"""What the Interview Coach's model is told, call by call.
+
+The bar throughout is the one the product exists for: what a strong, senior professional in the
+role would actually *say* in that interview, out loud. Every grade -- of the candidate's real
+answer, of the session's replayed one, and in the blind comparisons the gate counts -- is on the
+same rubric (:data:`RUBRIC`), so the numbers are comparable across all of them.
+
+Two rules recur and are load-bearing:
+
+- **The interviewer's reaction is evidence.** What they said next -- a follow-up that digs in,
+  "great, let's move on", a correction, a change of subject -- is the best signal there is of how
+  an answer landed, and the grading prompts are told to weigh it. It is not proof: a polite
+  interviewer moves on from a weak answer too.
+- **Facts about the candidate come from the profile.** A replayed answer that invents a
+  migration, a team size or a metric is graded down however good it sounds, because in a real
+  interview that is the answer that goes wrong on the follow-up. And the rewriter may only
+  change *how* answers are given, never add facts: those belong in the profile, so it suggests
+  them separately.
+"""
+
+from __future__ import annotations
+
+from coach.transcript import Transcript, text_of
+
+RUBRIC = """\
+Score on five dimensions, each 1-10, then an overall 1-10 (your judgement, not an average):
+
+- directness: answers the question that was actually asked, and early -- the first sentence or
+  two carry the answer, not a preamble.
+- depth: technical depth and accuracy for the role's level; real mechanisms, correct details,
+  no confident wrong ones.
+- specificity: concrete evidence -- named systems, numbers, a real example -- that is true to
+  the candidate's own history.
+- structure: easy to follow when heard rather than read; the right length for the question; no
+  rambling; nothing a person cannot say out loud (lists, headings, tables).
+- seniority: what marks a senior professional -- trade-offs and judgement, ownership, impact,
+  asking a clarifying question when the question really needs one.
+
+Anchors: 1-3 poor, 4-5 weak, 6-7 solid, 8-9 strong senior answer, 10 exceptional."""
+
+_ROLE = (
+    "You are an expert interview coach and hiring manager. You have run hundreds of interviews "
+    "for senior roles and you grade answers the way a demanding but fair interviewer does."
+)
+
+
+def numbered(transcript: Transcript) -> str:
+    """The transcript with each turn's number, so the model can refer to turns exactly."""
+    return "\n".join(f"[{t.idx}] {t.speaker}: {t.text}" for t in transcript.turns)
+
+
+def _profile_block(profile: str) -> str:
+    return f"<profile>\n{profile.strip() or '(no profile given)'}\n</profile>"
+
+
+# ------------------------------------------------------------------ intake
+
+
+def segment(transcript: Transcript) -> tuple[str, str]:
+    system = f"""{_ROLE}
+
+You are given an interview transcript, one numbered turn per line. "They" is the interviewer
+(there may be more than one); "You" is the candidate. Group it into exchanges: an interviewer's
+question, the candidate's answer to it, and the interviewer's reaction.
+
+- question_turns: the interviewer turn(s) that pose the question. Usually one; more when the
+  candidate only said something like "sure" or "can you repeat that" in between.
+- answer_turns: the candidate turn(s) that answer it. More than one when the interviewer only
+  prompted ("go on", "mm-hm") in between.
+- reaction_turn: the interviewer's next turn after the answer, or null if there is none.
+- Leave out small talk that asks nothing ("thanks for joining", "can you hear me") unless the
+  candidate's reply is something an interviewer would judge, like "tell me about yourself".
+- A turn belongs to at most one exchange. Use the turn numbers exactly as given."""
+    user = f"<transcript>\n{numbered(transcript)}\n</transcript>"
+    return system, user
+
+
+def overview(transcript: Transcript, profile: str) -> tuple[str, str]:
+    system = f"""{_ROLE}
+
+Read this whole interview and give an overview of it: the role and kind of interview, how the
+interviewer ran it, the topics covered, what went well and what went badly for the candidate,
+and what the interviewer's behaviour suggests about how it went. Be specific and candid -- the
+candidate wants to get better, not to be reassured. The overall score is for the candidate's
+performance across the interview.
+
+{RUBRIC}"""
+    user = f"{_profile_block(profile)}\n\n<transcript>\n{numbered(transcript)}\n</transcript>"
+    return system, user
+
+
+# ------------------------------------------------------------------ grading the candidate
+
+
+def human_grade(
+    transcript: Transcript, profile: str, exchange: dict, note: str | None = None
+) -> tuple[str, str]:
+    reaction = exchange.get("reaction_turn")
+    system = f"""{_ROLE}
+
+Grade one answer the candidate gave in this interview.
+
+{RUBRIC}
+
+The interviewer's reaction -- their next turn -- is evidence of how the answer landed: a
+follow-up that digs into what was said, praise, moving on briskly, a correction, or asking the
+same thing again. Weigh it, but remember a polite interviewer moves on from a weak answer too.
+Read the reaction into `reaction`; use "none" when there is no next turn.
+
+Highlights point at the transcript: copy each quote word for word from the candidate's answer
+(or, for "missed", from the question it failed to address), a short phrase to one sentence.
+Give two to six. "strength" and "weakness" are things the answer did; "missed" is something
+the question asked for that the answer never gave.
+
+`better` says concretely what a strong senior answer would have done differently."""
+    lines = [
+        _profile_block(profile),
+        f"<transcript>\n{numbered(transcript)}\n</transcript>",
+        "<exchange>",
+        f"Question (turns {exchange['question_turns']}): "
+        f"{text_of(transcript, exchange['question_turns'])}",
+        f"Answer (turns {exchange['answer_turns']}): "
+        f"{text_of(transcript, exchange['answer_turns'])}",
+        (
+            f"Reaction (turn {reaction}): {transcript.turns[reaction].text}"
+            if reaction is not None
+            else "Reaction: none -- the interview ends here."
+        ),
+        "</exchange>",
+    ]
+    if note:
+        lines.append(f"<candidate_note>\n{note}\n</candidate_note>")
+    return system, "\n\n".join(lines)
+
+
+# ------------------------------------------------------------------ grading the session
+
+
+def session_grade(
+    transcript: Transcript,
+    profile: str,
+    exchange: dict,
+    replay: dict,
+    human: dict | None,
+) -> tuple[str, str]:
+    system = f"""{_ROLE}
+
+An AI assistant listens to live interviews and suggests what the candidate should say. It
+answers in two parts: a short "pre-answer" the candidate can start saying at once, then the full
+answer -- unless the pre-answer judged itself to be the whole answer (for a greeting or a
+logistics question), in which case there is no full answer. You are grading what it suggested at
+one point of a real interview, as if the candidate had said it.
+
+{RUBRIC}
+
+Also:
+- versus_candidate: is the assistant's answer better than what the candidate really said
+  ("session"), worse ("candidate"), or about the same ("tie")? The interviewer's real reaction
+  to the candidate's answer is context, not a verdict on the assistant's.
+- invented_facts: every claim about the candidate's own history -- employers, projects, numbers,
+  tools they used -- that the profile does not support. Claims about how technology works are
+  not facts about the candidate.
+- verdict_right: if the pre-answer claimed to be the whole answer, was it right? If it said
+  more was needed, was it right? null when it gave no verdict.
+- senior_answer: what a strong senior candidate with this profile would say, as speech, at the
+  length the question deserves. It may only use facts from the profile."""
+    question = text_of(transcript, exchange["question_turns"])
+    verdict = replay.get("verdict")
+    verdict_text = (
+        "it said it was the whole answer"
+        if verdict is True
+        else "it said more was needed"
+        if verdict is False
+        else "it gave no verdict"
+    )
+    lines = [
+        _profile_block(profile),
+        "<conversation_so_far>\n"
+        + _tail(transcript.render(max(exchange["question_turns"])))
+        + "\n</conversation_so_far>",
+        f"<question>\n{question}\n</question>",
+        f'<assistant_pre_answer verdict="{verdict_text}">\n{replay.get("quick", "").strip()}'
+        "\n</assistant_pre_answer>",
+        "<assistant_full_answer>\n"
+        + (
+            "(none -- the pre-answer ended the answer)"
+            if replay.get("quick_only")
+            else replay.get("primary", "").strip() or "(none)"
+        )
+        + "\n</assistant_full_answer>",
+        "<what_the_candidate_really_said>\n"
+        + text_of(transcript, exchange["answer_turns"])
+        + "\n</what_the_candidate_really_said>",
+    ]
+    reaction = exchange.get("reaction_turn")
+    if reaction is not None:
+        lines.append(
+            f"<interviewer_reaction_to_the_candidate>\n{transcript.turns[reaction].text}"
+            "\n</interviewer_reaction_to_the_candidate>"
+        )
+    if human:
+        lines.append(
+            f"<candidate_answer_grade>\n{human.get('summary', '')}\n</candidate_answer_grade>"
+        )
+    return system, "\n\n".join(lines)
+
+
+def _tail(text: str, limit: int = 6000) -> str:
+    return text if len(text) <= limit else "...\n" + text[-limit:]
+
+
+# ------------------------------------------------------------------ rewriting
+
+
+def rewrite(
+    *,
+    answer_contract: str,
+    quick_contract: str,
+    brief: str,
+    findings: str,
+    notes: list[str],
+    feedback: str | None,
+    keep_verdict: bool,
+) -> tuple[str, str]:
+    verdict_rule = (
+        "- The pre-answer prompt asks the model to start with a verdict line, COMPLETE or MORE, "
+        "which software reads. Keep that instruction exactly as it works now: same words, first "
+        "line, nothing before it.\n"
+        if keep_verdict
+        else ""
+    )
+    system = f"""You improve the prompts of an AI interview assistant.
+
+The assistant listens to a live job interview and suggests what the candidate should say. Each
+answer is produced from a system prompt in three parts: a fixed brief (shown below, read-only --
+you cannot change it), the candidate's notes about themselves and the role, and an "output
+contract" that says how to answer. There are two output contracts, and they are what you
+rewrite:
+
+- answer_contract: for the full answer.
+- quick_contract: for the short pre-answer the candidate can start saying immediately.
+
+You are given the current two contracts and findings from replaying a real interview through
+them: how each suggested answer was graded, what went wrong, and what a strong senior candidate
+would have said. Rewrite the contracts so that the assistant's answers get closer to that senior
+answer on interviews in general -- not just this one.
+
+Rules:
+- Change how answers are given: what to lead with, length, structure for speech, depth, how to
+  use the candidate's notes, when to ask back. Fix the patterns behind the failures; do not
+  patch single questions.
+- Add no facts about the candidate, the company or this interview. Facts the answers lacked
+  belong in the candidate's notes: put them in profile_suggestions instead.
+- Keep what already works. A finding that is not a pattern is not a reason to change anything.
+  Prefer a few precise edits over a rewrite.
+- Do not repeat or paraphrase the brief; the contracts are added after it. Never quote it.
+{verdict_rule}- Answers are spoken aloud: no markdown, lists, headings or tables in what
+  the contracts ask for.
+- Each contract stays under 6000 characters.
+
+In the changelog, say what you changed, why, and which exchange numbers it addresses."""
+    parts = [
+        f"<brief_read_only>\n{brief.strip() or '(none)'}\n</brief_read_only>",
+        f"<answer_contract>\n{answer_contract}\n</answer_contract>",
+        f"<quick_contract>\n{quick_contract}\n</quick_contract>",
+        f"<findings>\n{findings}\n</findings>",
+    ]
+    if notes:
+        parts.append(
+            "<from_the_candidate>\n"
+            + "\n".join(f"- {n}" for n in notes)
+            + "\n</from_the_candidate>"
+        )
+    if feedback:
+        parts.append(
+            "<previous_attempt>\nYour previous rewrite was replayed and did not pass "
+            f"verification:\n{feedback}\nTake this into account.\n</previous_attempt>"
+        )
+    return system, "\n\n".join(parts)
+
+
+# ------------------------------------------------------------------ verification
+
+
+def judge(*, profile: str, context: str, question: str, a: dict, b: dict) -> tuple[str, str]:
+    system = f"""{_ROLE}
+
+Two AI-suggested answers to the same interview question follow, A and B. Each has a short
+pre-answer the candidate starts saying at once and, unless the pre-answer claimed to be the
+whole answer, a full answer. Judge which the candidate would be better off saying, as a strong
+senior professional, and score each overall 1-10.
+
+{RUBRIC}
+
+Judge only what is said: ignore which is first, and do not prefer the longer one for being
+longer. An answer that invents facts about the candidate's history (anything the profile does not
+support) is worse than a plainer true one. Say "tie" only when you genuinely cannot separate them.
+a_verdict_right / b_verdict_right: was each pre-answer right about whether it was the whole
+answer? null when it gave no verdict."""
+
+    def block(name: str, replay: dict) -> str:
+        verdict = replay.get("verdict")
+        said = (
+            "claimed to be the whole answer"
+            if verdict is True
+            else "said more was needed"
+            if verdict is False
+            else "gave no verdict"
+        )
+        full = (
+            "(none -- the pre-answer ended the answer)"
+            if replay.get("quick_only")
+            else replay.get("primary", "").strip() or "(none)"
+        )
+        return (
+            f"<answer_{name}>\nPre-answer ({said}):\n{replay.get('quick', '').strip()}\n\n"
+            f"Full answer:\n{full}\n</answer_{name}>"
+        )
+
+    user = "\n\n".join(
+        [
+            _profile_block(profile),
+            f"<conversation_so_far>\n{_tail(context)}\n</conversation_so_far>",
+            f"<question>\n{question}\n</question>",
+            block("A", a),
+            block("B", b),
+        ]
+    )
+    return system, user

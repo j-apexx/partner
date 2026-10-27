@@ -19,12 +19,14 @@ from answers import (
 )
 from auth import LoginThrottle
 from captions import build_engine
+from coach.registry import CoachRegistry
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
 from keypool import KeyPool
 from llm_config import LLM_OVERRIDABLE, describe, validate_stored
 from rooms import RoomRegistry
 from routes import (
     auth_router,
+    coach_router,
     config_router,
     health_router,
     join_router,
@@ -101,6 +103,12 @@ def create_app(
             expired = await app.state.control.prune_expired_tokens()
             if expired:
                 logger.info("pruned %d expired login token(s)", expired)
+        # A coach run the last process was working on has no task any more. Marked so the
+        # user sees it stopped, and can resume it from where its stored state got to.
+        with contextlib.suppress(Exception):
+            interrupted = await app.state.control.interrupt_coach_runs()
+            if interrupted:
+                logger.info("marked %d interview coach run(s) interrupted", interrupted)
         try:
             yield
         finally:
@@ -110,6 +118,10 @@ def create_app(
             preload.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await preload
+            # Coach runs first: they write their state through the control plane and replay
+            # through the answer engines, both of which go below.
+            with contextlib.suppress(Exception):
+                await app.state.coach.shutdown()
             # Before the stores go: it reads through the control plane.
             reload_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -162,6 +174,7 @@ def create_app(
     app.state.login_throttle = LoginThrottle()
     #: The shared sessions guests can join (`rooms.py`). In memory, like the sessions they mirror.
     app.state.rooms = RoomRegistry()
+    app.state.coach = CoachRegistry(app)
     app.include_router(health_router)
     app.include_router(stream_router)
     app.include_router(join_router)
@@ -171,6 +184,7 @@ def create_app(
     app.include_router(sessions_router)
     app.include_router(profiles_router)
     app.include_router(prompt_sets_router)
+    app.include_router(coach_router)
     # So a 422 from the config API reads like every other error this server produces, and so
     # the usual mistake -- an environment-only setting -- says so. See the handler.
     app.add_exception_handler(RequestValidationError, validation_error_handler)

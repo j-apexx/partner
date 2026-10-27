@@ -1,0 +1,518 @@
+"""A coach run end to end, through the API, on a scripted coach model and real replays.
+
+The coach model is scripted (``ScriptedModel``), but the replays are not: each one goes through
+a real ``Session`` whose answer engine says something different depending on the prompt it was
+built from -- "tuned" when the set's contract says TUNED, "plain" otherwise. So the scripted
+judge can tell a rewrite's answers from the old ones, and these tests check the real thing: the
+rewritten contracts reach the answer stages, and the gate, the checkpoints and the apply are
+driven by what came back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+
+import pytest
+from conftest import (
+    FAKE_PASSWORD,
+    FakeAnswerEngine,
+    FakeControlStore,
+    FakePersistence,
+    FakeTranscriber,
+)
+from fastapi.testclient import TestClient
+
+from answers import VERDICT_MORE
+from app import create_app
+from coach.llm import Usage
+from coach.schemas import (
+    Exchanges,
+    HumanGrade,
+    Overview,
+    PairJudgment,
+    ProposedExchange,
+    Rewrite,
+    SessionGrade,
+)
+from config import LlmSettings, Settings
+
+VIEWER = "viewer@example.com"
+
+TRANSCRIPT = """\
+They: Tell me about yourself.
+You: I'm a backend engineer. I've spent eight years on payments.
+They: Great. How did you scale the ledger?
+You: We sharded by merchant id and moved writes to an outbox.
+They: Interesting, why an outbox?
+You: To keep the publish and the write in one transaction.
+They: Makes sense. Thanks, that's all from me.
+"""
+
+BASE = {
+    "tag": "Mine",
+    "answer_contract": "Answer well.",
+    "quick_contract": "Say COMPLETE or MORE first.",
+}
+TUNED = {
+    "answer_contract": "TUNED: lead with the answer in one sentence, then one example.",
+    "quick_contract": "Start with COMPLETE or MORE on its own line. TUNED bridge.",
+}
+
+
+class PromptAwareEngine(FakeAnswerEngine):
+    """Answers "tuned" under a TUNED contract and "plain" otherwise."""
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        self.pieces = (
+            ["A tuned, direct answer."] if "TUNED" in system_prompt else ["A plain answer."]
+        )
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+class ScriptedModel:
+    description = "scripted"
+
+    def __init__(self, *, rewrite_wins: bool = True) -> None:
+        self.usage = Usage()
+        self.calls: list[str] = []
+        self.rewrite_wins = rewrite_wins
+
+    async def aclose(self) -> None:
+        return None
+
+    async def json(self, schema, *, system, user, label, on_text=None):
+        self.calls.append(schema.__name__)
+        self.usage.calls += 1
+        if on_text is not None:
+            await on_text("{" * 700)
+        if schema is Exchanges:
+            return Exchanges(
+                exchanges=[
+                    ProposedExchange(
+                        question_turns=[q],
+                        answer_turns=[q + 1],
+                        reaction_turn=q + 2,
+                        kind="experience",
+                        topic=f"topic {q}",
+                        question=f"question {q}",
+                    )
+                    for q in (0, 2, 4)
+                ]
+            )
+        if schema is Overview:
+            return Overview(
+                role="Backend",
+                interview_type="technical",
+                interviewer_style="friendly",
+                topics=["ledgers"],
+                went_well=["clear"],
+                went_badly=["short"],
+                outcome_signals="positive",
+                summary="Went fine.",
+                overall=6,
+            )
+        scores = {"directness": 6, "depth": 6, "specificity": 6, "structure": 6, "seniority": 6}
+        if schema is HumanGrade:
+            return HumanGrade(
+                scores=scores,
+                overall=6,
+                reaction={
+                    "signal": "probing",
+                    "evidence": "why an outbox",
+                    "reading": "digging in",
+                },
+                highlights=[
+                    {"quote": "eight years on payments", "kind": "strength", "comment": "context"},
+                    {"quote": "sharded by merchant id", "kind": "strength", "comment": "concrete"},
+                    {"quote": "a sentence nobody said", "kind": "weakness", "comment": "dropped"},
+                ],
+                summary="Solid but short.",
+                better="Give a number.",
+            )
+        if schema is SessionGrade:
+            return SessionGrade(
+                scores=scores,
+                overall=5,
+                versus_candidate="candidate",
+                versus_reason="vague",
+                invented_facts=[],
+                verdict_right=True,
+                failure_tags=["generic"],
+                senior_answer="Lead with the answer.",
+                notes="Too plain.",
+            )
+        if schema is Rewrite:
+            return Rewrite(
+                **TUNED,
+                changelog=[
+                    {"change": "lead with the answer", "why": "generic", "addresses": [1, 2]}
+                ],
+                profile_suggestions=[{"suggestion": "add ledger numbers", "why": "specifics"}],
+            )
+        if schema is PairJudgment:
+            a_block = user.split("<answer_A>")[1].split("</answer_A>")[0]
+            a_tuned = "tuned" in a_block
+            tuned_wins = self.rewrite_wins
+            if a_tuned == tuned_wins:
+                return PairJudgment(
+                    winner="A",
+                    a=8,
+                    b=5,
+                    a_verdict_right=True,
+                    b_verdict_right=True,
+                    reason="A is direct",
+                )
+            return PairJudgment(
+                winner="B",
+                a=5,
+                b=8,
+                a_verdict_right=True,
+                b_verdict_right=True,
+                reason="B is direct",
+            )
+        raise AssertionError(f"unexpected schema {schema}")
+
+
+def make(plan: str = "max", *, model: ScriptedModel | None = None, **llm):
+    control = FakeControlStore()
+    account = control.accounts[VIEWER].account
+    asyncio.run(control.update_user(account.id, plan=plan))
+    prompt_set = asyncio.run(control.create_prompt_set(account.id, **BASE))
+    app = create_app(
+        Settings(_env_file=None, caption_engine="off"),
+        llm_config=LlmSettings(**{"answer_delta_flush_ms": 0, "coach_daily_runs": 0, **llm}),
+        transcriber=FakeTranscriber(),
+        persistence=FakePersistence(control=control),
+        answer_engine=PromptAwareEngine(),
+        quick_answer_engine=FakeAnswerEngine([f"{VERDICT_MORE}\nSure."]),
+    )
+    scripted = model or ScriptedModel()
+    app.state.coach.model_factory = lambda run: scripted
+    return TestClient(app), control, prompt_set, scripted
+
+
+def login(client) -> dict:
+    response = client.post("/v1/auth/login", json={"email": VIEWER, "password": FAKE_PASSWORD})
+    assert response.status_code == 200, response.text
+    return {"authorization": f"Bearer {response.json()['token']}"}
+
+
+def start(client, headers, prompt_set, **extra) -> dict:
+    response = client.post(
+        "/v1/coach/runs",
+        json={
+            "prompt_set_id": str(prompt_set.id),
+            "transcript": TRANSCRIPT,
+            "profile": {"title": "Senior backend", "content": "Eight years of payments at Acme."},
+            **extra,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def wait_for(client, headers, run_id, predicate, timeout=10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        run = client.get(f"/v1/coach/runs/{run_id}", headers=headers).json()
+        if predicate(run):
+            return run
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"timed out; run is {run['status']}/{run['phase']}: {run['error']}"
+            )
+        time.sleep(0.02)
+
+
+def at(phase):
+    return lambda run: run["status"] == "waiting" and run["phase"] == phase
+
+
+def finished(run):
+    return run["status"] in ("completed", "failed", "cancelled")
+
+
+def command(client, headers, run_id, **body):
+    response = client.post(f"/v1/coach/runs/{run_id}/commands", json=body, headers=headers)
+    assert response.status_code == 204, response.text
+
+
+def test_a_run_stops_at_each_checkpoint_and_applies_a_verified_rewrite():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+
+        run = wait_for(client, headers, run["id"], at("exchanges"))
+        assert [e["question_turns"] for e in run["state"]["exchanges"]] == [[0], [2], [4]]
+        command(client, headers, run["id"], type="confirm_exchanges")
+
+        run = wait_for(client, headers, run["id"], at("review"))
+        exchange = run["state"]["exchanges"][0]
+        # Quotes found in the transcript are placed; the invented one is dropped.
+        highlights = exchange["human"]["highlights"]
+        assert [h["quote"] for h in highlights] == ["eight years on payments"]
+        start_, end_ = highlights[0]["start"], highlights[0]["end"]
+        assert run["transcript"][start_:end_] == "eight years on payments"
+        command(client, headers, run["id"], type="override", idx=1, overall=9, note="They loved it")
+        command(client, headers, run["id"], type="note", text="Keep answers short")
+        command(client, headers, run["id"], type="review_done")
+
+        run = wait_for(client, headers, run["id"], at("approve"))
+        state = run["state"]
+        # The session was replayed under the set as it was, and graded.
+        replay = state["exchanges"][0]["replays"]["baseline"][0]
+        assert replay["primary"] == "A plain answer." and replay["verdict"] is False
+        [round_] = state["rounds"]
+        assert round_["gate"]["passed"], round_["gate"]
+        # Every question was replayed twice under the rewrite, and the rewrite reached the
+        # answer stage: the replays say "tuned".
+        assert all(
+            r["primary"] == "A tuned, direct answer."
+            for rs in round_["replays"].values()
+            for r in rs
+        )
+        assert sum(len(v) for v in round_["replays"].values()) == 6
+
+        command(client, headers, run["id"], type="approve", round=1)
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["status"] == "completed", run["error"]
+        assert run["state"]["decision"] == "applied"
+        assert run["applied_version_id"]
+
+        tuned = client.get("/v1/prompt-sets", headers=headers).json()["prompt_sets"][0]
+        assert tuned["answer_contract"] == TUNED["answer_contract"]
+        versions = client.get(f"/v1/prompt-sets/{prompt_set.id}/versions", headers=headers).json()[
+            "versions"
+        ]
+        assert [(v["source"], v["coach_run_id"]) for v in versions] == [
+            ("coach", run["id"]),
+            ("initial", None),
+        ]
+        summary = client.get("/v1/coach/runs", headers=headers).json()["runs"][0]
+        assert summary["summary"]["passed"] and summary["summary"]["decision"] == "applied"
+
+
+def test_a_rewrite_that_never_wins_changes_nothing():
+    client, control, prompt_set, model = make(
+        model=ScriptedModel(rewrite_wins=False), coach_max_rounds=2
+    )
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set, auto_run=True)
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["status"] == "completed", run["error"]
+        rounds = run["state"]["rounds"]
+        assert len(rounds) == 2 and not any(r["gate"]["passed"] for r in rounds)
+        assert "decision" not in run["state"]
+        assert model.calls.count("Rewrite") == 2
+        current = asyncio.run(
+            control.get_prompt_set(prompt_set.id, owner_id=prompt_set_owner(control))
+        )
+        assert current.answer_contract == BASE["answer_contract"]
+
+
+def prompt_set_owner(control):
+    return control.accounts[VIEWER].account.id
+
+
+def test_an_edited_rewrite_is_verified_again_before_it_is_applied():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set, auto_run=True)
+        run = wait_for(client, headers, run["id"], at("approve"))
+        edited = "TUNED: my own words, lead with the answer."
+        command(client, headers, run["id"], type="approve", round=1, answer_contract=edited)
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["state"]["decision"] == "applied"
+        last = run["state"]["rounds"][-1]
+        assert (last["source"], last["based_on"], last["gate"]["passed"]) == ("user", 1, True)
+        assert (
+            asyncio.run(
+                control.get_prompt_set(prompt_set.id, owner_id=prompt_set_owner(control))
+            ).answer_contract
+            == edited
+        )
+
+
+def test_a_set_edited_during_the_run_is_not_overwritten_without_saying_so():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set, auto_run=True)
+        run = wait_for(client, headers, run["id"], at("approve"))
+        client.patch(
+            f"/v1/prompt-sets/{prompt_set.id}", json={"answer_contract": "Edited."}, headers=headers
+        )
+        command(client, headers, run["id"], type="approve", round=1)
+        time.sleep(0.2)
+        run = wait_for(client, headers, run["id"], at("approve"))
+        events = client.get(f"/v1/coach/runs/{run['id']}/events", headers=headers).json()["events"]
+        assert any(e["kind"] == "conflict" for e in events)
+        command(client, headers, run["id"], type="approve", round=1, force=True)
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["state"]["decision"] == "applied"
+
+
+def test_reject_leaves_the_set_alone():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set, auto_run=True)
+        wait_for(client, headers, run["id"], at("approve"))
+        command(client, headers, run["id"], type="reject")
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["state"]["decision"] == "rejected"
+        assert client.get(f"/v1/prompt-sets/{prompt_set.id}/versions", headers=headers).json() == {
+            "versions": []
+        }
+
+
+def test_an_interrupted_run_resumes_without_redoing_finished_work():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+        run_id = run["id"]
+        wait_for(client, headers, run_id, at("exchanges"))
+        command(client, headers, run_id, type="confirm_exchanges")
+        wait_for(client, headers, run_id, at("review"))
+        graded = model.calls.count("HumanGrade")
+        # What a restart does to it.
+        client.portal.call(client.app.state.coach.shutdown)
+        run = client.get(f"/v1/coach/runs/{run_id}", headers=headers).json()
+        assert run["status"] == "interrupted"
+
+        assert client.post(f"/v1/coach/runs/{run_id}/resume", headers=headers).status_code == 200
+        wait_for(client, headers, run_id, at("review"))
+        assert model.calls.count("HumanGrade") == graded
+        assert model.calls.count("Exchanges") == 1
+
+
+def test_cancel_stops_a_run():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+        wait_for(client, headers, run["id"], at("exchanges"))
+        command(client, headers, run["id"], type="cancel")
+        run = wait_for(client, headers, run["id"], finished)
+        assert run["status"] == "cancelled"
+        resumed = client.post(f"/v1/coach/runs/{run['id']}/resume", headers=headers)
+        assert resumed.status_code == 409
+
+
+def test_one_run_at_a_time_and_a_daily_limit():
+    client, control, prompt_set, model = make(coach_daily_runs=1)
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+        body = {
+            "prompt_set_id": str(prompt_set.id),
+            "transcript": TRANSCRIPT,
+            "profile": {"title": "t", "content": "c"},
+        }
+        assert client.post("/v1/coach/runs", json=body, headers=headers).status_code == 409
+        command(client, headers, run["id"], type="cancel")
+        wait_for(client, headers, run["id"], finished)
+        limited = client.post("/v1/coach/runs", json=body, headers=headers)
+        assert limited.status_code == 429 and limited.json()["detail"]["code"] == "daily_limit"
+
+
+@pytest.mark.parametrize("plan", ["free", "pro"])
+def test_the_coach_is_for_max_only(plan):
+    client, control, prompt_set, model = make(plan)
+    with client:
+        headers = login(client)
+        response = client.get("/v1/coach/runs", headers=headers)
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "plan_required"
+
+
+def test_a_bad_transcript_is_refused_with_its_line():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        response = client.post(
+            "/v1/coach/runs",
+            json={
+                "prompt_set_id": str(prompt_set.id),
+                "transcript": "Interviewer: hi\nYou: hello",
+                "profile": {"title": "t", "content": "c"},
+            },
+            headers=headers,
+        )
+        assert response.status_code == 422
+        assert "line 1" in response.json()["detail"]["message"]
+
+
+def test_runs_are_the_owners_only():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+        other = next(email for email in control.accounts if email != VIEWER)
+        asyncio.run(control.update_user(control.accounts[other].account.id, plan="max"))
+        response = client.post("/v1/auth/login", json={"email": other, "password": FAKE_PASSWORD})
+        theirs = {"authorization": f"Bearer {response.json()['token']}"}
+        assert client.get(f"/v1/coach/runs/{run['id']}", headers=theirs).status_code == 404
+        assert (
+            client.post(
+                f"/v1/coach/runs/{run['id']}/commands", json={"type": "cancel"}, headers=theirs
+            ).status_code
+            == 404
+        )
+        command(client, headers, run["id"], type="cancel")
+
+
+def test_the_stream_replays_stored_events_then_sends_live_ones():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        run = start(client, headers, prompt_set)
+        wait_for(client, headers, run["id"], at("exchanges"))
+        token = headers["authorization"].split()[1]
+        with client.websocket_connect("/v1/coach/stream") as ws:
+            ws.send_json({"type": "hello", "token": token, "run_id": run["id"], "after_seq": 0})
+            ready = ws.receive_json()
+            assert ready["type"] == "ready" and ready["active"]
+            seen = []
+            while not seen or seen[-1]["kind"] != "checkpoint":
+                frame = ws.receive_json()
+                assert frame["type"] == "event"
+                seen.append(frame)
+            seqs = [f["seq"] for f in seen]
+            assert seqs == sorted(seqs) and seqs[0] == 1
+            last = seqs[-1]
+            # A command over the socket moves the run on, and its events arrive live.
+            ws.send_json({"type": "confirm_exchanges"})
+            types = set()
+            while "human_grade" not in types:
+                frame = ws.receive_json()
+                if frame.get("seq") is not None:
+                    assert frame["seq"] > last
+                types.add(frame.get("kind"))
+            # A command the run is not waiting for is a problem, not a crash.
+            ws.send_json({"type": "approve"})
+            while True:
+                frame = ws.receive_json()
+                if frame["type"] == "problem":
+                    break
+        # A client that saw everything up to `last` gets nothing older when it reconnects.
+        with client.websocket_connect("/v1/coach/stream") as ws:
+            ws.send_json({"type": "hello", "token": token, "run_id": run["id"], "after_seq": last})
+            assert ws.receive_json()["type"] == "ready"
+            assert ws.receive_json()["seq"] == last + 1
+        command(client, headers, run["id"], type="cancel")
+
+
+def test_the_stream_refuses_strangers():
+    client, control, prompt_set, model = make()
+    with client:
+        with client.websocket_connect("/v1/coach/stream") as ws:
+            ws.send_json({"type": "hello", "token": "nope", "run_id": str(uuid.uuid4())})
+            assert ws.receive_json() == {"type": "error", "code": "not_authenticated"}
