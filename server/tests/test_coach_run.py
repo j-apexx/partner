@@ -28,7 +28,7 @@ from fastapi.testclient import TestClient
 
 from answers import VERDICT_MORE, AnswerError
 from app import create_app
-from coach.llm import Usage
+from coach.llm import CoachModelError, Usage
 from coach.schemas import (
     Exchanges,
     HumanGrade,
@@ -370,6 +370,46 @@ def test_a_rewrite_that_never_wins_changes_nothing():
         assert current.answer_contract == BASE["answer_contract"]
 
 
+class QuotaOnJudgments(ScriptedModel):
+    """Runs out of quota on the third comparison, as a free-tier key does mid-verification."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.judged = 0
+        self.out_of_quota = True
+
+    async def json(self, schema, *, system, user, label, on_text=None):
+        if schema is PairJudgment:
+            self.judged += 1
+            if self.out_of_quota and self.judged >= 3:
+                self.calls.append("PairJudgment!")
+                raise CoachModelError("answer_quota", "gemini says this key has used up its quota")
+        return await super().json(schema, system=system, user=user, label=label, on_text=on_text)
+
+
+def test_a_failed_comparison_stops_the_run_and_a_resume_finishes_it():
+    model = QuotaOnJudgments()
+    client, control, prompt_set, _ = make(model=model)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, finished)
+        assert (run["status"], run["phase"]) == ("failed", "improve")
+        assert "Resume" in run["error"] or "quota" in run["error"]
+        round_ = run["state"]["rounds"][0]
+        # Not gated on what got through, and no failure stored as a tie.
+        assert not round_.get("gate") and round_["status"] == "verifying"
+        assert not any("error" in p for v in round_["judgments"].values() for p in v)
+
+        model.out_of_quota = False
+        assert client.post(f"/v1/coach/runs/{run_id}/resume", headers=headers).status_code == 200
+        run = wait_for(client, headers, run_id, lambda r: r["status"] == "waiting")
+        round_ = run["state"]["rounds"][0]
+        assert round_["gate"]["passed"]
+        assert all(len(v) == 2 for v in round_["judgments"].values())
+        command(client, headers, run_id, type="cancel")
+
+
 def prompt_set_owner(control):
     return control.accounts[VIEWER].account.id
 
@@ -456,19 +496,24 @@ def test_a_replay_the_provider_failed_is_retried_and_never_graded(monkeypatch, f
     with client:
         headers = login(client)
         run_id = start(client, headers, prompt_set, auto_run=True)["id"]
-        run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "approve"))
-        ledger = run["state"]["exchanges"][1]  # "How did you scale the ledger?"
         if fails == 1:
+            run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "approve"))
+            ledger = run["state"]["exchanges"][1]  # "How did you scale the ledger?"
             # Retried once and answered: stored and graded like the others.
             assert engine.fails == 0
             assert ledger["replays"]["baseline"][0]["primary"]
             assert "session" in ledger
         else:
-            # Never answered: left for a resume, not graded as a missed question.
+            # Never answered: the run stops for a resume rather than grading the rest without
+            # it, and what did get answered is kept.
+            run = wait_for(client, headers, run_id, finished)
+            assert (run["status"], run["phase"]) == ("failed", "replay")
+            assert "1 of 3 steps" in run["error"] and "Resume" in run["error"]
+            ledger = run["state"]["exchanges"][1]
             assert not ledger.get("replays", {}).get("baseline")
-            assert "session" not in ledger
             others = [e for e in run["state"]["exchanges"] if e is not ledger]
-            assert all("session" in e for e in others)
+            assert all(e["replays"]["baseline"] for e in others)
+            assert not any("session" in e for e in run["state"]["exchanges"])
         client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
 
 

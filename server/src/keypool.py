@@ -34,8 +34,11 @@ import hashlib
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from datetime import time as dt_time
 from email.utils import parsedate_to_datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +148,8 @@ class Lease:
     fingerprint: str
     #: True when every key was cooling and this one was tried anyway -- see ``acquire``.
     probe: bool = False
+    #: The model this attempt is for, when the engine said. See `KeyPool` on why it matters.
+    model: str | None = None
 
 
 class _Key:
@@ -171,9 +176,65 @@ class _Key:
             return False
         return True
 
+    def clear(self) -> None:
+        self.failures = 0
+        self.last_error = None
+        self.state = "ok"
+        self.cooling_until = None
+
+    def copy_from(self, other: _Key) -> None:
+        self.state = other.state
+        self.cooling_until = other.cooling_until
+        self.failures = other.failures
+        self.last_error = other.last_error
+
+
+class _View:
+    """Every key's health for one model -- or, for the key as a whole, for none."""
+
+    __slots__ = ("by_fingerprint", "cursor", "keys", "warned")
+
+    def __init__(self, keys: list[str] | tuple[str, ...]) -> None:
+        self.keys = [_Key(k) for k in keys]
+        self.by_fingerprint = {k.fingerprint: k for k in self.keys}
+        self.cursor = 0
+        #: So "every key is cooling" is logged once per episode rather than once per ask.
+        self.warned = False
+
+
+#: Providers whose rate limits and quotas are counted per model, so a key out for one model is
+#: still good for another. OpenRouter's are per account, whatever the model.
+PER_MODEL_LIMITS = frozenset({"gemini", "groq"})
+
+#: The day a provider's daily quota counts in. Google resets free-tier daily limits at
+#: midnight Pacific; the others say less, and this is as good a day as any for them.
+QUOTA_DAY_ZONE = ZoneInfo("America/Los_Angeles")
+
+
+def quota_day(wall: float) -> str:
+    return datetime.fromtimestamp(wall, QUOTA_DAY_ZONE).date().isoformat()
+
+
+def seconds_to_next_day(wall: float) -> float:
+    """Seconds from ``wall`` until the next quota day starts."""
+    now = datetime.fromtimestamp(wall, QUOTA_DAY_ZONE)
+    midnight = datetime.combine(now.date() + timedelta(days=1), dt_time(), QUOTA_DAY_ZONE)
+    return max(0.0, midnight.timestamp() - wall)
+
 
 class KeyPool:
-    """One provider's keys, in round-robin order, with a cooldown per key."""
+    """One provider's keys, in round-robin order, with a cooldown per key and per model.
+
+    A rejected key is rejected whatever it is asked for, so that is the key's state. A rate
+    limit or a spent quota is not: Google counts every model separately, per project, so a key
+    that has used up today's gemini-3.5-flash still has all of its gemini-3.5-flash-lite. An
+    engine that names its model (``model=`` on `acquire`) gets that model's view; one that
+    does not shares the key-wide view, as every engine did before there were two models.
+
+    The pool also counts each key's successful requests per model per quota day, and learns a
+    model's daily limit from the provider's own 429 when it says (Google's does). Neither
+    survives a restart. Both are what a background job needs to leave a live session its share.
+    """
 
     def __init__(
         self,
@@ -186,27 +247,35 @@ class KeyPool:
         #: Injectable so a test can cool a key and step past it without sleeping. Monotonic
         #: rather than wall clock: a cooldown must not be shortened or extended by an NTP step.
         clock=time.monotonic,
+        #: Wall clock, for which quota day a request counts in.
+        wall=time.time,
+        #: Whether this provider counts limits per model. See `PER_MODEL_LIMITS`.
+        per_model: bool | None = None,
     ) -> None:
         self.provider = provider
-        self._keys = [_Key(k) for k in keys]
-        self._by_fingerprint = {k.fingerprint: k for k in self._keys}
+        self._per_model = provider in PER_MODEL_LIMITS if per_model is None else per_model
+        self._base = _View(keys)
+        self._views: dict[str, _View] = {}
         self._cooldowns: dict[KeyState, float] = {
             "rate_limited": rate_limit_cooldown_s,
             "rejected": auth_cooldown_s,
             "exhausted": quota_cooldown_s,
         }
         self._clock = clock
-        self._cursor = 0
-        #: So "every key is cooling" is logged once per episode rather than once per ask.
-        self._warned_all_cooling = False
+        self._wall = wall
+        self._day = quota_day(wall())
+        #: ``(fingerprint, model) -> successful requests`` in ``_day``.
+        self._used: dict[tuple[str, str], int] = {}
+        #: ``model -> requests per key per day``, as the provider last said.
+        self._daily_limits: dict[str, int] = {}
 
     def __len__(self) -> int:
-        return len(self._keys)
+        return len(self._base.keys)
 
     @property
     def keys(self) -> tuple[str, ...]:
         """The key material, in order. For comparing two configurations, not for logging."""
-        return tuple(k.key for k in self._keys)
+        return tuple(k.key for k in self._base.keys)
 
     @property
     def cooldowns(self) -> dict[KeyState, float]:
@@ -215,13 +284,37 @@ class KeyPool:
 
     @property
     def fingerprints(self) -> tuple[str, ...]:
-        return tuple(k.fingerprint for k in self._keys)
+        return tuple(k.fingerprint for k in self._base.keys)
 
-    def acquire(self, exclude: frozenset[str] = frozenset()) -> Lease | None:
+    def _view(self, model: str | None) -> _View:
+        if model is None or not self._per_model:
+            return self._base
+        view = self._views.get(model)
+        if view is None:
+            view = self._views[model] = _View(self.keys)
+        return view
+
+    def _blocked(self, key: _Key, model: str | None, now: float) -> tuple[bool, float]:
+        """Whether ``key`` (from ``model``'s view) is out, and until when."""
+        until = key.cooling_until if key.cooling(now) else None
+        if model is not None:
+            whole = self._base.by_fingerprint[key.fingerprint]
+            if whole.cooling(now):
+                until = max(until or 0.0, whole.cooling_until or 0.0)
+        return until is not None, until or 0.0
+
+    def acquire(
+        self,
+        exclude: frozenset[str] = frozenset(),
+        *,
+        model: str | None = None,
+        order: tuple[str, ...] | None = None,
+    ) -> Lease | None:
         """The next key to try, or ``None`` when there is nothing left to try.
 
         ``exclude`` is the fingerprints already attempted in *this* ask, so a failover never
-        hands back the key that just failed.
+        hands back the key that just failed. ``order``, when given, is the fingerprints in the
+        order to try them instead of the rotation.
 
         When every eligible key is cooling, this returns the one whose cooldown expires soonest
         rather than nothing. A cooldown is a heuristic built out of one failed request, and the
@@ -229,43 +322,54 @@ class KeyPool:
         pool would rather spend a request finding out it was wrong. ``None`` means every key is
         in ``exclude``, which is a real exhaustion the caller must report.
         """
-        if not self._keys:
+        view = self._view(model)
+        if not view.keys:
             return None
         now = self._clock()
-        count = len(self._keys)
+        count = len(view.keys)
+        if order is None:
+            candidates = [view.keys[(view.cursor + i) % count] for i in range(count)]
+        else:
+            candidates = [view.by_fingerprint[fp] for fp in order if fp in view.by_fingerprint]
         soonest: _Key | None = None
-        for offset in range(count):
-            key = self._keys[(self._cursor + offset) % count]
+        soonest_until = 0.0
+        for key in candidates:
             if key.fingerprint in exclude:
                 continue
-            if not key.cooling(now):
-                self._cursor = (self._cursor + offset + 1) % count
-                self._warned_all_cooling = False
-                return Lease(key.key, key.fingerprint)
-            if soonest is None or (key.cooling_until or 0) < (soonest.cooling_until or 0):
-                soonest = key
+            blocked, until = self._blocked(key, model, now)
+            if not blocked:
+                if order is None:
+                    view.cursor = (view.keys.index(key) + 1) % count
+                view.warned = False
+                return Lease(key.key, key.fingerprint, model=model)
+            if soonest is None or until < soonest_until:
+                soonest, soonest_until = key, until
 
         if soonest is None:
             return None
-        if not self._warned_all_cooling:
-            self._warned_all_cooling = True
+        if not view.warned:
+            view.warned = True
             logger.warning(
-                "every %s API key is cooling down (%d key(s)); trying %s anyway",
+                "every %s API key is cooling down%s (%d key(s)); trying %s anyway",
                 self.provider,
+                f" for {model}" if model else "",
                 count,
                 soonest.fingerprint,
             )
-        return Lease(soonest.key, soonest.fingerprint, probe=True)
+        return Lease(soonest.key, soonest.fingerprint, probe=True, model=model)
 
     def report_ok(self, lease: Lease) -> None:
         """This key worked. Clears its failure count, so a flaky key is not punished forever."""
-        key = self._by_fingerprint.get(lease.fingerprint)
-        if key is None:
+        whole = self._base.by_fingerprint.get(lease.fingerprint)
+        if whole is None:
             return
-        key.failures = 0
-        key.last_error = None
-        key.state = "ok"
-        key.cooling_until = None
+        # It answered, so it is not a rejected key, whatever it was asked for.
+        whole.clear()
+        if lease.model is not None:
+            self._view(lease.model).by_fingerprint[lease.fingerprint].clear()
+            self._roll()
+            slot = (lease.fingerprint, lease.model)
+            self._used[slot] = self._used.get(slot, 0) + 1
 
     def report_failure(
         self,
@@ -274,60 +378,111 @@ class KeyPool:
         *,
         retry_after: float | None = None,
         detail: str | None = None,
+        daily_limit: int | None = None,
     ) -> bool:
         """Record a failure. Returns whether it was the key's fault, and so cooled it.
 
         The return value is what the engine's failover decision hangs off, so the taxonomy lives
-        here in one place rather than as a condition at the call site.
+        here in one place rather than as a condition at the call site. ``daily_limit`` is the
+        provider's own figure for a daily quota this request ran into, when it gave one.
         """
         fault = _KEY_FAULTS.get(code)
-        key = self._by_fingerprint.get(lease.fingerprint)
-        if fault is None or key is None:
+        if fault is None or lease.fingerprint not in self._base.by_fingerprint:
             return False
+        view = self._base if fault == "rejected" else self._view(lease.model)
+        key = view.by_fingerprint[lease.fingerprint]
         key.failures += 1
         key.state = fault
         key.last_error = detail or code
-        cooldown = self._cooldowns[fault] if retry_after is None else retry_after
-        key.cooling_until = self._clock() + min(cooldown, MAX_COOLDOWN_S)
+        cooldown = min(
+            self._cooldowns[fault] if retry_after is None else retry_after, MAX_COOLDOWN_S
+        )
+        if fault == "exhausted" and lease.model is not None and daily_limit and self._per_model:
+            # The provider's own count says this model is spent for the day, and spending it
+            # costs nothing else (see the class): out until the day turns, not for a guess
+            # that would have a background job walk back into it every fifteen minutes.
+            cooldown = max(cooldown, seconds_to_next_day(self._wall()))
+        key.cooling_until = self._clock() + cooldown
+        if fault == "exhausted" and lease.model is not None and daily_limit:
+            self.learn_daily_limit(lease.model, daily_limit)
+            # Spent, by the provider's count: what this process counted may be short of it
+            # (a restart, another process on the same project).
+            self._roll()
+            slot = (lease.fingerprint, lease.model)
+            self._used[slot] = max(self._used.get(slot, 0), daily_limit)
         # A rate limit is routine and self-healing; a rejected or exhausted key needs a human,
         # so it is the louder of the two.
         log = logger.info if fault == "rate_limited" else logger.warning
         log(
-            "%s key %s is %s for %.0fs: %s",
+            "%s key %s is %s%s for %.0fs: %s",
             self.provider,
             key.fingerprint,
             fault,
-            min(cooldown, MAX_COOLDOWN_S),
+            f" for {lease.model}" if lease.model and fault != "rejected" else "",
+            cooldown,
             key.last_error,
         )
         return True
 
-    def ready_in(self) -> float:
-        """Seconds until some key is back in rotation: 0 when one is in rotation now."""
+    # ------------------------------------------------------------------ the day's requests
+
+    def _roll(self) -> None:
+        day = quota_day(self._wall())
+        if day != self._day:
+            self._day = day
+            self._used.clear()
+
+    def used_today(self, key_fingerprint: str, model: str) -> int:
+        """Successful requests this key has made to ``model`` this quota day, as counted here."""
+        self._roll()
+        return self._used.get((key_fingerprint, model), 0)
+
+    def daily_limit(self, model: str) -> int | None:
+        """``model``'s requests per key per day, if the provider has said."""
+        return self._daily_limits.get(model)
+
+    def learn_daily_limit(self, model: str, limit: int) -> None:
+        if limit > 0 and self._daily_limits.get(model) != limit:
+            self._daily_limits[model] = limit
+            logger.info(
+                "%s says %s allows %d requests per key per day", self.provider, model, limit
+            )
+
+    # ------------------------------------------------------------------ the pool as a whole
+
+    def ready_in(self, model: str | None = None) -> float:
+        """Seconds until some key is back in rotation for ``model``: 0 when one is now."""
+        view = self._view(model)
         now = self._clock()
-        waits = [(k.cooling_until or now) - now if k.cooling(now) else 0.0 for k in self._keys]
+        waits = []
+        for key in view.keys:
+            blocked, until = self._blocked(key, model, now)
+            waits.append(until - now if blocked else 0.0)
         return max(0.0, min(waits)) if waits else 0.0
 
-    def spent(self) -> bool:
-        """Whether every key is out for something a short wait will not fix.
+    def spent(self, model: str | None = None) -> bool:
+        """Whether every key is out for ``model`` for something a short wait will not fix.
 
         True when each key is cooling as exhausted or rejected. A single rate-limited key among
         them means a background job is better off waiting a minute than giving up.
         """
+        view = self._view(model)
         now = self._clock()
-        return bool(self._keys) and all(
-            k.cooling(now) and k.state in ("exhausted", "rejected") for k in self._keys
-        )
+
+        def out(key: _Key) -> bool:
+            whole = self._base.by_fingerprint[key.fingerprint]
+            if whole.cooling(now) and whole.state in ("exhausted", "rejected"):
+                return True
+            return key.cooling(now) and key.state in ("exhausted", "rejected")
+
+        return bool(view.keys) and all(out(k) for k in view.keys)
 
     def clear_cooldown(self, key_fingerprint: str) -> bool:
         """Put a key back in rotation now, for an operator who has just fixed the billing."""
-        key = self._by_fingerprint.get(key_fingerprint)
-        if key is None:
+        if key_fingerprint not in self._base.by_fingerprint:
             return False
-        key.cooling_until = None
-        key.state = "ok"
-        key.failures = 0
-        key.last_error = None
+        for view in (self._base, *self._views.values()):
+            view.by_fingerprint[key_fingerprint].clear()
         return True
 
     def adopt(self, previous: KeyPool) -> None:
@@ -337,31 +492,50 @@ class KeyPool:
         for the change that *does*: adding a fourth key must not forget that the second one is
         rate limited, or the next ask walks straight back into the limit that was just recorded.
         """
-        for key in self._keys:
-            before = previous._by_fingerprint.get(key.fingerprint)
-            if before is None:
-                continue
-            key.state = before.state
-            key.cooling_until = before.cooling_until
-            key.failures = before.failures
-            key.last_error = before.last_error
+        pairs = [(self._base, previous._base)] + [
+            (self._view(model), view) for model, view in previous._views.items()
+        ]
+        for mine, theirs in pairs:
+            for key in mine.keys:
+                before = theirs.by_fingerprint.get(key.fingerprint)
+                if before is not None:
+                    key.copy_from(before)
+        mine_fps = set(self.fingerprints)
+        self._day = previous._day
+        self._used = {slot: n for slot, n in previous._used.items() if slot[0] in mine_fps}
+        self._daily_limits = dict(previous._daily_limits)
+
+    def _worst(self, whole: _Key, now: float) -> tuple[_Key, str | None]:
+        """What to show for one key: key-wide trouble first, else the model cooling longest."""
+        if whole.cooling(now):
+            return whole, None
+        worst: tuple[_Key, str | None] = (whole, None)
+        for model, view in self._views.items():
+            key = view.by_fingerprint[whole.fingerprint]
+            if key.cooling(now) and (key.cooling_until or 0) > (worst[0].cooling_until or 0):
+                worst = (key, model)
+        return worst
 
     def health(self) -> tuple[KeyHealth, ...]:
         """Every key, in rotation order, with no key material."""
         now = self._clock()
         out = []
-        for key in self._keys:
+        for whole in self._base.keys:
+            key, model = self._worst(whole, now)
             cooling = key.cooling(now)
+            error = key.last_error
+            if model is not None and error:
+                error = f"{model}: {error}"
             out.append(
                 KeyHealth(
-                    fingerprint=key.fingerprint,
+                    fingerprint=whole.fingerprint,
                     state=key.state,
                     cooling_for_s=round(key.cooling_until - now, 1)
                     if cooling and key.cooling_until is not None
                     else None,
                     failures=key.failures,
-                    last_error=key.last_error,
-                    ending=key_ending(key.key),
+                    last_error=error,
+                    ending=key_ending(whole.key),
                 )
             )
         return tuple(out)
@@ -370,8 +544,13 @@ class KeyPool:
         """``{"ok": n, "cooling": m}`` for ``/healthz``, which is unauthenticated.
 
         Counts only. A fingerprint is not secret, but it is an inventory of somebody's provider
-        accounts and it belongs behind the admin API with the rest of the configuration.
+        accounts and it belongs behind the admin API with the rest of the configuration. A key
+        counts as cooling when it is out key-wide, or out for every model it has been asked for.
         """
         now = self._clock()
-        cooling = sum(1 for key in self._keys if key.cooling(now))
-        return {"ok": len(self._keys) - cooling, "cooling": cooling}
+        cooling = 0
+        for whole in self._base.keys:
+            views = [v.by_fingerprint[whole.fingerprint] for v in self._views.values()]
+            if whole.cooling(now) or (views and all(k.cooling(now) for k in views)):
+                cooling += 1
+        return {"ok": len(self._base.keys) - cooling, "cooling": cooling}

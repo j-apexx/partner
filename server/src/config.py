@@ -89,6 +89,14 @@ COACH_DEFAULT_MODELS: dict[str, str] = {
     "openrouter": "google/gemini-2.5-pro",
 }
 
+#: The model the coach falls back to when its own has used up today's quota on every key. On
+#: Gemini, quota is counted per model, so Flash-Lite still has its whole day when Flash is
+#: spent. It is also what live answers run on (`ANSWER_DEFAULT_MODELS`), which is why the coach
+#: only takes a share of it: see `coach_fallback_share`.
+COACH_FALLBACK_DEFAULT_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.5-flash-lite",
+}
+
 SCREEN_DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-3.5-flash",
     "groq": "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -504,6 +512,18 @@ class LlmSettings(BaseModel):
     coach_max_concurrent: int = Field(default=2, ge=1, le=10)
     #: Questions one run replays or grades at once.
     coach_concurrency: int = Field(default=3, ge=1, le=8)
+    #: The model the coach falls back to once `coach_model` has used up today's quota on every
+    #: key, and leaves again when it is back. Empty means COACH_FALLBACK_DEFAULT_MODELS for the
+    #: provider; "off" means no fallback (the run stops, to be resumed).
+    coach_fallback_model: str = ""
+    #: How far into each key's daily quota on the fallback model the coach may go, as a share
+    #: of the limit, counting live answers' requests too. The fallback is usually the live
+    #: answers' own model, and an interview tomorrow morning needs the rest.
+    coach_fallback_share: float = Field(default=0.5, ge=0.0, le=1.0)
+    #: The fallback model's requests per key per day. 0 means learn it from the provider, which
+    #: says when the limit is hit; until then the coach spends one key at a time, so learning it
+    #: costs one key's day rather than all of them. Set it to skip that after a restart.
+    coach_fallback_daily_limit: int = Field(default=0, ge=0)
 
     @field_validator(
         "answer_max_tokens",
@@ -573,6 +593,14 @@ class LlmSettings(BaseModel):
             base_url="",
             model=self.coach_model,
             default_model=COACH_DEFAULT_MODELS.get(self.coach_provider, ""),
+        )
+
+    def coach_fallback_model_name(self) -> str:
+        """The coach's fallback model, or "" for none."""
+        if self.coach_fallback_model.strip().lower() == "off":
+            return ""
+        return self.coach_fallback_model or COACH_FALLBACK_DEFAULT_MODELS.get(
+            self.coach_provider, ""
         )
 
     def screen_provider_config(self) -> tuple[str, tuple[str, ...], str]:

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from coach.llm import (
     CoachLlm,
     CoachModelError,
+    FallbackShare,
     _Engine,
     build_coach_model,
     extract_json,
@@ -171,7 +172,7 @@ async def test_a_rate_limit_that_outlasts_the_waits_fails_the_call(monkeypatch):
     assert caught.value.code == "answer_rate_limited"
 
 
-def gemini_429(window: str, delay: str = "37s") -> httpx.Response:
+def gemini_429(window: str, delay: str = "37s", limit: int = 20) -> httpx.Response:
     """Gemini's 429 as its OpenAI-compatible endpoint sends it: in a list, worded the same for
     every window, with the window only in the details."""
     quota_id = f"GenerateRequestsPer{window}PerProjectPerModel-FreeTier"
@@ -188,7 +189,7 @@ def gemini_429(window: str, delay: str = "37s") -> httpx.Response:
                     "details": [
                         {
                             "@type": "type.googleapis.com/google.rpc.QuotaFailure",
-                            "violations": [{"quotaId": quota_id}],
+                            "violations": [{"quotaId": quota_id, "quotaValue": str(limit)}],
                         },
                         {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay},
                     ],
@@ -259,6 +260,145 @@ async def test_one_key_out_for_the_minute_is_worth_a_wait_even_if_the_rest_are_s
     assert len(waited) == 1 and waited[0] <= 12
 
 
+def model_with_fallback(handler, keys=("k1", "k2"), *, share=0.5, daily_limit=0) -> CoachLlm:
+    pool = KeyPool("gemini", keys)
+
+    def engine(model, source):
+        return _Engine(
+            keys=source,
+            base_url="https://example.test/v1",
+            model=model,
+            provider="gemini",
+            key_attempts=len(keys),
+            transport=httpx.MockTransport(handler),
+        )
+
+    share_ = FallbackShare(pool, "lite", share=share, daily_limit=daily_limit)
+    return CoachLlm(
+        engine=engine("flash", pool),
+        timeout_s=5.0,
+        pool=pool,
+        fallback=engine("lite", share_),
+        fallback_keys=share_,
+    )
+
+
+def asked(request) -> tuple[str, str]:
+    return json.loads(request.content)["model"], request.headers["authorization"].split()[1]
+
+
+OK = '{"winner": "A", "score": 6}'
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    waited: list[float] = []
+
+    async def sleep(seconds):
+        waited.append(seconds)
+
+    monkeypatch.setattr("coach.llm.asyncio.sleep", sleep)
+    return waited
+
+
+async def test_a_model_out_for_the_day_falls_back_and_says_so(no_sleep):
+    seen = []
+
+    def handler(request):
+        seen.append(asked(request))
+        if seen[-1][0] == "flash":
+            return gemini_429("Day")
+        return httpx.Response(200, content=sse(OK))
+
+    model = model_with_fallback(handler)
+    assert (await model.json(Verdict, system="s", user="u", label="t")).winner == "A"
+    assert [m for m, _ in seen] == ["flash", "flash", "lite"]
+    assert no_sleep == []
+    assert model.usage.by_model == {"flash": 1, "lite": 1}
+    assert len(model.notices) == 1 and "today's quota" in model.notices[0]
+    # The next call does not ask the spent model again.
+    seen.clear()
+    await model.json(Verdict, system="s", user="u", label="t")
+    assert [m for m, _ in seen] == ["lite"]
+
+
+async def test_a_per_minute_limit_is_waited_out_on_the_coachs_own_model(no_sleep):
+    seen = []
+
+    def handler(request):
+        seen.append(asked(request))
+        if len(seen) <= 2:
+            return gemini_429("Minute", delay="9s")
+        return httpx.Response(200, content=sse(OK))
+
+    model = model_with_fallback(handler)
+    await model.json(Verdict, system="s", user="u", label="t")
+    assert [m for m, _ in seen] == ["flash", "flash", "flash"]
+    assert len(no_sleep) == 1 and no_sleep[0] <= 9
+
+
+async def test_the_fallback_keeps_to_its_share_of_each_keys_day(no_sleep):
+    seen = []
+
+    def handler(request):
+        seen.append(asked(request))
+        if seen[-1][0] == "flash":
+            return gemini_429("Day")
+        return httpx.Response(200, content=sse(OK))
+
+    # 4 requests a day per key, half for the coach: 2 per key, 4 in all.
+    model = model_with_fallback(handler, daily_limit=4)
+    for _ in range(4):
+        await model.json(Verdict, system="s", user="u", label="t")
+    lite = [k for m, k in seen if m == "lite"]
+    assert sorted(lite) == ["k1", "k1", "k2", "k2"]
+    with pytest.raises(CoachModelError) as caught:
+        await model.json(Verdict, system="s", user="u", label="t")
+    assert caught.value.code == "answer_quota"
+    assert "kept for live interviews" in str(caught.value)
+    assert len([m for m, _ in seen if m == "lite"]) == 4
+
+
+async def test_live_answers_count_against_the_share_too(no_sleep):
+    def handler(request):
+        if asked(request)[0] == "flash":
+            return gemini_429("Day")
+        return httpx.Response(200, content=sse(OK))
+
+    model = model_with_fallback(handler, keys=("k1",), daily_limit=4)
+    # Two live answers on the same model, through the same pool, already today.
+    for _ in range(2):
+        model.pool.report_ok(model.pool.acquire(model="lite"))
+    with pytest.raises(CoachModelError):
+        await model.json(Verdict, system="s", user="u", label="t")
+
+
+async def test_an_unknown_limit_is_learned_on_one_key_not_all(no_sleep):
+    """Until the provider says the limit, the coach spends one key at a time."""
+    seen = []
+    lite_used: dict[str, int] = {}
+
+    def handler(request):
+        m, k = asked(request)
+        seen.append((m, k))
+        if m == "flash":
+            return gemini_429("Day")
+        lite_used[k] = lite_used.get(k, 0) + 1
+        if lite_used[k] > 6:
+            return gemini_429("Day", limit=6)
+        return httpx.Response(200, content=sse(OK))
+
+    model = model_with_fallback(handler, keys=("k1", "k2", "k3"))
+    for _ in range(7):
+        await model.json(Verdict, system="s", user="u", label="t")
+    lite = [k for m, k in seen if m == "lite"]
+    # k1 until Google said "6 a day"; then the others, each up to half of it.
+    assert lite[:7] == ["k1"] * 7
+    assert model.pool.daily_limit("lite") == 6
+    assert model.fallback_keys.cap() == 3
+    assert lite[7] in ("k2", "k3")
+
+
 def test_the_schema_has_no_references_left():
     schema = inline_schema(Nested)
     text = json.dumps(schema)
@@ -286,3 +426,18 @@ def test_no_key_means_no_coach():
         )
     )
     assert model is not None and model.description == "gemini:gemini-3.5-flash"
+    assert model.fallback is not None and model.fallback.model == "gemini-3.5-flash-lite"
+    assert model.fallback_keys.share == 0.5
+
+
+def test_the_fallback_can_be_turned_off():
+    settings = LlmSettings(gemini_api_keys=["k"], coach_fallback_model="off")
+    model = build_coach_model(
+        LlmRuntime(
+            settings=settings,
+            answer_engine=None,
+            quick_answer_engine=None,
+            pools={"gemini": KeyPool("gemini", ["k"])},
+        )
+    )
+    assert model is not None and model.fallback is None

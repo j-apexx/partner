@@ -88,6 +88,10 @@ PROVIDER_FAULTS = frozenset(
 )
 
 
+def _has_failed_judgments(round_: dict) -> bool:
+    return any("error" in p for pairs in round_.get("judgments", {}).values() for p in pairs)
+
+
 class RunStopped(Exception):
     """The user cancelled the run."""
 
@@ -347,7 +351,15 @@ class Runner:
         rounds: list[dict] = self.state.setdefault("rounds", [])
         await self._regression_items()
         settings = self.registry.llm.current().settings
-        while not any(r.get("gate", {}).get("passed") for r in rounds):
+        for round_ in rounds:
+            if round_.get("status") in ("verified", "failed") and _has_failed_judgments(round_):
+                # Gated, by an older version, on the judgments that got through. Judge the rest
+                # and gate it again.
+                await self.log(f"Finishing round {round_['n']}'s comparisons that failed before.")
+                round_["status"] = "verifying"
+                round_.pop("gate", None)
+                await self._verify(round_)
+        while not any((r.get("gate") or {}).get("passed") for r in rounds):
             if len([r for r in rounds if r.get("source") == "coach"]) >= settings.coach_max_rounds:
                 break
             current = rounds[-1] if rounds else None
@@ -394,7 +406,7 @@ class Runner:
                         + "; ".join(chosen["gate"]["reasons"])
                     )
                     continue
-            elif not chosen.get("gate", {}).get("passed"):
+            elif not (chosen.get("gate") or {}).get("passed"):
                 await self.emit("problem", {"message": "that rewrite did not pass verification"})
                 continue
             if await self._apply(chosen, force=bool(reply.get("force"))):
@@ -470,6 +482,11 @@ class Runner:
                 )
                 await self._save()
             pairs = judgments.setdefault(key, [])
+            # Runs from before failed judgments were left undone stored them as errors. Pairs
+            # line up with samples by index, so everything from the first one is judged again.
+            failed = next((i for i, p in enumerate(pairs) if "error" in p), None)
+            if failed is not None:
+                del pairs[failed:]
             baseline = self.state["verify_baseline"][key]
             while len(pairs) < SAMPLES:
                 await self._pause_point()
@@ -485,6 +502,9 @@ class Runner:
                 )
 
         await self._each(items, one)
+        if any(len(judgments.get(item["key"], [])) < SAMPLES for item in items):
+            # `_each` stops the run when a step fails, so this is a guard, not a path.
+            raise RunError("some comparisons were not finished; resume the run to finish them")
         failures = sum(1 for k in replays for r in replays[k] if r.get("error"))
         total = sum(len(v) for v in replays.values()) or 1
         if failures / total > 0.5:
@@ -682,13 +702,12 @@ class Runner:
                 a=a,
                 b=b,
             )
-            try:
-                judgment = await self._ask(
-                    PairJudgment, system, user, f"comparing answers to {item['key']}", stream=False
-                )
-            except CoachModelError as exc:
-                # Recorded, so the run moves on, and left out of the gate's arithmetic.
-                return {"error": str(exc), "winner": "tie", "candidate_first": candidate_first}
+            # A failure is not recorded: it propagates, the pair is left undone, and a resume
+            # judges it. A gate decided on the judgments that happened to get through is not a
+            # verdict on the rewrite.
+            judgment = await self._ask(
+                PairJudgment, system, user, f"comparing answers to {item['key']}", stream=False
+            )
         side = {
             "A": "candidate" if candidate_first else "baseline",
             "B": "baseline" if candidate_first else "candidate",
@@ -902,9 +921,10 @@ class Runner:
     async def _each(self, items: list, fn: Callable[[Any], Awaitable[None]]) -> None:
         """Run ``fn`` over ``items``, a few at a time.
 
-        One item's model failure does not end the run: it is logged and the item is left
-        undone, so a resume tries it again. Only when every item fails is that the run's
-        failure -- then the model or the provider is the problem, not one reply.
+        A failed item is left undone and, once the items already started have finished, the
+        run stops so a resume can finish it. It is not skipped: a phase that moved on would
+        grade, rewrite or gate on whatever happened to get through -- which, on a day the
+        provider's quota runs out, is a fraction of the interview.
         """
         if not items:
             return
@@ -924,12 +944,13 @@ class Runner:
                     group.create_task(guarded(item))
         except BaseExceptionGroup as group:
             raise group.exceptions[0] from None
-        if failures and len(failures) == len(items):
-            raise failures[0]
         if failures:
-            await self.log(
-                f"{len(failures)} of {len(items)} steps failed and were skipped "
-                f"({failures[0]}). Resuming the run retries them."
+            done = len(items) - len(failures)
+            raise RunError(
+                f"{len(failures)} of {len(items)} steps could not be finished ({failures[0]}). "
+                f"Resume the run to finish them; the {done} finished are kept."
+                if done
+                else str(failures[0])
             )
 
     async def _ask(self, schema, system: str, user: str, label: str, *, stream: bool = True):
@@ -950,6 +971,10 @@ class Runner:
             )
         finally:
             await self.emit("usage", {"usage": self.model.usage.to_json()}, persist=False)
+            # A switch to the fallback model and back, said where the user reads the run.
+            notices = getattr(self.model, "notices", None)
+            while notices:
+                await self.log(notices.pop(0))
 
     async def _replay(
         self,

@@ -266,3 +266,73 @@ def test_a_key_ending_is_its_last_five_characters_and_only_for_a_long_key():
     assert key_ending("gsk_abcdefghijklmnopqrstuvwxyz12345") == "12345"
     # A short key would give too much of itself away.
     assert key_ending("short-key-123") == ""
+
+
+# ------------------------------------------------------------------ per model, per day
+
+
+def test_a_spent_model_leaves_the_key_good_for_another():
+    """Google counts quota per model: a key out of Flash for the day still has Flash-Lite."""
+    p = KeyPool("gemini", ("k1",))
+    lease = p.acquire(model="flash")
+    p.report_failure(lease, "answer_quota")
+    assert p.spent("flash")
+    assert not p.spent("flash-lite")
+    other = p.acquire(model="flash-lite")
+    assert other is not None and not other.probe
+
+
+def test_a_rejected_key_is_out_for_every_model():
+    p = KeyPool("gemini", ("k1", "k2"))
+    p.report_failure(p.acquire(model="flash"), "answer_auth")
+    assert p.acquire(model="flash-lite").fingerprint == fingerprint("k2")
+
+
+def test_a_provider_that_counts_per_account_shares_one_limit():
+    p = KeyPool("openrouter", ("k1", "k2"))
+    p.report_failure(p.acquire(model="a"), "answer_rate_limited")
+    assert p.acquire(model="b").fingerprint == fingerprint("k2")
+
+
+def test_requests_are_counted_per_key_and_model_until_midnight_pacific():
+    # 2026-10-27 06:59 UTC is 23:59 the day before in Los Angeles.
+    wall = [1793084340.0]
+    p = KeyPool("gemini", ("k1",), wall=lambda: wall[0])
+    for _ in range(3):
+        p.report_ok(p.acquire(model="lite"))
+    p.report_ok(p.acquire(model="flash"))
+    fp = fingerprint("k1")
+    assert p.used_today(fp, "lite") == 3 and p.used_today(fp, "flash") == 1
+    wall[0] += 120  # 00:01 Pacific
+    assert p.used_today(fp, "lite") == 0
+
+
+def test_the_providers_daily_limit_is_learned_and_marks_the_key_used_up():
+    p = KeyPool("gemini", ("k1",))
+    p.report_failure(p.acquire(model="lite"), "answer_quota", daily_limit=20)
+    assert p.daily_limit("lite") == 20
+    assert p.used_today(fingerprint("k1"), "lite") == 20
+
+
+def test_health_says_which_model_a_key_is_out_for():
+    p = KeyPool("gemini", ("k1",))
+    p.report_failure(p.acquire(model="flash"), "answer_quota", detail="used up")
+    (h,) = p.health()
+    assert h.state == "exhausted" and h.last_error == "flash: used up"
+    # Out for the only model it has been asked for, so out.
+    assert p.counts() == {"ok": 0, "cooling": 1}
+    p.report_ok(p.acquire(model="lite"))
+    assert p.counts() == {"ok": 1, "cooling": 0}
+
+
+def test_a_model_spent_for_the_day_stays_out_until_midnight_pacific():
+    now = [1000.0]
+    # 2026-10-27 15:00 UTC: 08:00 in Los Angeles, sixteen hours before its midnight.
+    p = KeyPool("gemini", ("k1",), clock=lambda: now[0], wall=lambda: 1793113200.0)
+    p.report_failure(p.acquire(model="flash"), "answer_quota", daily_limit=20)
+    now[0] += 3600
+    assert p.spent("flash")
+    assert 14 * 3600 < p.ready_in("flash") < 16 * 3600
+    # A quota error without the provider's daily figure is still a guess, and capped.
+    p.report_failure(p.acquire(model="lite"), "answer_quota")
+    assert p.ready_in("lite") <= 900

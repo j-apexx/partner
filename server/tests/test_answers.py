@@ -751,6 +751,9 @@ async def test_both_stages_share_one_providers_pool():
     cfg = settings(
         answer_provider="groq",
         answer_quick_provider="groq",
+        # One model: Groq counts limits per model, so two would not share this one.
+        answer_model="openai/gpt-oss-120b",
+        answer_quick_model="openai/gpt-oss-120b",
         groq_api_keys=["k1", "k2"],
         answer_quick_retries=0,
     )
@@ -1318,3 +1321,21 @@ def test_the_screen_prompt_reads_several_screenshots_as_one():
     assert "Copy each thing once and whole" in prompt
     assert "enough to redraw it from your text alone" in prompt
     assert prompt.endswith("reply with exactly the word NOTHING.")
+
+
+async def test_gemini_says_its_daily_limit_and_the_pool_learns_it():
+    body = _gemini_body("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+    body[0]["error"]["details"][0]["violations"][0]["quotaValue"] = "20"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=body)
+
+    p = KeyPool("gemini", ("k1",))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as excinfo:
+        await collect(eng)
+    await eng.shutdown()
+    assert excinfo.value.daily_limit == 20
+    assert p.daily_limit("test-model") == 20
+    # Quota for this model only: the key is still good for another.
+    assert not p.spent("another-model") and p.spent("test-model")

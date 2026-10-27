@@ -95,7 +95,7 @@ def _seconds(value: Any) -> float | None:
         return None
 
 
-def google_quota(payload: Any) -> tuple[str | None, float | None]:
+def google_quota(payload: Any) -> tuple[str | None, float | None, int | None]:
     """Which Google limit a 429 hit, and when Google says to come back.
 
     Gemini words every 429 the same way -- "You exceeded your current quota, please check your
@@ -104,15 +104,17 @@ def google_quota(payload: Any) -> tuple[str | None, float | None]:
     window, and a ``RetryInfo`` with the delay. Read by the word "billing" alone, a per-minute
     limit looked like a spent account and benched the key for fifteen minutes.
 
-    Returns ``("day" | "minute" | "none" | None, delay)``. ``"none"`` is a limit of zero: this
-    model has no free quota on this key at all, which no wait fixes. ``None`` is not a Google
-    quota error, or one without details.
+    Returns ``("day" | "minute" | "none" | None, delay, daily_limit)``. ``"none"`` is a limit
+    of zero: this model has no free quota on this key at all, which no wait fixes. ``None`` is
+    not a Google quota error, or one without details. ``daily_limit`` is the daily quota's
+    ``quotaValue`` -- requests per project per day -- when that is the one hit.
     """
     error = _error_object(payload)
     if error is None:
-        return None, None
+        return None, None, None
     window: str | None = None
     delay: float | None = None
+    daily_limit: int | None = None
     for detail in error.get("details") or ():
         if not isinstance(detail, dict):
             continue
@@ -124,6 +126,11 @@ def google_quota(payload: Any) -> tuple[str | None, float | None]:
                 quota_id = str((violation or {}).get("quotaId", "")).lower()
                 if "perday" in quota_id:
                     window = "day"
+                    if "request" in quota_id:
+                        try:
+                            daily_limit = int((violation or {}).get("quotaValue") or 0) or None
+                        except (TypeError, ValueError):
+                            daily_limit = None
                 elif window is None and ("perminute" in quota_id or "persecond" in quota_id):
                     window = "minute"
     if window is None and error.get("status") == "RESOURCE_EXHAUSTED":
@@ -131,7 +138,7 @@ def google_quota(payload: Any) -> tuple[str | None, float | None]:
         window = "minute"
     if window is not None and re.search(r"\blimit: 0\b", str(error.get("message", ""))):
         window = "none"
-    return window, delay
+    return window, delay, daily_limit
 
 
 #: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
@@ -463,11 +470,14 @@ class AnswerError(RuntimeError):
         #: that back out of English prose is not a thing to build.
         status: int | None = None,
         retry_after: float | None = None,
+        #: Requests per key per day, when the provider said that is the limit hit.
+        daily_limit: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
+        self.daily_limit = daily_limit
 
 
 class AnswerEngine(Protocol):
@@ -708,7 +718,7 @@ class OpenAICompatibleAnswerEngine:
         #: Keys already spent on this ask, so a failover never hands back the one that just
         #: failed, and so the error we give up with can say how many were tried.
         tried: set[str] = set()
-        lease = self._keys.acquire()
+        lease = self._keys.acquire(model=self._model)
         if lease is None:
             # Only reachable if the pool was emptied under a live engine; the factory refuses
             # to build one with no keys at all.
@@ -785,11 +795,15 @@ class OpenAICompatibleAnswerEngine:
         if not isinstance(exc, AnswerError) or not is_key_fault(exc.code):
             return None
         cooled = self._keys.report_failure(
-            lease, exc.code, retry_after=exc.retry_after, detail=str(exc)
+            lease,
+            exc.code,
+            retry_after=exc.retry_after,
+            detail=str(exc),
+            daily_limit=exc.daily_limit,
         )
         if not cooled or emitted or len(tried) >= self._key_attempts:
             return None
-        nxt = self._keys.acquire(exclude=frozenset(tried))
+        nxt = self._keys.acquire(exclude=frozenset(tried), model=self._model)
         if nxt is None:
             return None
         logger.info(
@@ -833,6 +847,7 @@ class OpenAICompatibleAnswerEngine:
                     f"{exc} -- tried {tried} of {len(self._keys)} {self._provider} keys",
                     status=exc.status,
                     retry_after=exc.retry_after,
+                    daily_limit=exc.daily_limit,
                 )
             return exc
         if isinstance(exc, httpx.ReadTimeout):
@@ -851,9 +866,9 @@ class OpenAICompatibleAnswerEngine:
                 f"{self._provider} rejected the API key ({status})",
                 status=status,
             )
-        window, google_delay = (None, None)
+        window, google_delay, daily_limit = (None, None, None)
         if status == 429:
-            window, google_delay = google_quota(_json_or_none(response))
+            window, google_delay, daily_limit = google_quota(_json_or_none(response))
         if window == "day" or window == "none":
             # Gemini's own say-so, read off the quota it names rather than its wording.
             why = (
@@ -862,7 +877,10 @@ class OpenAICompatibleAnswerEngine:
                 else "has no free quota for this model (limit: 0)"
             )
             return AnswerError(
-                "answer_quota", f"{self._provider} says this key {why} ({detail})", status=status
+                "answer_quota",
+                f"{self._provider} says this key {why} ({detail})",
+                status=status,
+                daily_limit=daily_limit,
             )
         if status == 402 or (status == 429 and window is None and _is_quota(detail)):
             # Out of credit rather than going too fast, which the key pool has to tell apart:
