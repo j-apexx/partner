@@ -11,6 +11,17 @@
     font-feature-settings: 'cv11', 'ss01';
   }
 
+  /* Tell the platform the page is dark, so what it draws itself (a select's open list, the
+     caret, autofill) is dark too instead of a white list under the field's white text. Not
+     the overlay windows: they must stay see-through, and have no selects. */
+  html:not(.overlay) {
+    color-scheme: dark;
+  }
+  /* Windows draws a select's open list from the options' own colors, so set them too. */
+  select option {
+    @apply bg-zinc-900 text-zinc-100;
+  }
+
   /* The overlay: semi-transparent black over a transparent window (see `glass()` in
      windows.ts, which also says why only macOS blurs what is behind it). */
   html.overlay,
