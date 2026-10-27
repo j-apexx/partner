@@ -40,7 +40,7 @@ npm run package      # electron-builder's default target for the host platform
 ```
 
 Or `make run-client` from the repository root, which is the same thing with the dependencies
-checked first. The server is fixed at `http://209.209.8.121:8000`; to point the client somewhere
+checked first. The server is fixed at `http://38.102.84.165:8000`; to point the client somewhere
 else, change `SERVER_URL` in `src/shared/server.ts` and rebuild.
 
 ## Shipping it: one portable .exe
