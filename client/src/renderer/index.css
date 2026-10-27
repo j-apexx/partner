@@ -79,3 +79,43 @@
 .caption-settle {
   animation: caption-settle 600ms ease-out;
 }
+
+/* The Max plan's Interview Coach card: a soft band of light sweeps across it, left to right,
+   then rests before the next pass. Decoration only -- it never takes a click. */
+@keyframes max-sheen {
+  0% {
+    transform: translateX(-100%);
+  }
+  55%,
+  100% {
+    transform: translateX(100%);
+  }
+}
+.max-sheen {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+.max-sheen::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    theme('colors.accent.400 / 0.14') 42%,
+    rgb(255 255 255 / 0.13) 50%,
+    theme('colors.accent.400 / 0.14') 58%,
+    transparent 80%
+  );
+  transform: translateX(-100%);
+  animation: max-sheen 4.5s cubic-bezier(0.45, 0, 0.25, 1) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .max-sheen::before {
+    animation: none;
+    opacity: 0;
+  }
+}

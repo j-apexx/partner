@@ -494,14 +494,19 @@ export function Dashboard({
 /** The way into the Interview Coach, on Max. */
 function CoachCard({ onOpen }: { onOpen: () => void }) {
   return (
-    <Card className="flex items-center gap-3 px-4 py-3.5">
+    <Card className="max-sheen flex items-center gap-3 !border-accent-500/25 px-4 py-3.5">
       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-500/15 text-accent-300">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M2.5 13.5h11M4 11V7.5M7 11V4.5M10 11V6M13 11V2.5" />
         </svg>
       </span>
       <div className="min-w-0 flex-1">
-        <h2 className="text-[15px] font-semibold tracking-tight">Interview Coach</h2>
+        <h2 className="flex items-center gap-2 text-[15px] font-semibold tracking-tight">
+          Interview Coach
+          <span className="rounded-full bg-accent-500/15 px-1.5 py-px text-[10px] font-semibold uppercase tracking-wider text-accent-300 ring-1 ring-inset ring-accent-400/25">
+            Max
+          </span>
+        </h2>
         <p className="text-xs text-zinc-500">Grade an interview and tune your prompt set from it</p>
       </div>
       <Button size="sm" onClick={onOpen}>
