@@ -1,0 +1,17 @@
+They: Hi, thanks for making the time. Can you hear me okay?
+You: Yes, loud and clear. Thanks for having me.
+They: Great. So to start, can you walk me through your background and what you're doing now?
+You: Sure. I'm a backend engineer, about eight years in. I started at a logistics startup doing Python services, and for the last four years I've been at Paylane on the payments platform team. Right now I own the ledger service, which records every money movement, and I lead a team of three.
+They: Nice. The ledger is interesting. How did you handle scaling it when volume grew?
+You: Yeah so, it was mostly about the database. We were on a single Postgres primary and writes started to back up around peak. We looked at a few things, we added read replicas for reporting, and then we partitioned the entries table by month. That bought us a lot of headroom. We also moved some of the reconciliation jobs off the primary.
+They: Okay. And when you say partitioned by month, how did that affect queries that span months, like a merchant's balance?
+You: Good question. Balances are actually materialized, we keep a running balance per account that's updated in the same transaction as the entry, so we never sum across partitions for that. For reports that span months the partition pruning still works if you filter on the date, and the ones that don't, run on the replica.
+They: Got it, that makes sense. Let's switch gears. Tell me about a time you disagreed with a technical decision.
+You: Hmm. So there was a proposal to move the ledger to an event-sourced design, and I thought it was too risky. I said so in the design review and we didn't do it.
+They: Okay... what happened after that?
+You: We stayed with the current design. I think it was the right call.
+They: Alright. Last one from me: how would you design idempotency for a payment API?
+You: I'd have clients send an idempotency key with each request. We store the key with the request hash and the response, with a unique constraint, inside the same transaction as the payment. If a retry comes in with the same key and the same body we return the stored response; if the body differs we reject it with a 422. Keys expire after a day or so. The tricky part is in-flight requests, so we insert the key first in a pending state and a concurrent retry gets a 409 until the first one finishes.
+They: Great, that's a really thorough answer. Okay, that's all I had. Do you have any questions for me?
+You: Yes, what does the on-call look like for this team?
+They: It's a weekly rotation, about one week in six. Thanks again, we'll be in touch.

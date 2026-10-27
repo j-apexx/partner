@@ -74,6 +74,9 @@ class Replay:
     first_text_ms: int | None = None
     total_ms: int = 0
     error: str | None = None
+    #: The provider's stable code for ``error`` (``answer_rate_limited``...), when the failure
+    #: was the provider's rather than an answer that came out empty.
+    error_code: str | None = None
     #: The transcript the ask was sent, after the session's own trimming.
     context_chars: int = 0
     extra: dict = field(default_factory=dict)
@@ -97,6 +100,7 @@ class Replay:
             "first_text_ms": self.first_text_ms,
             "total_ms": self.total_ms,
             "error": self.error,
+            "error_code": self.error_code,
         }
 
 
@@ -146,6 +150,7 @@ async def replay_ask(
                     result.error = frame["message"]
             elif frame.get("type") == "error" and frame.get("ask_id") == ask_id:
                 result.error = frame.get("message") or frame.get("code")
+                result.error_code = result.error_code or frame.get("code")
 
     reader = asyncio.create_task(pump(), name=f"coach-replay-{ask_id}")
     try:
@@ -176,8 +181,9 @@ async def replay_ask(
             elif stage.stage in ("primary", "fallback") and stage.shown:
                 result.primary = stage.text
                 result.primary_model = stage.model
-            if stage.error_code and result.error is None and stage.stage != "quick":
-                result.error = stage.error_message or stage.error_code
+            if stage.error_code and stage.stage != "quick":
+                result.error = result.error or stage.error_message or stage.error_code
+                result.error_code = result.error_code or stage.error_code
     if not result.spoken and result.error is None:
         result.error = f"no answer ({result.end_reason or 'unknown'})"
     return result

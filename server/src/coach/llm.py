@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
+#: The longest a rate-limited call waits before trying again, whatever the provider says.
+RATE_LIMIT_MAX_WAIT_S = 90.0
+
 #: Called with each piece of a reply as it streams, for the live view.
 OnText = Callable[[str], Awaitable[None] | None]
 
@@ -111,6 +114,10 @@ class CoachLlm:
     engine: _Engine
     timeout_s: float
     usage: Usage = field(default_factory=Usage)
+    #: Seconds to wait before each retry of a rate-limited call, when the provider does not say
+    #: (it usually does, and that is used instead, up to ``RATE_LIMIT_MAX_WAIT_S``). A run is a
+    #: background job: waiting out a free-tier minute beats failing a phase over it.
+    rate_limit_waits: tuple[float, ...] = (20.0, 45.0, 60.0)
     #: Downgraded once per model when the provider refuses structured output, so the next call
     #: does not pay for the same 400.
     _format_mode: str = "json_schema"
@@ -147,6 +154,7 @@ class CoachLlm:
     async def _text(
         self, schema: type[BaseModel], *, system: str, user: str, on_text: OnText | None
     ) -> str:
+        waits = list(self.rate_limit_waits)
         while True:
             response_format = _response_format(schema, self._format_mode)
             parts: list[str] = []
@@ -165,6 +173,12 @@ class CoachLlm:
                                 await maybe
             except AnswerError as exc:
                 if exc.code == "answer_bad_request" and self._downgrade(exc):
+                    continue
+                if exc.code == "answer_rate_limited" and waits:
+                    fallback = waits.pop(0)
+                    wait = min(exc.retry_after or fallback, RATE_LIMIT_MAX_WAIT_S)
+                    logger.info("%s rate limited the coach; waiting %.0fs", self.description, wait)
+                    await asyncio.sleep(wait)
                     continue
                 self.usage.failures += 1
                 raise CoachModelError(exc.code, str(exc)) from exc

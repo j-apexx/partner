@@ -69,6 +69,23 @@ REGRESSION_QUESTIONS = 10
 SAMPLES = 2
 #: How often a long model reply reports progress, in characters.
 PROGRESS_EVERY = 600
+#: Seconds to wait before each retry of a replay the provider failed (a rate limit, a timeout,
+#: an outage). The coach is a background job: waiting a minute beats grading an answer that
+#: never came, and an answer that never came says nothing about the prompts.
+REPLAY_RETRY_WAITS: tuple[float, ...] = (15.0, 45.0)
+#: Replay failures that are the provider's, not the prompt set's.
+PROVIDER_FAULTS = frozenset(
+    {
+        "answer_rate_limited",
+        "answer_quota",
+        "answer_timeout",
+        "answer_stalled",
+        "answer_upstream",
+        "answer_unavailable",
+        "answer_failed",
+        "answer_auth",
+    }
+)
 
 
 class RunStopped(Exception):
@@ -290,7 +307,12 @@ class Runner:
         await self._each(todo, one)
 
     async def _grade_session(self) -> None:
-        todo = [e for e in self.state["exchanges"] if "session" not in e]
+        # A question whose replay failed is left for a resume: there is nothing to grade.
+        todo = [
+            e
+            for e in self.state["exchanges"]
+            if "session" not in e and e.get("replays", {}).get("baseline")
+        ]
         if not todo:
             return
         await self._phase("scoring")
@@ -938,14 +960,28 @@ class Runner:
         async def on_delta(stage: str, text: str) -> None:
             await self.emit("replay_delta", {**where, "stage": stage, "text": text}, persist=False)
 
-        replay = await replay_ask(
-            self.registry.llm,
-            self.registry.settings,
-            contracts=contracts,
-            profile=profile,
-            transcript=context,
-            on_delta=on_delta,
-        )
+        for wait in (*REPLAY_RETRY_WAITS, None):
+            replay = await replay_ask(
+                self.registry.llm,
+                self.registry.settings,
+                contracts=contracts,
+                profile=profile,
+                transcript=context,
+                on_delta=on_delta,
+            )
+            # The answer proper is what failed to come: a pre-answer alone, when it said there
+            # was more to say, is not what the session would have said.
+            cut_short = not replay.primary.strip() and not replay.quick_only
+            if not (cut_short and replay.error_code in PROVIDER_FAULTS):
+                break
+            if wait is None:
+                # Left undone rather than stored: an empty answer would be graded, or lose a
+                # comparison, for the provider's failure. A resume tries it again.
+                raise CoachModelError("replay_failed", replay.error or "the replay failed")
+            await self.log(
+                f"The session's provider failed ({replay.error}); retrying in {wait:.0f}s."
+            )
+            await asyncio.sleep(wait)
         result = replay.to_json()
         await self.emit("replay_done", {**where, "replay": result})
         return result

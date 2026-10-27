@@ -130,6 +130,46 @@ async def test_a_rate_limited_key_fails_over_to_the_next():
     assert used == ["k1", "k2"]
 
 
+async def test_a_call_every_key_rate_limits_waits_and_tries_again(monkeypatch):
+    calls = []
+    waited = []
+
+    async def no_sleep(seconds):
+        waited.append(seconds)
+
+    monkeypatch.setattr("coach.llm.asyncio.sleep", no_sleep)
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= 2:
+            return httpx.Response(
+                429, headers={"retry-after": "7"}, json={"error": {"message": "slow down"}}
+            )
+        return httpx.Response(200, content=sse('{"winner": "B", "score": 4}'))
+
+    model = model_with(handler, keys=("k1",))
+    model.engine._key_attempts = 1
+    reply = await model.json(Verdict, system="s", user="u", label="t")
+    assert reply.winner == "B"
+    assert waited and all(w <= 90 for w in waited)
+    assert model.usage.failures == 0
+
+
+async def test_a_rate_limit_that_outlasts_the_waits_fails_the_call(monkeypatch):
+    async def no_sleep(seconds):
+        return None
+
+    monkeypatch.setattr("coach.llm.asyncio.sleep", no_sleep)
+
+    def handler(request):
+        return httpx.Response(429, json={"error": {"message": "slow down"}})
+
+    model = model_with(handler, keys=("k1",))
+    with pytest.raises(CoachModelError) as caught:
+        await model.json(Verdict, system="s", user="u", label="t")
+    assert caught.value.code == "answer_rate_limited"
+
+
 def test_the_schema_has_no_references_left():
     schema = inline_schema(Nested)
     text = json.dumps(schema)

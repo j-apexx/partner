@@ -24,7 +24,7 @@ from conftest import (
 )
 from fastapi.testclient import TestClient
 
-from answers import VERDICT_MORE
+from answers import VERDICT_MORE, AnswerError
 from app import create_app
 from coach.llm import Usage
 from coach.schemas import (
@@ -68,6 +68,27 @@ class PromptAwareEngine(FakeAnswerEngine):
         self.pieces = (
             ["A tuned, direct answer."] if "TUNED" in system_prompt else ["A plain answer."]
         )
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+class FlakyEngine(PromptAwareEngine):
+    """Rate-limits the first ``fails`` answers to the ledger question, as a busy provider does."""
+
+    def __init__(self, fails: int) -> None:
+        super().__init__()
+        self.fails = fails
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        if "scale the ledger" in transcript and "outbox" not in transcript and self.fails > 0:
+            self.fails -= 1
+
+            async def limited():
+                raise AnswerError(
+                    "answer_rate_limited", "the provider rate limited the request", status=429
+                )
+                yield ""
+
+            return limited()
         return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
 
 
@@ -175,7 +196,13 @@ class ScriptedModel:
         raise AssertionError(f"unexpected schema {schema}")
 
 
-def make(plan: str = "max", *, model: ScriptedModel | None = None, **llm):
+def make(
+    plan: str = "max",
+    *,
+    model: ScriptedModel | None = None,
+    engine: PromptAwareEngine | None = None,
+    **llm,
+):
     control = FakeControlStore()
     account = control.accounts[VIEWER].account
     asyncio.run(control.update_user(account.id, plan=plan))
@@ -185,7 +212,7 @@ def make(plan: str = "max", *, model: ScriptedModel | None = None, **llm):
         llm_config=LlmSettings(**{"answer_delta_flush_ms": 0, "coach_daily_runs": 0, **llm}),
         transcriber=FakeTranscriber(),
         persistence=FakePersistence(control=control),
-        answer_engine=PromptAwareEngine(),
+        answer_engine=engine or PromptAwareEngine(),
         quick_answer_engine=FakeAnswerEngine([f"{VERDICT_MORE}\nSure."]),
     )
     scripted = model or ScriptedModel()
@@ -391,6 +418,30 @@ def test_an_interrupted_run_resumes_without_redoing_finished_work():
         wait_for(client, headers, run_id, at("review"))
         assert model.calls.count("HumanGrade") == graded
         assert model.calls.count("Exchanges") == 1
+
+
+@pytest.mark.parametrize("fails", [1, 99])
+def test_a_replay_the_provider_failed_is_retried_and_never_graded(monkeypatch, fails):
+    monkeypatch.setattr("coach.runner.REPLAY_RETRY_WAITS", (0.0,))
+    engine = FlakyEngine(fails)
+    client, control, prompt_set, model = make(engine=engine)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "approve"))
+        ledger = run["state"]["exchanges"][1]  # "How did you scale the ledger?"
+        if fails == 1:
+            # Retried once and answered: stored and graded like the others.
+            assert engine.fails == 0
+            assert ledger["replays"]["baseline"][0]["primary"]
+            assert "session" in ledger
+        else:
+            # Never answered: left for a resume, not graded as a missed question.
+            assert not ledger.get("replays", {}).get("baseline")
+            assert "session" not in ledger
+            others = [e for e in run["state"]["exchanges"] if e is not ledger]
+            assert all("session" in e for e in others)
+        client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
 
 
 def test_cancel_stops_a_run():
