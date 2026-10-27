@@ -1,0 +1,183 @@
+"""One replayed ask: what a live session would have answered at this point of the interview.
+
+The coach does not re-implement answering. It builds a real :class:`session.Session` -- no
+socket, no audio -- and presses the ask key on it, so a replay goes through the same prompt
+assembly, the same pre-answer and answer stages, the same verdict short-circuit, fallback,
+models and key rotation as a candidate's ask in a live interview. That is the point of the
+feature: a prompt set graded here is graded on the pipeline it will actually run on.
+
+What comes back is read off the ask's own record (``Session`` hands every finished ask to its
+recorder): the pre-answer's text and verdict, the answer's text, which models answered and how
+fast. The text is also streamed out as it arrives, for the live view.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+from answers import recent_transcript
+from config import Settings
+from meeting_protocol import SOURCE_MIC
+from runtime import LlmRuntimeHolder
+from session import PromptContracts, Session
+from store.persistence import NullRecorder
+from store.records import AskRecord
+
+#: Called with ``(stage, text)`` for each piece of an answer as it streams: ``"quick"`` for the
+#: pre-answer, ``"primary"`` for the answer proper.
+OnDelta = Callable[[str, str], Awaitable[None] | None]
+
+
+class _NoTranscriber:
+    """A session needs a transcriber to exist; a replay never sends it audio."""
+
+    description = "none (coach replay)"
+
+    async def transcribe(self, audio, *, language=None, prompt=None):  # pragma: no cover
+        raise RuntimeError("a coach replay has no audio to transcribe")
+
+
+class _CaptureRecorder(NullRecorder):
+    """Resolves the transcript the way a session without a store does -- the one the ask
+    carried -- and keeps the finished ask instead of writing it anywhere."""
+
+    #: The session only builds an ask record, and keeps each stage's text, for an enabled one.
+    enabled = True
+
+    def __init__(self) -> None:
+        self.record: AskRecord | None = None
+
+    def record_ask(self, record: AskRecord) -> None:
+        self.record = record
+
+
+@dataclass(slots=True)
+class Replay:
+    """What the session said, and how."""
+
+    quick: str = ""
+    primary: str = ""
+    #: The pre-answer's verdict: True for COMPLETE (the bridge was the whole answer), False for
+    #: MORE, None when it gave none.
+    verdict: bool | None = None
+    #: The answer proper was dropped because the pre-answer said it was enough.
+    quick_only: bool = False
+    end_reason: str = ""
+    quick_model: str | None = None
+    primary_model: str | None = None
+    #: Milliseconds from the ask to the first visible text, and to the end.
+    first_text_ms: int | None = None
+    total_ms: int = 0
+    error: str | None = None
+    #: The transcript the ask was sent, after the session's own trimming.
+    context_chars: int = 0
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def spoken(self) -> str:
+        """What the candidate would have said: the bridge, then the answer if there was one."""
+        if self.quick_only or not self.primary.strip():
+            return self.quick.strip()
+        return f"{self.quick.strip()}\n\n{self.primary.strip()}".strip()
+
+    def to_json(self) -> dict:
+        return {
+            "quick": self.quick,
+            "primary": self.primary,
+            "verdict": self.verdict,
+            "quick_only": self.quick_only,
+            "end_reason": self.end_reason,
+            "quick_model": self.quick_model,
+            "primary_model": self.primary_model,
+            "first_text_ms": self.first_text_ms,
+            "total_ms": self.total_ms,
+            "error": self.error,
+        }
+
+
+async def replay_ask(
+    llm: LlmRuntimeHolder,
+    settings: Settings,
+    *,
+    contracts: PromptContracts,
+    profile: str,
+    transcript: str,
+    on_delta: OnDelta | None = None,
+) -> Replay:
+    """Ask once, at the end of ``transcript``, under ``contracts``, and wait for the answer."""
+    recorder = _CaptureRecorder()
+    session = Session(
+        session_id=f"coach-{uuid.uuid4()}",
+        settings=settings,
+        transcriber=_NoTranscriber(),  # type: ignore[arg-type]
+        sources=[SOURCE_MIC],
+        llm=llm,
+        recorder=recorder,
+        contracts=contracts,
+    )
+    run = llm.current()
+    # A live ask is sent the last `ask_context_chars` of the conversation, whole turns at a
+    # time; the session trims again, but the client-transcript size gate comes first.
+    context = recent_transcript(transcript, max_chars=run.settings.ask_context_chars)
+    result = Replay(context_chars=len(context))
+    started = time.monotonic()
+    ask_id = f"coach-{uuid.uuid4().hex[:8]}"
+
+    async def pump() -> None:
+        # The queue is bounded: a session blocks when nobody reads it.
+        while True:
+            frame = await session.out.get()
+            if frame.get("type") == "answer_delta" and frame.get("ask_id") == ask_id:
+                if result.first_text_ms is None:
+                    result.first_text_ms = int((time.monotonic() - started) * 1000)
+                if on_delta is not None:
+                    maybe = on_delta(frame.get("stage", "primary"), frame.get("text", ""))
+                    if maybe is not None:
+                        await maybe
+            elif frame.get("type") == "answer_end" and frame.get("ask_id") == ask_id:
+                result.end_reason = frame.get("reason", "")
+                result.quick_only = bool(frame.get("quick_only"))
+                if frame.get("message"):
+                    result.error = frame["message"]
+            elif frame.get("type") == "error" and frame.get("ask_id") == ask_id:
+                result.error = frame.get("message") or frame.get("code")
+
+    reader = asyncio.create_task(pump(), name=f"coach-replay-{ask_id}")
+    try:
+        session.on_ask(
+            {"type": "ask", "ask_id": ask_id, "system_prompt": profile, "transcript": context}
+        )
+        if session._ask is not None:
+            await session._ask
+        # Let the reader take what the ask left on the queue.
+        while not session.out.empty():
+            await asyncio.sleep(0)
+    finally:
+        reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader
+        await session.close(drain_timeout=0.5)
+    result.total_ms = int((time.monotonic() - started) * 1000)
+
+    record = recorder.record
+    if record is not None:
+        result.end_reason = result.end_reason or record.end_reason
+        result.quick_only = record.quick_only
+        for stage in record.stages:
+            if stage.stage == "quick":
+                result.quick = stage.text
+                result.verdict = stage.verdict
+                result.quick_model = stage.model
+            elif stage.stage in ("primary", "fallback") and stage.shown:
+                result.primary = stage.text
+                result.primary_model = stage.model
+            if stage.error_code and result.error is None and stage.stage != "quick":
+                result.error = stage.error_message or stage.error_code
+    if not result.spoken and result.error is None:
+        result.error = f"no answer ({result.end_reason or 'unknown'})"
+    return result
