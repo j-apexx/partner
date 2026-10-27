@@ -23,7 +23,6 @@ import type {
   ApiErrorShape,
   ClientSettings,
   Health,
-  Plan,
   Profile,
   ProfileInput,
   SessionConfig,
@@ -97,13 +96,6 @@ const bridge = {
     signOut: () => invoke<void>('ms:auth:signOut'),
     /** Whoever this install is signed in as, from the stored (unexpired) token. */
     current: () => invoke<Account | null>('ms:auth:session'),
-    /** The signed-in account as the server has it now, plan included. */
-    refresh: () => invoke<Account>('ms:auth:refresh'),
-    /**
-     * Ask for a plan. It waits for an admin's approval; until then the account keeps its plan.
-     * Asking for the plan you are on withdraws the request.
-     */
-    requestPlan: (plan: Plan) => invoke<Account>('ms:auth:requestPlan', plan),
     /** Rename the signed-in account. */
     updateName: (name: string) => invoke<Account>('ms:auth:updateName', name),
     /**

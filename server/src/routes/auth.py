@@ -10,10 +10,6 @@ creates `role="user"` and nothing else -- an admin comes from `adduser.py` or fr
 -- and it is off when `MS_SIGNUP_ENABLED` says so, which `/healthz` reports so the client can
 hide the tab instead of discovering it by being refused.
 
-**Plans** are asked for here too (``POST /plan``) and granted in the users API: a user picks
-free, pro or max in the desktop client's settings, and the request waits for an admin the way a
-sign-up does. Until then the account stays on the plan it has.
-
 It also returns a token, exactly as a login does. Signing up and then being asked to sign in is
 two round trips for one intention, and the second one would be the first thing a new account
 could get wrong.
@@ -38,7 +34,7 @@ from auth import (
     login,
     new_token,
 )
-from routes.fields import Name, Password, Plan, hash_password_async, normalise_email
+from routes.fields import Name, Password, hash_password_async, normalise_email
 from store.control import UserRow
 
 logger = logging.getLogger(__name__)
@@ -74,15 +70,13 @@ class SignupBody(BaseModel):
 
 
 def account_json(account: Account | UserRow) -> dict:
-    """The account as its own user sees it. ``requested_plan`` is a plan waiting for an admin,
-    or null."""
+    """The account as its own user sees it."""
     return {
         "id": str(account.id),
         "email": account.email,
         "name": account.name,
         "role": account.role,
         "plan": account.plan,
-        "requested_plan": account.requested_plan,
     }
 
 
@@ -211,27 +205,6 @@ async def patch_me(body: MeBody, control: ControlDep, account: AccountDep) -> di
     user = await control.update_user(account.id, name=body.name)
     if user is None:
         raise error(404, "unknown_user", "this account no longer exists")
-    return account_json(user)
-
-
-class PlanBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    plan: Plan
-
-
-@router.post("/plan")
-async def post_plan(body: PlanBody, control: ControlDep, account: AccountDep) -> dict:
-    """Ask for a plan. It waits for an admin to approve it on the dashboard's Users page, and
-    the account stays on its current plan until then. Asking again replaces the request, and
-    asking for the plan you are on withdraws it."""
-    user = await control.request_plan(account.id, body.plan)
-    if user is None:
-        raise error(404, "unknown_user", "this account no longer exists")
-    if user.requested_plan is None:
-        logger.info("plan request withdrawn by %s", user.email)
-    else:
-        logger.info("plan request: %s asks for %s (on %s)", user.email, body.plan, user.plan)
     return account_json(user)
 
 

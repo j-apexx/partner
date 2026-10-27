@@ -76,8 +76,7 @@ class UpdateBody(BaseModel):
     #: Approve a sign-up that is waiting (``true``), or put an account back to waiting
     #: (``false``), which signs it out everywhere.
     approved: bool | None = None
-    #: Set the plan. It also settles any plan the user has asked for: approve a request by
-    #: sending the plan it asked for, reject it by sending the plan it has.
+    #: Set the plan. Only an admin can; it signs nobody out.
     plan: Plan | None = None
 
 
@@ -94,8 +93,6 @@ def user_json(user: UserRow) -> dict:
         "approved": user.approved_at is not None,
         "approved_at": user.approved_at,
         "plan": user.plan,
-        "requested_plan": user.requested_plan,
-        "plan_requested_at": user.plan_requested_at,
     }
 
 

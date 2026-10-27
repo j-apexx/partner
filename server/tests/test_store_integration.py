@@ -1227,31 +1227,16 @@ async def test_a_pending_account_is_approved_once_and_its_tokens_stop_when_withd
         await engine.dispose()
 
 
-async def test_a_plan_starts_free_and_a_request_waits_until_an_admin_settles_it():
+async def test_a_plan_starts_free_and_an_admin_changes_it():
     config = settings()
     engine, control = await _control(config)
     try:
         user = await _a_user(control)
-        assert user.plan == "free" and user.requested_plan is None
-
-        asked = await control.request_plan(user.id, "max")
-        assert asked is not None
-        assert asked.plan == "free" and asked.requested_plan == "max"
-        assert asked.plan_requested_at is not None
+        assert user.plan == "free"
+        changed = await control.update_user(user.id, plan="max")
+        assert changed is not None and changed.plan == "max"
         credentials = await control.credentials_for(user.email)
-        assert credentials is not None and credentials.account.requested_plan == "max"
-
-        # Asking for the plan you are on withdraws the request.
-        withdrawn = await control.request_plan(user.id, "free")
-        assert withdrawn is not None and withdrawn.requested_plan is None
-        assert withdrawn.plan_requested_at is None
-
-        await control.request_plan(user.id, "pro")
-        granted = await control.update_user(user.id, plan="pro")
-        assert granted is not None
-        assert granted.plan == "pro" and granted.requested_plan is None
-        assert granted.plan_requested_at is None
-        assert await control.request_plan(uuid.uuid4(), "pro") is None
+        assert credentials is not None and credentials.account.plan == "max"
     finally:
         await engine.dispose()
 

@@ -21,9 +21,7 @@ import {
  * Sign-ups from the desktop client wait here for approval: they cannot log in until an admin
  * presses Approve, and Reject deletes them. Accounts made with New user are approved already.
  *
- * Every account is on a plan -- free until somebody changes it. A user asks for another one
- * from the desktop client's settings, and the request waits here, in the Plan column, until an
- * admin approves it (the account moves to that plan) or rejects it (it stays where it is).
+ * Every account is on a plan -- free until an admin changes it in the Edit dialog.
  *
  * The page mirrors the server's refusals rather than pre-empting them. Your own row cannot be
  * deleted and the last admin cannot be demoted -- both are enforced in the database, inside the
@@ -41,8 +39,6 @@ export default function UsersPage() {
 
   const admins = (users.data ?? []).filter((user) => user.role === 'admin').length
   const pending = (users.data ?? []).filter((user) => !user.approved).length
-  const planRequests = (users.data ?? []).filter((user) => user.requested_plan !== null).length
-  const settlePlan = (user: User, plan: Plan) => approve.mutate({ id: user.id, body: { plan } })
 
   return (
     <div className="space-y-5">
@@ -61,12 +57,6 @@ export default function UsersPage() {
         <p className="rounded-md border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
           {pending === 1 ? '1 account is' : `${pending} accounts are`} waiting for approval. They
           cannot sign in until you approve them.
-        </p>
-      ) : null}
-      {planRequests > 0 ? (
-        <p className="rounded-md border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">
-          {planRequests === 1 ? '1 account has' : `${planRequests} accounts have`} asked for a
-          different plan. They stay on their current plan until you approve.
         </p>
       ) : null}
 
@@ -100,39 +90,7 @@ export default function UsersPage() {
                   </div>
                 </td>
                 <td className="td">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={user.plan === 'free' ? 'neutral' : 'info'}>{user.plan}</Badge>
-                    {user.requested_plan ? (
-                      <>
-                        <Badge
-                          tone="warn"
-                          title={
-                            user.plan_requested_at
-                              ? `asked ${new Date(user.plan_requested_at).toLocaleString()}`
-                              : undefined
-                          }
-                        >
-                          wants {user.requested_plan}
-                        </Badge>
-                        <button
-                          type="button"
-                          className="btn-link text-emerald-300 hover:text-emerald-200"
-                          disabled={approve.isPending}
-                          onClick={() => settlePlan(user, user.requested_plan as Plan)}
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-link text-red-300 hover:text-red-200"
-                          disabled={approve.isPending}
-                          onClick={() => settlePlan(user, user.plan)}
-                        >
-                          Reject
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
+                  <Badge tone={user.plan === 'free' ? 'neutral' : 'info'}>{user.plan}</Badge>
                 </td>
                 <td className="td text-zinc-400">
                   {user.last_login_at ? (
@@ -370,14 +328,7 @@ function EditDialog({
             <option value="waiting">waiting for approval</option>
           </select>
         </Field>
-        <Field
-          label="Plan"
-          hint={
-            user.requested_plan
-              ? `They asked for ${user.requested_plan}. Changing the plan settles that request.`
-              : undefined
-          }
-        >
+        <Field label="Plan">
           <select
             className="input"
             value={plan}

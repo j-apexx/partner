@@ -484,7 +484,6 @@ def _row_for(account: Account, *, created_at=None, updated_at=None) -> UserRow:
         updated_at=updated_at or moment,
         approved_at=moment if account.approved else None,
         plan=account.plan,
-        requested_plan=account.requested_plan,
     )
 
 
@@ -780,24 +779,9 @@ class FakeControlStore:
         elif approved is False:
             changes["approved_at"] = None
         if plan is not None:
-            changes.update(plan=plan, requested_plan=None, plan_requested_at=None)
+            changes["plan"] = plan
         self.users[user_id] = replace(user, **changes)
         self._sync_account(user_id, password_hash)
-        return self._with_tokens(self.users[user_id])
-
-    async def request_plan(self, user_id, plan, *, now=None):
-        user = self.users.get(user_id)
-        if user is None:
-            return None
-        now = now or datetime.now(UTC)
-        same = plan == user.plan
-        self.users[user_id] = replace(
-            user,
-            requested_plan=None if same else plan,
-            plan_requested_at=None if same else now,
-            updated_at=now,
-        )
-        self._sync_account(user_id)
         return self._with_tokens(self.users[user_id])
 
     def _sync_account(self, user_id, password_hash=None) -> None:
@@ -812,7 +796,6 @@ class FakeControlStore:
                 role=row.role,
                 approved=row.approved_at is not None,
                 plan=row.plan,
-                requested_plan=row.requested_plan,
             ),
             password_hash=password_hash or credentials.password_hash,
         )

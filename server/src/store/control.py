@@ -92,9 +92,8 @@ class Account:
     role: str
     #: An admin has approved the account. A pending one is refused at login.
     approved: bool = True
-    #: The account's plan (one of :data:`PLANS`), and the one it has asked for, if any.
+    #: The account's plan, one of :data:`PLANS`.
     plan: str = "free"
-    requested_plan: str | None = None
 
     @property
     def is_admin(self) -> bool:
@@ -151,10 +150,8 @@ class UserRow:
     active_tokens: int = 0
     #: When an admin approved the account; ``None`` while it waits (see ``User.approved_at``).
     approved_at: datetime | None = None
-    #: See ``User.plan`` and ``User.requested_plan``.
+    #: See ``User.plan``.
     plan: str = "free"
-    requested_plan: str | None = None
-    plan_requested_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,17 +434,8 @@ class ControlStore(Protocol):
         ``approved=True`` approves a pending account (an approved one keeps its first
         approval time); ``False`` puts it back to waiting.
 
-        ``plan`` sets the account's plan and settles any plan request it has: approving one is
-        setting the plan it asked for, rejecting one is setting the plan it already has.
-
         Raises :class:`LastAdmin` when demoting this account would leave none.
         """
-
-    async def request_plan(
-        self, user_id: uuid.UUID, plan: str, *, now: datetime | None = None
-    ) -> UserRow | None:
-        """Ask for ``plan``, replacing any earlier request. Asking for the plan the account
-        already has withdraws the request instead. ``None`` when there is no such account."""
 
     async def delete_user(self, user_id: uuid.UUID) -> bool:
         """Delete an account and its tokens. ``False`` when there was no such account.
@@ -629,9 +617,6 @@ class NullControlStore:
         plan=None,
         now=None,
     ):
-        self._fail()
-
-    async def request_plan(self, user_id, plan, *, now=None):
         self._fail()
 
     async def delete_user(self, user_id):

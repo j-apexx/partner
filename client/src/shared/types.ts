@@ -7,20 +7,12 @@
 import type { Hotkeys } from './hotkeys'
 import type { ChatMessage } from './protocol'
 
-/** The plans an account can be on, cheapest first. `server/src/routes/fields.py:Plan`. */
-export const PLANS = ['free', 'pro', 'max'] as const
-export type Plan = (typeof PLANS)[number]
-
 /** As `POST /v1/auth/login` and `/signup` return it. */
 export interface Account {
   id: string
   email: string
   name: string
   role: 'admin' | 'user'
-  /** Absent only from a session stored before plans existed; the Plan tab re-reads it. */
-  plan?: Plan
-  /** A plan asked for and waiting for an admin, or null when nothing is waiting. */
-  requested_plan?: Plan | null
 }
 
 /**
