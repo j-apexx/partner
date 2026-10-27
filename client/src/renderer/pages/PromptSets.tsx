@@ -52,20 +52,24 @@ export function PromptSetPicker({
         </Button>
       </div>
       <div className="mt-2.5 flex items-center gap-2">
-        <select
-          className={`${inputStyles} min-w-0 flex-1`}
-          aria-label="Prompt set"
-          value={selected ? selected.id : ''}
-          disabled={sets === null}
-          onChange={(event) => onSelect(event.target.value)}
-        >
-          <option value="">Server prompts</option>
-          {(sets ?? []).map((set) => (
-            <option key={set.id} value={set.id}>
-              {set.tag}
-            </option>
-          ))}
-        </select>
+        <div className="relative min-w-0 flex-1">
+          {/* The native arrow hugs the right edge whatever the padding, so draw our own. */}
+          <select
+            className={`${inputStyles} cursor-pointer appearance-none truncate pr-9 disabled:cursor-default`}
+            aria-label="Prompt set"
+            value={selected ? selected.id : ''}
+            disabled={sets === null}
+            onChange={(event) => onSelect(event.target.value)}
+          >
+            <option value="">Server prompts</option>
+            {(sets ?? []).map((set) => (
+              <option key={set.id} value={set.id}>
+                {set.tag}
+              </option>
+            ))}
+          </select>
+          <ChevronDownIcon />
+        </div>
         <Button
           size="md"
           variant="ghost"
@@ -281,6 +285,25 @@ function PlusIcon() {
   return (
     <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
       <path d="M8 3v10M3 8h10" />
+    </svg>
+  )
+}
+
+function ChevronDownIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="14"
+      height="14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500"
+    >
+      <path d="M4 6l4 4 4-4" />
     </svg>
   )
 }
