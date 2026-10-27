@@ -64,6 +64,30 @@ def test_reading_is_allowed_for_a_non_admin():
     assert response.status_code == 200
 
 
+def test_only_an_admin_is_shown_the_server_prompts():
+    """A user's answers are written under them, but their text is the server's own."""
+    prompts = {
+        "answer_brief",
+        "answer_output_contract",
+        "answer_quick_output_contract",
+        "screen_answer_output_contract",
+        "screen_prompt",
+    }
+    control = FakeControlStore(overrides={"answer_output_contract": "Answer in Latin."})
+    with make_client(control) as client:
+        user = client.get("/v1/config/llm", headers=headers_for(client, "viewer@example.com"))
+        admin = client.get("/v1/config/llm", headers=headers_for(client))
+    body = user.json()
+    for section in ("effective", "overrides", "sources", "fields"):
+        assert not prompts & set(body[section]), section
+    assert "Answer in Latin." not in user.text
+    assert QUICK_OUTPUT_CONTRACT not in user.text
+    # Everything else is still there, and an admin still sees the prompts.
+    assert "answer_provider" in body["effective"]
+    assert admin.json()["effective"]["answer_output_contract"] == "Answer in Latin."
+    assert prompts <= set(admin.json()["fields"])
+
+
 def test_the_config_api_needs_a_token():
     with make_client(FakeControlStore()) as client:
         assert client.get("/v1/config/llm").status_code == 401

@@ -395,6 +395,65 @@ def test_a_profile_without_a_token_is_ignored():
     assert persistence.opened["profile"] is None
 
 
+# ---------------------------------------------------------------- the prompt set it started with
+
+
+def _on_plan(control, account, plan: str) -> None:
+    asyncio.run(control.update_user(account.id, plan=plan))
+
+
+def _prompt_set_session(plan: str, *, whose: str = "mine", with_token: bool = True):
+    """Run one ask with a prompt set named in the hello; return what each engine was sent."""
+    persistence, token, account = signed_in()
+    control = persistence.control
+    _on_plan(control, account, plan)
+    owner = account if whose == "mine" else control.accounts["admin@example.com"].account
+    row = asyncio.run(
+        control.create_prompt_set(
+            owner.id,
+            tag="Terse",
+            answer_contract="ANSWER IN ONE LINE.",
+            quick_contract="BRIDGE IN THREE WORDS.",
+        )
+    )
+    primary = FakeAnswerEngine(["ok"])
+    quick = FakeAnswerEngine(["MORE\n", "hm"])
+    with make_client(
+        answer_engine=primary, quick_answer_engine=quick, persistence=persistence
+    ) as client:
+        with client.websocket_connect("/v1/stream") as ws:
+            extra = {"prompt_set_id": str(row.id)}
+            assert hello(ws, token=token if with_token else None, **extra)["type"] == "ready"
+            ask(ws)
+            drain_answer(ws)
+    return primary.calls[0][0], quick.calls[0][0]
+
+
+@pytest.mark.parametrize("plan", ["pro", "max"])
+def test_a_paid_plan_answers_under_its_own_prompt_set(plan):
+    from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+
+    answer, bridge = _prompt_set_session(plan)
+    assert answer.endswith("ANSWER IN ONE LINE.")
+    assert bridge.endswith("BRIDGE IN THREE WORDS.")
+    assert OUTPUT_CONTRACT not in answer
+    assert QUICK_OUTPUT_CONTRACT not in bridge
+
+
+@pytest.mark.parametrize(
+    ("plan", "whose", "with_token"),
+    [("free", "mine", True), ("pro", "theirs", True), ("pro", "mine", False)],
+    ids=["free-plan", "someone-elses-set", "no-token"],
+)
+def test_otherwise_the_server_prompts_are_used(plan, whose, with_token):
+    """Ignored rather than refused, like a profile: it must never cost a live interview."""
+    from contracts import OUTPUT_CONTRACT, QUICK_OUTPUT_CONTRACT
+
+    answer, bridge = _prompt_set_session(plan, whose=whose, with_token=with_token)
+    assert answer.endswith(OUTPUT_CONTRACT)
+    assert bridge.endswith(QUICK_OUTPUT_CONTRACT)
+
+
 def test_source_restart_resets_the_timeline():
     with make_client() as client, client.websocket_connect("/v1/stream") as ws:
         hello(ws)

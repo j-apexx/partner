@@ -54,6 +54,7 @@ const config: SessionConfig = {
   sessionId: 'session',
   systemPrompt: 'notes',
   profileId: null,
+  promptSetId: null,
   hotkeys: { ...DEFAULT_HOTKEYS },
   language: 'en',
   captureMic: true,
@@ -194,6 +195,18 @@ describe('a shared session, on the host', () => {
   it('asks to be shared only when signed in', () => {
     expect(host().socket.messages('hello')[0]).toHaveProperty('share', true)
     expect(host({}, null).socket.messages('hello')[0]).not.toHaveProperty('share')
+  })
+
+  it('names its prompt set in the hello only when signed in and one was picked', () => {
+    const hello = (promptSetId: string | null, token: string | null) => {
+      new StreamSession({ ...config, token, promptSetId }, events).start()
+      const socket = FakeSocket.last!
+      socket.open()
+      return socket.messages('hello')[0]
+    }
+    expect(hello('set-1', 'token')).toHaveProperty('prompt_set_id', 'set-1')
+    expect(hello(null, 'token')).not.toHaveProperty('prompt_set_id')
+    expect(hello('set-1', null)).not.toHaveProperty('prompt_set_id')
   })
 
   it('sends its display state once the server says it is shared, and on every change', () => {

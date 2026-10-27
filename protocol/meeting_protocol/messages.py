@@ -41,6 +41,11 @@ class Hello(TypedDict):
     #: a copy of. Ignored without a ``token``, and ignored -- not refused -- when the account
     #: has no such profile: it labels the record, it does not gate the interview.
     profile_id: NotRequired[str]
+    #: The id of one of that account's prompt sets (``/v1/prompt-sets``): the session's asks
+    #: are answered under its two prompts instead of the server's output contracts. Only on a
+    #: Pro or Max plan, and only with a ``token``; otherwise ignored, not refused, and the
+    #: server's contracts are used.
+    prompt_set_id: NotRequired[str]
     #: Let other signed-in clients join this session by its ``session_id`` (``/v1/join``):
     #: they see its captions and answers, and their asks and display actions are handed to
     #: this client to do (``GuestAction``). Only for a client that can do them, and only with

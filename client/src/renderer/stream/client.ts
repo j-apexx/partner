@@ -148,6 +148,8 @@ export class StreamSession {
           ...(this.config.token ? { token: this.config.token } : {}),
           // Only with a token: a profile is one account's, and means nothing anonymously.
           ...(this.config.token && this.config.profileId ? { profile_id: this.config.profileId } : {}),
+          // Likewise; and the server ignores it unless the account's plan has prompt sets.
+          ...(this.config.token && this.config.promptSetId ? { prompt_set_id: this.config.promptSetId } : {}),
           // Lets other signed-in clients join this session by its id, and have this window do
           // what they press. Only with a token: a guest is shown whose session it joined.
           ...(this.config.token ? { share: true } : {}),

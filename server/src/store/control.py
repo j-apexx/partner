@@ -59,6 +59,9 @@ STORE_UNAVAILABLE = "store_unavailable"
 #: The plans an account can be on, cheapest first. Every account starts on the first. The
 #: ``users`` table's CHECK constraints list the same three.
 PLANS: tuple[str, ...] = ("free", "pro", "max")
+#: The plans that may keep their own prompt sets (``/v1/prompt-sets``) and start a session
+#: with one. Every other plan is answered under the server's output contracts.
+PROMPT_SET_PLANS: frozenset[str] = frozenset({"pro", "max"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +101,11 @@ class Account:
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+    @property
+    def has_prompt_sets(self) -> bool:
+        """Whether this account's plan lets it keep and use its own prompt sets."""
+        return self.plan in PROMPT_SET_PLANS
 
     @property
     def display_name(self) -> str:
@@ -202,6 +210,18 @@ class ProfileRow:
     id: uuid.UUID
     title: str
     content: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSetRow:
+    """A user's own output contracts, under a tag name. See ``store.models.PromptSet``."""
+
+    id: uuid.UUID
+    tag: str
+    answer_contract: str
+    quick_contract: str
     created_at: datetime
     updated_at: datetime
 
@@ -481,6 +501,45 @@ class ControlStore(Protocol):
         Meetings started with it keep their copy (``meetings.profile_id`` is SET NULL).
         """
 
+    # ------------------------------------------------------------------ prompt sets
+    #
+    # Owner-filtered in SQL, exactly like profiles. Whether the owner's plan allows them is the
+    # route's question, not this layer's.
+
+    async def list_prompt_sets(self, owner_id: uuid.UUID) -> list[PromptSetRow]:
+        """The account's prompt sets, most recently edited first."""
+
+    async def get_prompt_set(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> PromptSetRow | None:
+        """One of the account's prompt sets, or ``None``."""
+
+    async def create_prompt_set(
+        self,
+        owner_id: uuid.UUID,
+        *,
+        tag: str,
+        answer_contract: str,
+        quick_contract: str,
+        now: datetime | None = None,
+    ) -> PromptSetRow:
+        """Save a new prompt set for the account."""
+
+    async def update_prompt_set(
+        self,
+        prompt_set_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID,
+        tag: str | None = None,
+        answer_contract: str | None = None,
+        quick_contract: str | None = None,
+        now: datetime | None = None,
+    ) -> PromptSetRow | None:
+        """Change what was named and nothing else. ``None`` when the account has no such set."""
+
+    async def delete_prompt_set(self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        """Delete a prompt set. ``False`` when the account has no such set."""
+
     # ------------------------------------------------------------------ the meeting record
 
     async def list_meetings(
@@ -650,6 +709,30 @@ class NullControlStore:
         self._fail()
 
     async def delete_profile(self, profile_id, *, owner_id):
+        self._fail()
+
+    async def list_prompt_sets(self, owner_id):
+        self._fail()
+
+    async def get_prompt_set(self, prompt_set_id, *, owner_id):
+        self._fail()
+
+    async def create_prompt_set(self, owner_id, *, tag, answer_contract, quick_contract, now=None):
+        self._fail()
+
+    async def update_prompt_set(
+        self,
+        prompt_set_id,
+        *,
+        owner_id,
+        tag=None,
+        answer_contract=None,
+        quick_contract=None,
+        now=None,
+    ):
+        self._fail()
+
+    async def delete_prompt_set(self, prompt_set_id, *, owner_id):
         self._fail()
 
 

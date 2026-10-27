@@ -78,6 +78,8 @@ export interface Hello {
   token?: string
   /** One of that account's profiles; the meeting records a copy of it. */
   profile_id?: string
+  /** One of that account's prompt sets: answers use its prompts. Pro and Max only. */
+  prompt_set_id?: string
   /** Let other signed-in clients join this session by its id. Needs a token. */
   share?: boolean
 }

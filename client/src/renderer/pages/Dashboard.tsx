@@ -7,6 +7,11 @@
  * screen used to have -- the same prompt, but saved on the server, several of them, and recorded
  * against each session so you can see later which one it was run with.
  *
+ * On the Pro and Max plans the right column also has a prompt set picker above the profiles:
+ * your own answer prompts, under tag names, or the server's (see `PromptSets.tsx`). On Free it
+ * is not shown, and sessions are answered under the server's prompts. The account is read again
+ * when this screen opens, so a plan an administrator just changed takes effect here.
+ *
  * Clicking a session opens it in place of the list (`SessionView`), with its profile and its
  * transcript as two tabs. The right column stays put, so you can start the next session from
  * there without going back.
@@ -18,10 +23,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { looksLikeSessionId } from '@shared/share'
-import type { Account, ClientSettings, Profile, SessionRow } from '@shared/types'
+import { hasPromptSets, type Account, type ClientSettings, type Profile, type PromptSet, type SessionRow } from '@shared/types'
 
 import { Banner, Button, Card, Field, RowDelete, Spinner, TitleBar, inputStyles, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
+import { PromptSetEditor, PromptSetPicker } from './PromptSets'
 import { Settings, type SettingsTab } from './Settings'
 import { SessionView, formatDate } from './SessionView'
 
@@ -40,6 +46,12 @@ const UNREACHABLE_RETRY_MS = 3000
 
 /** What the profile editor is open on: a profile, a new one, or nothing. */
 type Editing = { profile: Profile | null } | null
+
+/** What the prompt set editor is open on, with the text a new one starts from. */
+type EditingSet = {
+  set: PromptSet | null
+  starter: Pick<PromptSet, 'answer_contract' | 'quick_contract'>
+} | null
 
 export function Dashboard({
   user,
@@ -67,10 +79,52 @@ export function Dashboard({
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile')
   // The dialog that asks for a session ID to join.
   const [joinOpen, setJoinOpen] = useState(false)
+  // Prompt sets, on Pro and Max only. `null` while loading, and on Free.
+  const paid = hasPromptSets(user)
+  const [promptSets, setPromptSets] = useState<PromptSet[] | null>(null)
+  const [promptSetError, setPromptSetError] = useState<string | null>(null)
+  const [selectedSetId, setSelectedSetId] = useState('')
+  const [editingSet, setEditingSet] = useState<EditingSet>(null)
 
   useEffect(() => {
     void window.ms.settings.get().then(setSettings)
-  }, [])
+    // The plan as it is now. A failure leaves the stored account, which is fine to start with.
+    void window.ms.auth.refresh().then(onUser, () => undefined)
+  }, []) // Once, when the screen opens.
+
+  useEffect(() => {
+    if (!paid) {
+      setPromptSets(null)
+      setSelectedSetId('')
+      return
+    }
+    let stopped = false
+    window.ms.promptSets.list().then(
+      (rows) => {
+        if (stopped) return
+        setPromptSets(rows)
+        setPromptSetError(null)
+      },
+      (cause) => {
+        if (stopped) return
+        setPromptSets([])
+        setPromptSetError(messageOf(cause) || 'The server could not be reached.')
+      },
+    )
+    return () => {
+      stopped = true
+    }
+  }, [paid])
+
+  // Keep a valid selection: the set used last time if it still exists, else the server's.
+  useEffect(() => {
+    if (!promptSets || !settings) return
+    setSelectedSetId((current) => {
+      if (promptSets.some((set) => set.id === current)) return current
+      if (promptSets.some((set) => set.id === settings.promptSetId)) return settings.promptSetId
+      return ''
+    })
+  }, [promptSets, settings])
 
   // Both loaders return false only when the server could not be reached at all, which is the
   // one failure worth trying again by themselves (see the effect below).
@@ -189,7 +243,11 @@ export function Dashboard({
     setStarting(true)
     setError(null)
     try {
-      await window.ms.session.start({ profileId: selected.id, systemPrompt: selected.content })
+      await window.ms.session.start({
+        profileId: selected.id,
+        systemPrompt: selected.content,
+        promptSetId: paid && selectedSetId ? selectedSetId : null,
+      })
       // No navigation here: the main process opens the overlay and closes this window.
     } catch (cause) {
       setError(messageOf(cause))
@@ -229,6 +287,28 @@ export function Dashboard({
   const deleted = (id: string) => {
     setProfiles((previous) => previous?.filter((row) => row.id !== id) ?? null)
     setEditing(null)
+  }
+
+  const newPromptSet = async () => {
+    try {
+      const starter = await window.ms.promptSets.defaults()
+      setPromptSetError(null)
+      setEditingSet({ set: null, starter })
+    } catch (cause) {
+      setPromptSetError(messageOf(cause) || 'The server could not be reached.')
+    }
+  }
+
+  const savedSet = (set: PromptSet) => {
+    setPromptSets((previous) => [set, ...(previous ?? []).filter((row) => row.id !== set.id)])
+    setSelectedSetId(set.id)
+    setEditingSet(null)
+  }
+
+  const deletedSet = (id: string) => {
+    setPromptSets((previous) => previous?.filter((row) => row.id !== id) ?? null)
+    setSelectedSetId((current) => (current === id ? '' : current))
+    setEditingSet(null)
   }
 
   const signOut = async () => {
@@ -315,6 +395,18 @@ export function Dashboard({
           </section>
 
           <section className="col-span-2 flex min-h-0 flex-col gap-4">
+            {paid ? (
+              <PromptSetPicker
+                sets={promptSets}
+                error={promptSetError}
+                selectedId={selectedSetId}
+                onSelect={setSelectedSetId}
+                onNew={() => void newPromptSet()}
+                onEdit={(set) =>
+                  setEditingSet({ set, starter: { answer_contract: '', quick_contract: '' } })
+                }
+              />
+            ) : null}
             <ProfileList
               profiles={profiles}
               error={profileError}
@@ -358,6 +450,16 @@ export function Dashboard({
           onSaved={saved}
           onDeleted={deleted}
           onClose={() => setEditing(null)}
+        />
+      ) : null}
+
+      {editingSet ? (
+        <PromptSetEditor
+          set={editingSet.set}
+          starter={editingSet.starter}
+          onSaved={savedSet}
+          onDeleted={deletedSet}
+          onClose={() => setEditingSet(null)}
         />
       ) : null}
 

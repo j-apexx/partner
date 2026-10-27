@@ -1,6 +1,9 @@
 """The admin API for the answer configuration.
 
-Reading is for any account, writing for an admin. Every write is: validate, commit to Postgres
+Reading is for any account, writing for an admin -- except the prompts (the brief and the
+output contracts, the settings that are prose), which only an admin is shown: a user's answers
+are written under them, but their text is the server's own. A Pro or Max user writes their own
+instead; see ``routes/prompt_sets.py``. Every write is: validate, commit to Postgres
 in one statement, apply what came *back* from that statement, answer with the resulting state.
 Database first, because the row is the source of truth and a restart has to reproduce whatever
 the operator was just shown; the row that came back rather than the request, because two admins
@@ -67,8 +70,9 @@ async def get_llm_config(
     control: ControlDep,
     account: AccountDep,
 ) -> dict:
-    """The configuration in force, where each value came from, and the keys' health."""
-    return await snapshot(request, control, endings=account.is_admin)
+    """The configuration in force, where each value came from, and the keys' health. The
+    prompts are left out for anyone but an admin."""
+    return await snapshot(request, control, endings=account.is_admin, prompts=account.is_admin)
 
 
 @router.patch("/llm")
@@ -352,12 +356,15 @@ async def snapshot(
     stored: StoredLlmConfig | None = None,
     *,
     endings: bool = False,
+    prompts: bool = True,
 ) -> dict:
     """The one response shape every route here returns.
 
     One shape rather than several, so a caller does not have to learn what each verb gives
     back, and so a write always answers with the state it produced. ``endings`` adds each
     key's last few characters, and is for an admin only: any account may read this.
+    ``prompts=False`` leaves out every prose setting -- value, override, source and default --
+    for the same reason.
     """
     if stored is None:
         stored = await control.load_llm_config()
@@ -367,17 +374,24 @@ async def snapshot(
     overrides = dict(run.overrides)
     effective = {name: getattr(run.settings, name) for name in LLM_OVERRIDABLE}
     _, dropped = validate_stored(stored.merged()) if stored else ({}, [])
+    fields = FIELD_DESCRIPTORS
+    setting_sources = sources(overrides)
+    if not prompts:
+        effective = _without_prompts(effective)
+        overrides = _without_prompts(overrides)
+        setting_sources = _without_prompts(setting_sources)
+        fields = _without_prompts(fields)
     return {
         "effective": redact(effective),
         "overrides": redact(overrides),
-        "sources": sources(overrides),
+        "sources": setting_sources,
         # The type, accepted values and default of each setting, generated from `LlmSettings`.
         # Constant for the life of the process, and returned on every response rather than from
         # a route of its own: it is what makes the response renderable without a second request.
         # It carries the *defaults*, which since the output contracts moved in here means a few
         # kilobytes of prose -- still small against a payload that already holds every value
         # twice over, and it is what the Reset button and the "default:" line are rendered from.
-        "fields": FIELD_DESCRIPTORS,
+        "fields": fields,
         "keys": _keys(run, overrides, endings=endings),
         "engines": {
             "answers": run.answer_engine.description if run.answer_engine else None,
@@ -396,6 +410,14 @@ async def snapshot(
         "updated_by": stored.updated_by if stored else None,
         "warnings": _warnings(run, overrides, dropped),
     }
+
+
+#: The settings that are prompts rather than values: the brief and the output contracts.
+PROMPT_FIELDS = frozenset(name for name, field in FIELD_DESCRIPTORS.items() if field["multiline"])
+
+
+def _without_prompts(values: dict) -> dict:
+    return {name: value for name, value in values.items() if name not in PROMPT_FIELDS}
 
 
 def _keys(run: LlmRuntime, overrides: dict, *, endings: bool) -> dict[str, list[dict]]:

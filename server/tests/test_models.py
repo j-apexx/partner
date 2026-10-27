@@ -25,6 +25,7 @@ EXPECTED_TABLES = {
     "llm_config",
     "meetings",
     "profiles",
+    "prompt_sets",
     "transcript_turns",
     "users",
 }

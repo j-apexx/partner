@@ -109,7 +109,12 @@ until the app quits, and the next launch asks again, unless you tick **Remember 
 lists your past sessions (open one to see the profile it was started with and its transcript),
 holds your **profiles** — saved prompts saying who you are and what role you are going for, which
 is a constant you edit in `config.py` on the CLI — and has one button: start a session with the
-selected profile. The gear in the title bar opens **Settings**: a Profile tab to change your
+selected profile. On the **Pro and Max plans** it also has a **prompt set** picker above the
+profiles: your own versions of the server's two answer prompts (full answer and quick answer),
+several of them under tag names, created from the server's and edited there. The session is
+answered under the set you pick, or the server's prompts if you pick "Server prompts". On the
+**Free plan** there is no picker, the server's prompts are always used, and their text is not
+shown to you. The gear in the title bar opens **Settings**: a Profile tab to change your
 name and password, and a Hotkeys tab to change every session hotkey (your name in the title bar
 opens the Profile tab directly). Pressing Start closes
 every other window and leaves the **session overlay**: a small frameless panel, always on top,
@@ -368,6 +373,7 @@ What it sends, each time you press the key — two requests, in parallel:
   the full answer, `answer_quick_output_contract` for the pre-answer. Same formatting rules,
   opposite instructions about length. Both are settings you can edit on the settings page; the
   defaults, and the reasoning behind every line of them, are in `server/src/contracts.py`.
+  (A Pro or Max account in the desktop client can replace both with a prompt set of its own.)
 - The transcript so far, speaker-labelled, oldest turns dropped past `ASK_CONTEXT_CHARS`. The
   full answer gets all of it; the pre-answer gets only the last `answer_quick_context_chars`
   of it, since it is answering the last turn and every extra character costs it time.

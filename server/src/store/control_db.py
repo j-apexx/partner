@@ -36,6 +36,7 @@ from store.control import (
     MeetingDetail,
     MeetingRow,
     ProfileRow,
+    PromptSetRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -49,6 +50,7 @@ from store.models import (
     LlmConfig,
     Meeting,
     Profile,
+    PromptSet,
     TranscriptTurn,
     User,
 )
@@ -394,6 +396,88 @@ class PostgresControlStore:
             )
             return bool(result.rowcount)
 
+    # ------------------------------------------------------------------ prompt sets
+
+    async def list_prompt_sets(self, owner_id: uuid.UUID) -> list[PromptSetRow]:
+        async with self._session() as session:
+            rows = (
+                await session.scalars(
+                    select(PromptSet)
+                    .where(PromptSet.user_id == owner_id)
+                    .order_by(PromptSet.updated_at.desc(), PromptSet.id)
+                )
+            ).all()
+        return [_prompt_set_row(row) for row in rows]
+
+    async def get_prompt_set(
+        self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID
+    ) -> PromptSetRow | None:
+        async with self._session() as session:
+            row = await session.scalar(
+                select(PromptSet).where(
+                    PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id
+                )
+            )
+        return None if row is None else _prompt_set_row(row)
+
+    async def create_prompt_set(
+        self,
+        owner_id: uuid.UUID,
+        *,
+        tag: str,
+        answer_contract: str,
+        quick_contract: str,
+        now: datetime | None = None,
+    ) -> PromptSetRow:
+        now = now or datetime.now(UTC)
+        row = PromptSet(
+            user_id=owner_id,
+            tag=tag,
+            answer_contract=answer_contract,
+            quick_contract=quick_contract,
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._session() as session, session.begin():
+            session.add(row)
+            await session.flush()
+            return _prompt_set_row(row)
+
+    async def update_prompt_set(
+        self,
+        prompt_set_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID,
+        tag: str | None = None,
+        answer_contract: str | None = None,
+        quick_contract: str | None = None,
+        now: datetime | None = None,
+    ) -> PromptSetRow | None:
+        values: dict[str, Any] = {"updated_at": now or datetime.now(UTC)}
+        if tag is not None:
+            values["tag"] = tag
+        if answer_contract is not None:
+            values["answer_contract"] = answer_contract
+        if quick_contract is not None:
+            values["quick_contract"] = quick_contract
+        async with self._session() as session, session.begin():
+            row = await session.scalar(
+                update(PromptSet)
+                .where(PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id)
+                .values(**values)
+                .returning(PromptSet)
+            )
+            return None if row is None else _prompt_set_row(row)
+
+    async def delete_prompt_set(self, prompt_set_id: uuid.UUID, *, owner_id: uuid.UUID) -> bool:
+        async with self._session() as session, session.begin():
+            result = await session.execute(
+                delete(PromptSet).where(
+                    PromptSet.id == prompt_set_id, PromptSet.user_id == owner_id
+                )
+            )
+            return bool(result.rowcount)
+
     # ------------------------------------------------------------------ the meeting record
 
     async def list_meetings(
@@ -644,6 +728,17 @@ def _profile_row(profile: Profile) -> ProfileRow:
         content=profile.content,
         created_at=profile.created_at,
         updated_at=profile.updated_at,
+    )
+
+
+def _prompt_set_row(row: PromptSet) -> PromptSetRow:
+    return PromptSetRow(
+        id=row.id,
+        tag=row.tag,
+        answer_contract=row.answer_contract,
+        quick_contract=row.quick_contract,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
     )
 
 

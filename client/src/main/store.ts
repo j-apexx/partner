@@ -63,6 +63,7 @@ interface LegacyShortcuts {
 
 export const DEFAULT_SETTINGS: ClientSettings = {
   profileId: '',
+  promptSetId: '',
   // Registered globally while a session runs; see `shared/hotkeys.ts` for the defaults.
   hotkeys: { ...DEFAULT_HOTKEYS },
   captureMic: true,

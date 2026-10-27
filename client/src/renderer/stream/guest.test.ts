@@ -48,6 +48,7 @@ const config: SessionConfig = {
   sessionId: 'session',
   systemPrompt: '',
   profileId: null,
+  promptSetId: null,
   hotkeys: { ...DEFAULT_HOTKEYS },
   language: 'en',
   captureMic: false,

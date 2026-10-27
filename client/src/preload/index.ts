@@ -25,6 +25,8 @@ import type {
   Health,
   Profile,
   ProfileInput,
+  PromptSet,
+  PromptSetInput,
   SessionConfig,
   SessionDetail,
   SessionsPage,
@@ -96,6 +98,8 @@ const bridge = {
     signOut: () => invoke<void>('ms:auth:signOut'),
     /** Whoever this install is signed in as, from the stored (unexpired) token. */
     current: () => invoke<Account | null>('ms:auth:session'),
+    /** The signed-in account as the server has it now, its plan included. */
+    refresh: () => invoke<Account>('ms:auth:refresh'),
     /** Rename the signed-in account. */
     updateName: (name: string) => invoke<Account>('ms:auth:updateName', name),
     /**
@@ -132,6 +136,18 @@ const bridge = {
     remove: (id: string) => invoke<void>('ms:profiles:delete', id),
     /** The text a first profile starts from. */
     starter: () => invoke<string>('ms:profiles:starter'),
+  },
+
+  /** Your own answer prompts, under tag names. Pro and Max plans only (`plan_required` else). */
+  promptSets: {
+    list: () => invoke<PromptSet[]>('ms:promptSets:list'),
+    /** The server's two prompts as they are now: what a new set starts from. */
+    defaults: () =>
+      invoke<Pick<PromptSet, 'answer_contract' | 'quick_contract'>>('ms:promptSets:defaults'),
+    create: (input: PromptSetInput) => invoke<PromptSet>('ms:promptSets:create', input),
+    update: (id: string, input: Partial<PromptSetInput>) =>
+      invoke<PromptSet>('ms:promptSets:update', id, input),
+    remove: (id: string) => invoke<void>('ms:promptSets:delete', id),
   },
 
   session: {

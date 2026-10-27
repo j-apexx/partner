@@ -1763,6 +1763,44 @@ async def test_profiles_are_scoped_to_their_owner():
         await engine.dispose()
 
 
+async def test_prompt_sets_are_scoped_to_their_owner_and_go_with_the_account():
+    config = settings()
+    engine, control = await _control(config)
+    try:
+        mine, theirs = await _an_admin(engine), await _an_admin(engine)
+        first = await control.create_prompt_set(
+            mine, tag="Terse", answer_contract="One line.", quick_contract="Three words."
+        )
+        second = await control.create_prompt_set(
+            mine, tag="Long", answer_contract="Go deep.", quick_contract="One sentence."
+        )
+        await control.create_prompt_set(
+            theirs, tag="Theirs", answer_contract="private", quick_contract="private"
+        )
+
+        await control.update_prompt_set(first.id, owner_id=mine, quick_contract="Two words.")
+        rows = await control.list_prompt_sets(mine)
+        assert [row.tag for row in rows] == ["Terse", "Long"]
+        assert (rows[0].answer_contract, rows[0].quick_contract) == ("One line.", "Two words.")
+
+        assert await control.get_prompt_set(first.id, owner_id=theirs) is None
+        assert await control.update_prompt_set(first.id, owner_id=theirs, tag="x") is None
+        assert await control.delete_prompt_set(first.id, owner_id=theirs) is False
+
+        assert await control.delete_prompt_set(second.id, owner_id=mine) is True
+        assert [row.id for row in await control.list_prompt_sets(mine)] == [first.id]
+
+        # CASCADE: deleting the account deletes its sets.
+        assert await control.delete_user(theirs) is True
+        async with async_sessionmaker(engine)() as session:
+            left = await session.scalar(
+                sql("SELECT count(*) FROM prompt_sets WHERE user_id = :id"), {"id": theirs}
+            )
+        assert left == 0
+    finally:
+        await engine.dispose()
+
+
 async def test_a_meeting_keeps_its_profile_copy_through_edits_deletes_and_reconnects():
     config = settings()
     engine, control = await _control(config)

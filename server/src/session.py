@@ -236,11 +236,19 @@ class _AnswerRoute:
     #: `screen_answer_output_contract` rather than `answer_output_contract`.
     from_screen: bool = False
 
-    def contract(self, settings: LlmSettings) -> str:
-        """The output contract this ask's answer proper is written under."""
-        if self.from_screen:
-            return settings.screen_answer_output_contract
-        return settings.answer_output_contract
+
+@dataclass(frozen=True, slots=True)
+class PromptContracts:
+    """A user's own output contracts for one session, in place of the server's.
+
+    From the prompt set a Pro or Max account started the session with (``routes/stream.py``).
+    ``answer`` replaces ``answer_output_contract`` and ``quick`` replaces
+    ``answer_quick_output_contract``. A screen ask's answer proper keeps the server's
+    ``screen_answer_output_contract``: a set has no screen prompt of its own.
+    """
+
+    answer: str
+    quick: str
 
 
 def _answer_route(run: LlmRuntime, *, from_screen: bool) -> _AnswerRoute:
@@ -463,8 +471,12 @@ class Session:
         #: a directly-constructed `Session` and an injected fake engine both want.
         llm: LlmRuntimeHolder | None = None,
         recorder: SessionRecorder | None = None,
+        #: The user's own output contracts, or `None` for the server's. Fixed for the life of
+        #: the connection; the server's own are read per ask, as before.
+        contracts: PromptContracts | None = None,
     ) -> None:
         self.session_id = session_id
+        self._contracts = contracts
         #: Everything *except* the answer settings: the segmenter, the filters, echo, the
         #: language. Fixed for the life of the connection, because changing any of it under a
         #: live session would mean rebuilding the audio pipeline mid-utterance.
@@ -1719,7 +1731,7 @@ class Session:
                     stage="quick",
                     system_prompt=compose_system_prompt(
                         system_prompt,
-                        run.settings.answer_quick_output_contract,
+                        self._quick_contract(run.settings),
                         brief=run.settings.answer_brief,
                     ),
                     started_at=quick.started_at or asked_at,
@@ -1743,11 +1755,7 @@ class Session:
         if primary.task is not None:
             answer_prompt = compose_system_prompt(
                 system_prompt,
-                (
-                    primary.route.contract(run.settings)
-                    if primary.route
-                    else run.settings.answer_output_contract
-                ),
+                self._answer_contract(run.settings, primary.route),
                 brief=run.settings.answer_brief,
             )
             by_fallback = primary.answered_by_fallback
@@ -2005,7 +2013,9 @@ class Session:
         # pre-answer composes its own, from the same role prompt and its own setting; see
         # _run_quick.
         prompt = compose_system_prompt(
-            system_prompt, primary.route.contract(run.settings), brief=run.settings.answer_brief
+            system_prompt,
+            self._answer_contract(run.settings, primary.route),
+            brief=run.settings.answer_brief,
         )
         recording = self._recorder.enabled
         primary.model = getattr(engine, "model", None) or engine.description
@@ -2443,6 +2453,22 @@ class Session:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
+    def _answer_contract(self, settings: LlmSettings, route: _AnswerRoute | None) -> str:
+        """The output contract an ask's answer proper is written under: the screen contract for
+        a screen ask, else the session's own if it was started with a prompt set, else the
+        server's."""
+        if route is not None and route.from_screen:
+            return settings.screen_answer_output_contract
+        if self._contracts is not None:
+            return self._contracts.answer
+        return settings.answer_output_contract
+
+    def _quick_contract(self, settings: LlmSettings) -> str:
+        """The pre-answer's output contract: the session's own, else the server's."""
+        if self._contracts is not None:
+            return self._contracts.quick
+        return settings.answer_quick_output_contract
+
     async def _run_quick(
         self,
         ask_id: str,
@@ -2526,7 +2552,7 @@ class Session:
 
         prompt = compose_system_prompt(
             system_prompt,
-            run.settings.answer_quick_output_contract,
+            self._quick_contract(run.settings),
             brief=run.settings.answer_brief,
         )
         # The bridge answers the last turn, so it is sent the tail rather than the interview:

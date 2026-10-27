@@ -22,6 +22,7 @@ from store.control import (
     MeetingDetail,
     MeetingRow,
     ProfileRow,
+    PromptSetRow,
     StageRow,
     StoredLlmConfig,
     TurnRow,
@@ -647,6 +648,8 @@ class FakeControlStore:
         self.turns: dict[uuid.UUID, list[TurnRow]] = {}
         #: Profiles, each with the account that owns it.
         self.profiles: dict[uuid.UUID, tuple[uuid.UUID, ProfileRow]] = {}
+        #: Prompt sets, each with the account that owns it.
+        self.prompt_sets: dict[uuid.UUID, tuple[uuid.UUID, PromptSetRow]] = {}
 
     def _touch(self, by) -> None:
         self.written = True
@@ -903,6 +906,59 @@ class FakeControlStore:
         if self._profile(profile_id, owner_id) is None:
             return False
         del self.profiles[profile_id]
+        return True
+
+    def _prompt_set(self, prompt_set_id, owner_id):
+        entry = self.prompt_sets.get(prompt_set_id)
+        return entry[1] if entry is not None and entry[0] == owner_id else None
+
+    async def list_prompt_sets(self, owner_id):
+        rows = [row for owner, row in self.prompt_sets.values() if owner == owner_id]
+        return sorted(rows, key=lambda row: row.updated_at, reverse=True)
+
+    async def get_prompt_set(self, prompt_set_id, *, owner_id):
+        return self._prompt_set(prompt_set_id, owner_id)
+
+    async def create_prompt_set(self, owner_id, *, tag, answer_contract, quick_contract, now=None):
+        now = now or datetime.now(UTC)
+        row = PromptSetRow(
+            id=uuid.uuid4(),
+            tag=tag,
+            answer_contract=answer_contract,
+            quick_contract=quick_contract,
+            created_at=now,
+            updated_at=now,
+        )
+        self.prompt_sets[row.id] = (owner_id, row)
+        return row
+
+    async def update_prompt_set(
+        self,
+        prompt_set_id,
+        *,
+        owner_id,
+        tag=None,
+        answer_contract=None,
+        quick_contract=None,
+        now=None,
+    ):
+        row = self._prompt_set(prompt_set_id, owner_id)
+        if row is None:
+            return None
+        changes = {"updated_at": now or datetime.now(UTC)}
+        if tag is not None:
+            changes["tag"] = tag
+        if answer_contract is not None:
+            changes["answer_contract"] = answer_contract
+        if quick_contract is not None:
+            changes["quick_contract"] = quick_contract
+        self.prompt_sets[prompt_set_id] = (owner_id, replace(row, **changes))
+        return self.prompt_sets[prompt_set_id][1]
+
+    async def delete_prompt_set(self, prompt_set_id, *, owner_id):
+        if self._prompt_set(prompt_set_id, owner_id) is None:
+            return False
+        del self.prompt_sets[prompt_set_id]
         return True
 
 

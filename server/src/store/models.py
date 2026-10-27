@@ -222,6 +222,51 @@ class Profile(Base):
     )
 
 
+PROMPT_SET_TAG_MAX = 80
+#: The same ceiling as a profile's content: the server's own contracts are under 8000.
+PROMPT_SET_CONTRACT_MAX = 20000
+
+
+class PromptSet(Base):
+    """A user's own pair of output contracts, named by a tag, for Pro and Max accounts.
+
+    A session started with one is answered under ``answer_contract`` and ``quick_contract`` in
+    place of the server's ``answer_output_contract`` and ``answer_quick_output_contract``. A
+    Free account always gets the server's. Per account and private to it, like a profile:
+    CASCADE on the user.
+    """
+
+    __tablename__ = "prompt_sets"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    tag: Mapped[str] = mapped_column(Text, nullable=False)
+    answer_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    quick_contract: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(f"char_length(tag) BETWEEN 1 AND {PROMPT_SET_TAG_MAX}", name="tag_len"),
+        CheckConstraint(
+            f"char_length(answer_contract) BETWEEN 1 AND {PROMPT_SET_CONTRACT_MAX}",
+            name="answer_contract_len",
+        ),
+        CheckConstraint(
+            f"char_length(quick_contract) BETWEEN 1 AND {PROMPT_SET_CONTRACT_MAX}",
+            name="quick_contract_len",
+        ),
+        Index("prompt_sets_user_id_updated_at_idx", "user_id", updated_at.desc()),
+    )
+
+
 class LlmConfig(Base):
     """The one row of answer configuration this server reads at startup, if it has a database.
 

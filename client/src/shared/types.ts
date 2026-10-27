@@ -7,13 +7,40 @@
 import type { Hotkeys } from './hotkeys'
 import type { ChatMessage } from './protocol'
 
-/** As `POST /v1/auth/login` and `/signup` return it. */
+/** An account's plan. Set by an administrator; see `server/src/routes/fields.py:Plan`. */
+export type Plan = 'free' | 'pro' | 'max'
+
+/** As `POST /v1/auth/login`, `/signup` and `/me` return it. */
 export interface Account {
   id: string
   email: string
   name: string
   role: 'admin' | 'user'
+  /** Absent only from a sign-in stored by an older build; the dashboard re-reads it. */
+  plan?: Plan
 }
+
+/** Whether a plan lets the account keep its own prompt sets: Pro and Max. */
+export function hasPromptSets(account: Account): boolean {
+  return account.plan === 'pro' || account.plan === 'max'
+}
+
+/**
+ * A Pro or Max user's own output prompts, under a tag name (`/v1/prompt-sets`). A session
+ * started with one is answered under these instead of the server's.
+ */
+export interface PromptSet {
+  id: string
+  tag: string
+  /** Replaces the server's prompt for the full answer. */
+  answer_contract: string
+  /** Replaces the server's prompt for the quick pre-answer. */
+  quick_contract: string
+  created_at: string
+  updated_at: string
+}
+
+export type PromptSetInput = Pick<PromptSet, 'tag' | 'answer_contract' | 'quick_contract'>
 
 /**
  * What signing up gave: signed in, or -- when the server wants an admin to approve new
@@ -100,6 +127,8 @@ export interface SessionsPage {
 export interface ClientSettings {
   /** The profile last started with, selected again on the next launch. Empty for none. */
   profileId: string
+  /** The prompt set last started with (Pro and Max). Empty for the server's prompts. */
+  promptSetId: string
   /**
    * The session's hotkeys, one Electron accelerator per action, registered globally while a
    * session runs. Empty means none. Set on the settings page; see `shared/hotkeys.ts`.
@@ -137,6 +166,8 @@ export interface SessionConfig {
   systemPrompt: string
   /** Named in the hello, so the server records which profile the meeting was started with. */
   profileId: string | null
+  /** Named in the hello: the server answers under this prompt set's prompts. Null for its own. */
+  promptSetId: string | null
   hotkeys: Hotkeys
   language: string
   captureMic: boolean
@@ -158,6 +189,8 @@ export interface StartSessionOptions {
   profileId: string
   /** The profile's content, as the user last saw it. */
   systemPrompt: string
+  /** One of the account's prompt sets (Pro and Max), or null for the server's prompts. */
+  promptSetId: string | null
 }
 
 /** An error from the server, carried across IPC with its `{code, message}` intact. */

@@ -18,6 +18,8 @@ import type {
   Health,
   Profile,
   ProfileInput,
+  PromptSet,
+  PromptSetInput,
   RoomInfo,
   SessionDetail,
   SessionConfig,
@@ -60,6 +62,7 @@ let current: {
   sessionId: string
   systemPrompt: string
   profileId: string | null
+  promptSetId: string | null
   hostName: string | null
 } | null = null
 /**
@@ -162,6 +165,13 @@ function register(): void {
   })
 
   handle('ms:auth:session', () => store.session()?.user ?? null)
+
+  // The account as the server has it now: an admin may have changed its plan since sign-in.
+  handle('ms:auth:refresh', async () => {
+    const user = await api<Account>('/v1/auth/me')
+    store.updateUser(user)
+    return user
+  })
 
   handle('ms:auth:updateName', async (name: string) => {
     const user = await api<Account>('/v1/auth/me', { method: 'PATCH', body: { name } })
@@ -290,11 +300,35 @@ function register(): void {
 
   handle('ms:profiles:starter', () => store.starterPrompt())
 
+  // ---------------------------------------------------------------- prompt sets (Pro and Max)
+
+  handle(
+    'ms:promptSets:list',
+    async () => (await api<{ prompt_sets: PromptSet[] }>('/v1/prompt-sets')).prompt_sets,
+  )
+
+  handle('ms:promptSets:defaults', () =>
+    api<Pick<PromptSet, 'answer_contract' | 'quick_contract'>>('/v1/prompt-sets/defaults'),
+  )
+
+  handle('ms:promptSets:create', (input: PromptSetInput) =>
+    api<PromptSet>('/v1/prompt-sets', { method: 'POST', body: input }),
+  )
+
+  handle('ms:promptSets:update', (id: string, input: Partial<PromptSetInput>) =>
+    api<PromptSet>(`/v1/prompt-sets/${encodeURIComponent(id)}`, { method: 'PATCH', body: input }),
+  )
+
+  handle('ms:promptSets:delete', (id: string) =>
+    api<void>(`/v1/prompt-sets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  )
+
   handle('ms:session:start', (options: StartSessionOptions) => {
     if (typeof options?.systemPrompt !== 'string' || !options.systemPrompt.trim()) {
       throw new ApiError(400, 'no_profile', 'pick a profile with a prompt before starting a session')
     }
-    const settings = store.updateSettings({ profileId: options.profileId })
+    const promptSetId = typeof options.promptSetId === 'string' && options.promptSetId ? options.promptSetId : null
+    const settings = store.updateSettings({ profileId: options.profileId, promptSetId: promptSetId ?? '' })
     // Minted once per session and re-sent on every reconnect, which is what lets the server
     // treat a dropped socket as the same meeting and keep the transcript behind it.
     current = {
@@ -302,6 +336,7 @@ function register(): void {
       sessionId: randomUUID(),
       systemPrompt: options.systemPrompt,
       profileId: options.profileId,
+      promptSetId,
       hostName: null,
     }
     captions.clear()
@@ -318,7 +353,14 @@ function register(): void {
       throw new ApiError(400, 'bad_session_id', 'that is not a session id: paste the one the host copied')
     }
     const room = await api<RoomInfo>(`/v1/rooms/${encodeURIComponent(sessionId)}`)
-    current = { role: 'guest', sessionId, systemPrompt: '', profileId: null, hostName: room.host.name }
+    current = {
+      role: 'guest',
+      sessionId,
+      systemPrompt: '',
+      profileId: null,
+      promptSetId: null,
+      hostName: room.host.name,
+    }
     captions.clear()
     chat.clear()
     toSession()
@@ -349,6 +391,7 @@ function register(): void {
       sessionId: randomUUID(),
       systemPrompt: store.starterPrompt(),
       profileId: null,
+      promptSetId: null,
       hostName: null,
     }
     return {
@@ -360,6 +403,7 @@ function register(): void {
       sessionId: current.sessionId,
       systemPrompt: current.systemPrompt,
       profileId: current.profileId,
+      promptSetId: current.promptSetId,
       hotkeys: settings.hotkeys,
       // Pinned, not detected: `auto` costs an extra encoder pass per utterance and can flip
       // between them. The server's own default is the same.

@@ -19,7 +19,7 @@ from meeting_protocol import (
     decode_audio_frame,
 )
 from rooms import Room
-from session import Session
+from session import PromptContracts, Session
 from store.control import Account, ProfileSnapshot
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ async def stream(ws: WebSocket) -> None:
         return
     user_id = account.id if account is not None else None
     profile = await _profile_for(state, user_id, hello.get("profile_id"))
+    contracts = await _prompt_set_for(state, account, hello.get("prompt_set_id"))
 
     # Wait for the model rather than failing: the first run of a fresh install downloads
     # several hundred MB, and the client shows this as a status line.
@@ -141,6 +142,7 @@ async def stream(ws: WebSocket) -> None:
         llm=state.llm,
         sources=sources,
         recorder=recorder,
+        contracts=contracts,
     )
     await session.start()
     # A session other clients can join by its id (see `rooms.py`): only when the client asks
@@ -314,6 +316,42 @@ async def _profile_for(state, user_id: uuid.UUID | None, raw: object) -> Profile
         logger.warning("a stream hello named profile %s, which its account does not have", raw)
         return None
     return ProfileSnapshot(id=row.id, title=row.title, content=row.content)
+
+
+async def _prompt_set_for(state, account: Account | None, raw: object) -> PromptContracts | None:
+    """The contracts of the prompt set the hello named, or ``None`` for the server's own.
+
+    Only for an account whose plan has prompt sets (Pro or Max), and only its own set. Read
+    once, here: an edit to the set applies from the next session. Like the profile, never
+    closes the socket -- a set that is gone, a plan that no longer has them, or a store that is
+    down all fall back to the server's contracts, which is what a Free account gets anyway.
+    """
+    if raw is None or account is None:
+        return None
+    if not account.has_prompt_sets:
+        logger.info(
+            "%s named a prompt set on the %s plan; answering with the server's prompts",
+            account.email,
+            account.plan,
+        )
+        return None
+    try:
+        prompt_set_id = uuid.UUID(str(raw))
+    except ValueError:
+        logger.warning("a stream hello named a prompt_set_id that is not a uuid: %r", raw)
+        return None
+    control = state.control
+    if not control.available:
+        return None
+    try:
+        row = await control.get_prompt_set(prompt_set_id, owner_id=account.id)
+    except Exception:
+        logger.exception("could not read prompt set %s; using the server's prompts", raw)
+        return None
+    if row is None:
+        logger.warning("a stream hello named prompt set %s, which its account does not have", raw)
+        return None
+    return PromptContracts(answer=row.answer_contract, quick=row.quick_contract)
 
 
 async def _receive_loop(ws: WebSocket, session: Session, room: Room | None = None) -> str:

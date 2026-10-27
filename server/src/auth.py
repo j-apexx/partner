@@ -309,8 +309,20 @@ async def require_admin(account: Annotated[Account, Depends(current_account)]) -
     return account
 
 
-#: The three guards as annotations, which is both the current FastAPI idiom and the form that
+async def require_prompt_sets(account: Annotated[Account, Depends(current_account)]) -> Account:
+    """Prompt sets are part of the Pro and Max plans. An admin is held to its plan too."""
+    if not account.has_prompt_sets:
+        raise error(
+            403,
+            "plan_required",
+            "prompt sets are part of the Pro and Max plans. An administrator can change your plan.",
+        )
+    return account
+
+
+#: The guards as annotations, which is both the current FastAPI idiom and the form that
 #: does not put a function call in a default argument. Routes declare these and nothing else.
 ControlDep = Annotated[ControlStore, Depends(control_store)]
 AccountDep = Annotated[Account, Depends(current_account)]
 AdminDep = Annotated[Account, Depends(require_admin)]
+PromptSetsDep = Annotated[Account, Depends(require_prompt_sets)]

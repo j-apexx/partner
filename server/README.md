@@ -34,7 +34,8 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
 - `POST /v1/auth/password` — change your own password (`{"current_password", "new_password"}`).
   A wrong current password is a 403 `wrong_password`, throttled like a login. Every token of
   the account is revoked and a new one returned, shaped like a login's
-- `GET /v1/config/llm` — the answer settings in force, where each came from, and key health
+- `GET /v1/config/llm` — the answer settings in force, where each came from, and key health.
+  The prompts (the brief and the output contracts) are left out except for an admin
 - `PATCH /v1/config/llm`, `DELETE /v1/config/llm/{field}`, `DELETE /v1/config/llm` — admin only
 - `POST|PUT /v1/config/llm/keys/{provider}`,
   `DELETE /v1/config/llm/keys/{provider}/{fingerprint}[/cooldown]` — admin only
@@ -46,6 +47,9 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
 - `GET|POST /v1/profiles`, `PATCH|DELETE /v1/profiles/{id}` — your saved role prompts, private
   to you (admins included). A stream hello may name one as `profile_id`; the meeting keeps a copy
   of it, which `GET /v1/sessions/{id}` returns as `profile`
+- `GET|POST /v1/prompt-sets`, `PATCH|DELETE /v1/prompt-sets/{id}`, `GET /v1/prompt-sets/defaults`
+  — your own output contracts, on the Pro and Max plans only (`403 plan_required` otherwise),
+  private to you like profiles. See **Prompt sets** below
 
 With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
 **Dashboard** below.
@@ -200,6 +204,22 @@ It is composed per ask rather than frozen into an engine, so an edit applies to 
 of a meeting already running, with no rebuild and no warm connection pool thrown away. A blank
 contract appends nothing and leaves the client's prompt as the whole system prompt — which is how
 you measure what the contract is buying, and otherwise not a thing to run an interview on.
+
+**Prompt sets.** On the Pro and Max plans a user can keep their own pair of contracts, several of
+them, each under a tag name (`prompt_sets`: `tag`, `answer_contract`, `quick_contract`), and start
+a session with one by naming it in the stream hello as `prompt_set_id`. That session's asks are
+then composed with the set's `answer_contract` in place of `answer_output_contract` and its
+`quick_contract` in place of `answer_quick_output_contract` (`Session._answer_contract` and
+`_quick_contract`); the brief, and a screen ask's `screen_answer_output_contract`, stay the
+server's. The set is read once, when the session connects, so an edit applies from the next
+session. A set is ignored, never refused, when the account is on Free, the set is not the
+account's, or the store cannot be read: the session falls back to the server's contracts, which
+is what a Free account always gets. `GET /v1/prompt-sets/defaults` returns the server's two
+contracts as they are in force, which is what the desktop client starts a new set from. A quick
+contract that drops the `COMPLETE`/`MORE` verdict line simply never ends an ask early, the same
+as an operator's edit would. A downgraded account keeps its sets but cannot read or use them
+until it is upgraded again. The server's prompt settings themselves (the brief and every
+contract) are left out of `GET /v1/config/llm` for anyone but an admin.
 
 A prompt is guidance, not a guarantee, so the client never trusts it: answer text reaches the
 terminal through `rich.text.Text`, never as a markup string. Otherwise `console.print` reads
