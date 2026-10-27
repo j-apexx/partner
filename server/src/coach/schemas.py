@@ -31,6 +31,8 @@ class Scores(BaseModel):
     specificity: Score
     structure: Score
     seniority: Score
+    #: Sounds like a person recalling their own work, not like documentation read aloud.
+    credibility: Score
 
 
 # ------------------------------------------------------------------ intake
@@ -106,6 +108,11 @@ FailureTag = Literal[
     "wrong_verdict",
     "too_hedged",
     "technically_wrong",
+    # The recital register: what makes an interviewer suspect the answer is being read.
+    "over_precise",
+    "sounds_scripted",
+    "name_dropping",
+    "overconfident",
 ]
 
 

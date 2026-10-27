@@ -37,6 +37,10 @@ const TAG_TEXT: Record<string, string> = {
   wrong_verdict: 'Wrong verdict',
   too_hedged: 'Too hedged',
   technically_wrong: 'Technically wrong',
+  over_precise: 'Too precise',
+  sounds_scripted: 'Sounds scripted',
+  name_dropping: 'Name-dropping',
+  overconfident: 'Overconfident',
 }
 
 function questionText(transcript: string, e: CoachExchange): string {
@@ -449,12 +453,15 @@ const DIMENSIONS: { key: keyof NonNullable<CoachExchange['human']>['scores']; la
   { key: 'specificity', label: 'Specific' },
   { key: 'structure', label: 'Structure' },
   { key: 'seniority', label: 'Senior' },
+  { key: 'credibility', label: 'Credible' },
 ]
 
 function ScoreBars({ scores }: { scores: NonNullable<CoachExchange['human']>['scores'] }) {
+  // A run graded before the rubric had a dimension has no bar for it.
+  const dimensions = DIMENSIONS.filter(({ key }) => typeof scores[key] === 'number')
   return (
-    <div className="grid grid-cols-5 gap-1.5 pt-0.5">
-      {DIMENSIONS.map(({ key, label }) => (
+    <div className={`grid gap-1.5 pt-0.5 ${dimensions.length > 5 ? 'grid-cols-6' : 'grid-cols-5'}`}>
+      {dimensions.map(({ key, label }) => (
         <div key={key} title={`${label}: ${scores[key]}/10`}>
           <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
             <div

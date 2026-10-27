@@ -14,11 +14,21 @@ was also scored on the rubric. The rules, all of which must hold:
 - its mean rubric score is up by at least :data:`MIN_MEAN_GAIN`;
 - no single question drops by more than :data:`MAX_QUESTION_DROP`;
 - on the held-out questions (never shown to the rewriter) and on the regression questions (from
-  this set's earlier runs) it does not get worse on average -- the guard against a rewrite that
-  only fits the interview it was written from;
+  this set's earlier runs) it does not get worse on average, within :data:`MAX_SPLIT_DROP` of
+  judge noise -- the guard against a rewrite that only fits the interview it was written from;
 - the pre-answer's verdict line still parses about as often as before, and is right about as
   often as before;
-- the answers have not started coming back as markdown.
+- the answers have not started coming back as markdown;
+- the answers have not drifted towards recital: no longer, no more numbers, decimals, version
+  numbers or product names per answer, and no more sentences too long to say in a breath, than
+  before -- and never many (:data:`ANSWER_BUDGET`, :data:`QUICK_BUDGET`).
+
+That last rule exists because the judge is a model, and models like answers that read like
+documentation: exact figures, feature lists, a product name in every sentence. An interviewer
+hears that register as recited and doubts the rest of the answer. The rubric says so to the
+judge, and this measures it, so a rewrite cannot win by being more encyclopaedic. The counts
+are approximate -- a capitalised word is taken for a product name, a bare number for a figure
+-- which is fine for a *comparison* between two prompt sets on the same questions.
 """
 
 from __future__ import annotations
@@ -31,13 +41,134 @@ from typing import Literal
 MIN_WIN_RATE = 0.6
 MIN_MEAN_GAIN = 0.5
 MAX_QUESTION_DROP = 1.5
+#: How much the held-out and regression questions may drop on average before it counts as
+#: getting worse. Two judge scores per question on a 1-10 scale are noisy by about this much, so
+#: a neutral rewrite would otherwise fail a small holdout half the time.
+MAX_SPLIT_DROP = 0.25
 #: The verdict line may parse a little less often than before, but never under this.
 MIN_VERDICT_PARSE_RATE = 0.95
 #: Markdown in answers: no more often than before, and never often.
 MAX_MARKDOWN_RATE = 0.05
+#: Speaking rate the word counts are read at, for the messages.
+WORDS_PER_MINUTE = 150
+#: A sentence longer than this is hard to say in one breath, read off a screen.
+LONG_SENTENCE_WORDS = 30
 
 Split = Literal["train", "holdout", "regression"]
 Winner = Literal["candidate", "baseline", "tie"]
+
+
+# ------------------------------------------------------------------ the register of an answer
+
+_NUMBER = re.compile(r"(?<![A-Za-z\d.])\d[\d,]*(?:\.\d+)?")
+_DECIMAL_PERCENT = re.compile(r"\b\d+\.\d+\s*(?:%|percent\b|per cent\b)")
+#: "Postgres 14.3", "Python 3.11", "v1.27", "1.27.3": a version said to the minor number. A
+#: bare "2.5" is a figure, not a version, unless it has a third part.
+_VERSION = re.compile(
+    r"\b[A-Z][A-Za-z+#]*\s+v?\d+(?:\.\d+)+\b|\bv\d+(?:\.\d+)+\b|(?<![\w.])\d+(?:\.\d+){2,}\b"
+)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_WORD = re.compile(r"[A-Za-z][\w+#.-]*")
+#: Capitalised words that are not names: the pronoun and its contractions, and words that
+#: start a sentence are skipped by position rather than listed.
+_NOT_NAMES = frozenset({"i", "i'm", "i'd", "i've", "i'll", "ok", "okay", "yes", "no"})
+
+
+def register(text: str) -> dict:
+    """Counts of what makes an answer read as recited rather than said: its length, its
+    numbers, decimal percentages, version numbers, product names, and over-long sentences."""
+    words = text.split()
+    sentences = [s for s in _SENTENCE_END.split(text.strip()) if s.strip()]
+    names: set[str] = set()
+    for sentence in sentences:
+        for i, token in enumerate(_WORD.findall(sentence)):
+            if i == 0 or token.lower() in _NOT_NAMES:
+                continue
+            inner_capital = any(ch.isupper() for ch in token[1:])
+            has_digit = any(ch.isdigit() for ch in token)
+            if token[0].isupper() or inner_capital or has_digit:
+                names.add(token.lower().rstrip("."))
+    return {
+        "words": len(words),
+        "numbers": len(_NUMBER.findall(text)),
+        "decimals": len(_DECIMAL_PERCENT.findall(text)),
+        "versions": len(_VERSION.findall(text)),
+        "names": len(names),
+        "sentences": len(sentences),
+        "long_sentences": sum(1 for s in sentences if len(s.split()) > LONG_SENTENCE_WORDS),
+    }
+
+
+def describe(reg: dict) -> str:
+    """One line of the counts, for a prompt: what a grader or judge can check against."""
+    seconds = round(reg["words"] / WORDS_PER_MINUTE * 60)
+    parts = [
+        f"{reg['words']} words (about {seconds}s spoken)",
+        f"{reg['numbers']} numbers",
+        f"{reg['names']} product or proper names",
+    ]
+    if reg["decimals"]:
+        parts.append(f"{reg['decimals']} decimal percentages")
+    if reg["versions"]:
+        parts.append(f"{reg['versions']} version numbers")
+    if reg["long_sentences"]:
+        parts.append(f"{reg['long_sentences']} sentences over {LONG_SENTENCE_WORDS} words")
+    return ", ".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """One measured thing an answer must not have more of than before, nor much of."""
+
+    key: str
+    label: str
+    #: Never more than this on average, whatever the baseline had.
+    ceiling: float
+    #: What the candidate may exceed the baseline by: judge-free, but replays vary.
+    slack: float
+
+    def value(self, reg: dict) -> float:
+        if self.key == "numbers_per_100":
+            return reg["numbers"] / reg["words"] * 100 if reg["words"] else 0.0
+        if self.key == "names_per_100":
+            return reg["names"] / reg["words"] * 100 if reg["words"] else 0.0
+        if self.key == "long_sentence_rate":
+            return reg["long_sentences"] / reg["sentences"] if reg["sentences"] else 0.0
+        return float(reg[self.key])
+
+
+@dataclass(frozen=True, slots=True)
+class Budget:
+    """What a part's answers may measure at most. The answer proper's is for a spoken answer
+    of about a minute, with room for the design walk-through the contract lets run longer;
+    the pre-answer's is for two or three sentences that name no numbers."""
+
+    rules: tuple[Rule, ...]
+
+
+ANSWER_BUDGET = Budget(
+    (
+        Rule("words", "words per answer", ceiling=300, slack=30),
+        Rule("numbers_per_100", "numbers per 100 words", ceiling=4.0, slack=0.5),
+        Rule("decimals", "decimal percentages per answer", ceiling=0.25, slack=0.25),
+        Rule("versions", "version numbers per answer", ceiling=0.25, slack=0.25),
+        Rule("names_per_100", "product names per 100 words", ceiling=4.0, slack=0.5),
+        Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
+    )
+)
+QUICK_BUDGET = Budget(
+    (
+        Rule("words", "words per pre-answer", ceiling=80, slack=10),
+        Rule("numbers_per_100", "numbers per 100 words", ceiling=1.0, slack=0.5),
+        Rule("decimals", "decimal percentages per pre-answer", ceiling=0.0, slack=0.0),
+        Rule("versions", "version numbers per pre-answer", ceiling=0.0, slack=0.0),
+        Rule("names_per_100", "product names per 100 words", ceiling=3.0, slack=0.5),
+        Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
+    )
+)
+
+
+# ------------------------------------------------------------------ the decision
 
 
 @dataclass(slots=True)
@@ -57,6 +188,9 @@ class QuestionResult:
     candidate_verdict_right: list[bool | None] = field(default_factory=list)
     baseline_markdown: list[bool] = field(default_factory=list)
     candidate_markdown: list[bool] = field(default_factory=list)
+    #: Per replay: :func:`register` of the answer.
+    baseline_register: list[dict] = field(default_factory=list)
+    candidate_register: list[dict] = field(default_factory=list)
 
     @property
     def gain(self) -> float:
@@ -84,7 +218,11 @@ def _right_rate(values: list[bool | None]) -> float | None:
     return sum(judged) / len(judged) if judged else None
 
 
-def decide(results: list[QuestionResult]) -> GateResult:
+def _fmt(value: float) -> str:
+    return f"{value:.0f}" if value == int(value) and value >= 10 else f"{value:.2g}"
+
+
+def decide(results: list[QuestionResult], budget: Budget = ANSWER_BUDGET) -> GateResult:
     """Pass or fail, with every reason it failed and the numbers behind it."""
     reasons: list[str] = []
     winners = [w for r in results for w in r.winners]
@@ -124,9 +262,9 @@ def decide(results: list[QuestionResult]) -> GateResult:
         reasons.append(
             f"question {worst.key} dropped {worst.gain:+.2f}; at most -{MAX_QUESTION_DROP:.1f}"
         )
-    if holdout_gain is not None and holdout_gain < 0:
+    if holdout_gain is not None and holdout_gain < -MAX_SPLIT_DROP:
         reasons.append(f"held-out questions got worse ({holdout_gain:+.2f})")
-    if regression_gain is not None and regression_gain < 0:
+    if regression_gain is not None and regression_gain < -MAX_SPLIT_DROP:
         reasons.append(f"questions from earlier runs got worse ({regression_gain:+.2f})")
     if cand_parse is not None and base_parse is not None:
         floor = min(MIN_VERDICT_PARSE_RATE, base_parse)
@@ -142,6 +280,24 @@ def decide(results: list[QuestionResult]) -> GateResult:
         )
     if cand_md > max(base_md, MAX_MARKDOWN_RATE):
         reasons.append(f"{cand_md:.0%} of answers came back as markdown")
+
+    base_reg, cand_reg = flat("baseline_register"), flat("candidate_register")
+    register_metrics: dict = {}
+    for rule in budget.rules:
+        base = mean(rule.value(r) for r in base_reg) if base_reg else None
+        cand = mean(rule.value(r) for r in cand_reg) if cand_reg else None
+        register_metrics[rule.key] = {
+            "baseline": None if base is None else round(base, 3),
+            "candidate": None if cand is None else round(cand, 3),
+            "ceiling": rule.ceiling,
+        }
+        if base is None or cand is None:
+            continue
+        if cand > max(base + rule.slack, rule.ceiling):
+            reasons.append(
+                f"{rule.label}: {_fmt(cand)}, up from {_fmt(base)}; at most "
+                f"{_fmt(max(base + rule.slack, rule.ceiling))}"
+            )
 
     return GateResult(
         passed=not reasons,
@@ -160,6 +316,7 @@ def decide(results: list[QuestionResult]) -> GateResult:
             "verdict_parse_rate": {"baseline": base_parse, "candidate": cand_parse},
             "verdict_right_rate": {"baseline": base_right, "candidate": cand_right},
             "markdown_rate": {"baseline": base_md, "candidate": cand_md},
+            "register": register_metrics,
         },
     )
 

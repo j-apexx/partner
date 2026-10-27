@@ -119,6 +119,8 @@ class ScriptedModel:
         self.calls: list[str] = []
         #: What the rewriter was shown, per round.
         self.rewrite_prompts: list[str] = []
+        #: What the judge was shown, per comparison.
+        self.judge_prompts: list[str] = []
         #: Whether the rewrite's full answers win, and its pre-answers.
         self.rewrite_wins = rewrite_wins
         self.quick_wins = rewrite_wins if quick_wins is None else quick_wins
@@ -157,7 +159,14 @@ class ScriptedModel:
                 summary="Went fine.",
                 overall=6,
             )
-        scores = {"directness": 6, "depth": 6, "specificity": 6, "structure": 6, "seniority": 6}
+        scores = {
+            "directness": 6,
+            "depth": 6,
+            "specificity": 6,
+            "structure": 6,
+            "seniority": 6,
+            "credibility": 6,
+        }
         if schema is HumanGrade:
             return HumanGrade(
                 scores=scores,
@@ -197,6 +206,7 @@ class ScriptedModel:
                 profile_suggestions=[{"suggestion": "add ledger numbers", "why": "specifics"}],
             )
         if schema is PairJudgment:
+            self.judge_prompts.append(user)
             a_block = user.split("<answer_A>")[1].split("</answer_A>")[0]
             a_quick, _, a_full = a_block.partition("Full answer:")
             quick_a = "tuned" in a_quick.lower() and "bridge" in a_quick.lower()
@@ -1129,3 +1139,63 @@ def test_a_session_that_is_not_yours_live_or_hidden_is_refused():
             headers=headers,
         )
         assert missing.json()["detail"]["code"] == "transcript_required"
+
+
+def test_the_rewriter_sees_patterns_and_the_judge_sees_the_interviewer():
+    model = ScriptedModel()
+    client, control, prompt_set, _ = make(model=model)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("rounds"))
+        shown = model.rewrite_prompts[0]
+        # The patterns across the picked questions come first: the problems, how the
+        # interviewer reacted, and what the replays measured against the gate's ceilings.
+        assert "Patterns across the 3 questions" in shown
+        assert "generic (3 of 3: exchanges 1, 2, 3)" in shown
+        assert "probing on exchanges 1, 2, 3" in shown
+        assert "Measured on the session's full answers" in shown and "(at most 300)" in shown
+        # Each prompt's output is shown apart, with its verdict and its measured counts.
+        assert "Pre-answer (verdict MORE, judged right; " in shown
+        assert "Full answer (" in shown and "A plain answer." in shown
+        # The judge is told how this interviewer took the candidate's real answer, and what
+        # each answer measures.
+        judged = model.judge_prompts[0]
+        assert "<how_this_interviewer_reacted>" in judged and "probing" in judged
+        assert "What the candidate had said: I'm a backend engineer." in judged
+        assert "(measured:" in judged
+        # The gate measured the answers too.
+        gate = run["state"]["rounds"][0]["gates"]["answer"]
+        assert gate["metrics"]["register"]["words"]["candidate"] == 4
+        # And the run said the coach is judging its own model family: both default to Gemini.
+        events = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        assert any("same model family" in e["payload"].get("text", "") for e in events)
+        command(client, headers, run_id, type="cancel")
+
+
+def test_a_rewrite_that_drops_the_never_ask_rule_is_refused_before_testing():
+    # The scripted rewrite (TUNED) says nothing about asking; a set whose prompts forbid it
+    # may not lose that rule, any more than the verdict line.
+    model = ScriptedModel()
+    client, control, _, _ = make(model=model)
+    account = control.accounts[VIEWER].account
+    asks = asyncio.run(
+        control.create_prompt_set(
+            account.id,
+            tag="Asks",
+            answer_contract="Answer well. Never answer with a question.",
+            quick_contract="Say COMPLETE or MORE first. Never ask anything.",
+        )
+    )
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, asks, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("rounds"))
+        [round_] = run["state"]["rounds"]
+        assert round_["status"] == "lint_failed"
+        assert [p for p in round_["lint"] if "never to ask" in p] == [
+            "the pre-answer prompt no longer tells the model never to ask the interviewer anything",
+            "the answer prompt no longer tells the model never to ask the interviewer anything",
+        ]
+        assert not round_["replays"]
+        command(client, headers, run_id, type="cancel")

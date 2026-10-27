@@ -305,6 +305,18 @@ export interface CoachScores {
   specificity: number
   structure: number
   seniority: number
+  /** Sounds recalled from memory rather than read from documentation. */
+  credibility: number
+}
+
+/**
+ * One measured thing the gate holds a prompt's answers to: the candidate's average against the
+ * baseline's, and the ceiling it may never exceed on average whatever the baseline had.
+ */
+export interface CoachRegisterMetric {
+  baseline: number | null
+  candidate: number | null
+  ceiling: number
 }
 
 /** A quote the grader picked, placed in the run's transcript (`start`/`end` are offsets). */
@@ -410,6 +422,8 @@ export interface CoachGate {
     worst_gain?: number | null
     holdout_gain?: number | null
     regression_gain?: number | null
+    /** What the answers measured: words, numbers and names per 100 words, and so on. */
+    register?: Record<string, CoachRegisterMetric>
     [key: string]: unknown
   }
 }

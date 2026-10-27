@@ -35,6 +35,7 @@ import asyncio
 import contextlib
 import copy
 import logging
+import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -43,7 +44,18 @@ from statistics import mean
 from typing import TYPE_CHECKING, Any
 
 from coach import prompts
-from coach.gate import GateResult, QuestionResult, decide, looks_like_markdown, score
+from coach.gate import (
+    ANSWER_BUDGET,
+    QUICK_BUDGET,
+    Budget,
+    GateResult,
+    QuestionResult,
+    decide,
+    describe,
+    looks_like_markdown,
+    register,
+    score,
+)
 from coach.llm import CoachModel, CoachModelError, Usage
 from coach.replay import coach_quick_engine, replay_ask
 from coach.schemas import Exchanges, HumanGrade, Overview, PairJudgment, Rewrite, SessionGrade
@@ -405,6 +417,7 @@ class Runner:
             return
         await self._phase("scoring")
         await self.log("Grading what the session would have said.")
+        await self._family_notice()
 
         async def one(exchange: dict) -> None:
             await self._pause_point()
@@ -420,6 +433,25 @@ class Runner:
             await self.emit("session_grade", {"idx": exchange["idx"], "grade": exchange["session"]})
 
         await self._each(todo, one)
+
+    async def _family_notice(self) -> None:
+        """Say when the coach is judging its own model family's answers. A model prefers its
+        own family's register, and the grades, the comparisons and so the gate inherit that."""
+        settings = self.registry.llm.current().settings
+        _, _, coach_model = settings.coach_provider_config()
+        _, _, answer_model = settings.answer_provider_config()
+        if _family(settings.coach_provider, coach_model) != _family(
+            settings.answer_provider, answer_model
+        ):
+            return
+        coach_name = coach_model or settings.coach_provider
+        answer_name = answer_model or settings.answer_provider
+        await self.log(
+            f"The coach grades and judges on {coach_name}, the same model family as the answers "
+            f"it is grading ({answer_name}). A model tends to prefer its own family's answers, so "
+            "the comparisons lean its way; another family under Interview Coach in the settings "
+            "makes them more trustworthy."
+        )
 
     async def _improve(self) -> None:
         """Rewrite & verify, one round at a time, each started by the user.
@@ -596,6 +628,7 @@ class Runner:
             notes=[n["text"] for n in self.state.get("notes", [])],
             feedback=feedback,
             keep_verdict=_has_verdict(base_quick),
+            keep_never_ask=_never_asks(base_quick) or _never_asks(base_answer),
         )
         # Not streamed: the rewriter is shown the server's brief, which users do not see.
         reply = await self._ask(Rewrite, system, user, f"rewriting (round {n})", stream=False)
@@ -693,7 +726,10 @@ class Runner:
             if not self._changed(round_, part):
                 gates[part] = None
                 continue
-            result = decide([self._question_result(item, round_, part) for item in items])
+            result = decide(
+                [self._question_result(item, round_, part) for item in items],
+                budget=_budget(part),
+            )
             gates[part] = result.to_json()
             untested = self._quick_untested(items, round_) if part == "quick" else None
             if untested:
@@ -835,6 +871,9 @@ class Runner:
                 "profile": self.row.profile_content,
                 "context": self._context(e),
                 "question": text_of(self.transcript, e["question_turns"]),
+                # How this interviewer took the candidate's real answer: shown to the judge
+                # as evidence of what they probe and doubt.
+                "reaction": _reaction_of(e, self.transcript),
             }
             for e in self.state["exchanges"]
         ]
@@ -869,6 +908,7 @@ class Runner:
                         "context": transcript.render(max(exchange["question_turns"])),
                         "question": text_of(transcript, exchange["question_turns"]),
                         "from_run": str(run.id),
+                        "reaction": _reaction_of(exchange, transcript),
                     }
                 )
         self.state["regression"] = items
@@ -920,6 +960,7 @@ class Runner:
                 question=item["question"],
                 a=a,
                 b=b,
+                reaction=item.get("reaction"),
             )
             # A failure is not recorded: it propagates, the pair is left undone, and a resume
             # judges it. A gate decided on the judgments that happened to get through is not a
@@ -1001,13 +1042,15 @@ class Runner:
             result.candidate_verdict_right = [p["candidate_verdict_right"] for p in judged]
             result.baseline_markdown = [looks_like_markdown(r.get("quick") or "") for r in base]
             result.candidate_markdown = [looks_like_markdown(r.get("quick") or "") for r in cand]
+            result.baseline_register = _registers(base, "quick")
+            result.candidate_register = _registers(cand, "quick")
         else:
-            result.baseline_markdown = [
-                looks_like_markdown(r.get("primary") or "") for r in base if not r.get("quick_only")
-            ]
-            result.candidate_markdown = [
-                looks_like_markdown(r.get("primary") or "") for r in cand if not r.get("quick_only")
-            ]
+            base = [r for r in base if not r.get("quick_only")]
+            cand = [r for r in cand if not r.get("quick_only")]
+            result.baseline_markdown = [looks_like_markdown(r.get("primary") or "") for r in base]
+            result.candidate_markdown = [looks_like_markdown(r.get("primary") or "") for r in cand]
+            result.baseline_register = _registers(base, "primary")
+            result.candidate_register = _registers(cand, "primary")
         return result
 
     def _quick_untested(self, items: list[dict], round_: dict) -> str | None:
@@ -1057,6 +1100,16 @@ class Runner:
             problems.append(
                 "the pre-answer prompt no longer asks for the COMPLETE/MORE verdict line"
             )
+        for part, name, text in (
+            ("quick", "pre-answer prompt", quick),
+            ("answer", "answer prompt", answer),
+        ):
+            # A question back hands the floor to the interviewer as the real answer arrives:
+            # the rule is kept the way the verdict words are, by name.
+            if _never_asks(self._baseline_contract(part)) and not _never_asks(text):
+                problems.append(
+                    f"the {name} no longer tells the model never to ask the interviewer anything"
+                )
         if edited:
             return problems
         brief = self.registry.llm.current().settings.answer_brief
@@ -1072,20 +1125,40 @@ class Runner:
     # ------------------------------------------------------------------ text for the rewriter
 
     def _findings(self, selected: list[int]) -> str:
-        """What the rewriter is shown: the questions picked for the round, and nothing of the
-        ones held out."""
-        blocks: list[str] = []
-        for e in self.state["exchanges"]:
-            if e["idx"] not in selected or "session" not in e:
-                continue
+        """What the rewriter is shown: the patterns across the questions picked for the round,
+        then each of them -- the pre-answer and the full answer apart, since each has its own
+        prompt -- and nothing of the ones held out."""
+        picked = [e for e in self.state["exchanges"] if e["idx"] in selected and "session" in e]
+        if not picked:
+            return "(no findings)"
+        blocks: list[str] = [self._patterns(picked)]
+        for e in picked:
             session, human = e["session"], e.get("human") or {}
             replay = e["replays"]["baseline"][0]
+            verdict = replay.get("verdict")
+            verdict_text = (
+                "COMPLETE" if verdict is True else "MORE" if verdict is False else "no verdict"
+            )
+            right = session.get("verdict_right")
+            if right is not None:
+                verdict_text += ", judged right" if right else ", judged wrong"
+            quick = (replay.get("quick") or "").strip()
+            primary = (replay.get("primary") or "").strip()
             lines = [
                 f"Exchange {e['idx'] + 1} ({e.get('kind', 'other')}: {e.get('topic', '')})",
                 f"Question: {text_of(self.transcript, e['question_turns'])[:800]}",
                 f"Session's suggested answer, scored {session['overall']:.1f}/10 "
                 f"(versus what the candidate said: {session['versus_candidate']}):",
-                _clip(_spoken(replay), 1500),
+                f"Pre-answer (verdict {verdict_text}; {describe(register(quick))}):"
+                if quick
+                else "Pre-answer: (none)",
+                _clip(quick, 600) if quick else "",
+                "Full answer: (none -- the pre-answer ended the answer)"
+                if replay.get("quick_only")
+                else f"Full answer ({describe(register(primary))}):"
+                if primary
+                else "Full answer: (none)",
+                _clip(primary, 1500) if primary and not replay.get("quick_only") else "",
                 f"Problems: {', '.join(session['failure_tags']) or 'none tagged'}",
             ]
             if session.get("invented_facts"):
@@ -1102,10 +1175,98 @@ class Runner:
                     f"{reaction.get('reading', '')}"
                 )
             override = e.get("override") or {}
+            if override.get("overall") is not None:
+                lines.append(
+                    f"The candidate rated their own answer {override['overall']:.1f}/10 "
+                    "themselves, which overrides the grade above."
+                )
             if override.get("note"):
                 lines.append(f"The candidate's note on this exchange: {override['note']}")
-            blocks.append("\n".join(lines))
-        return "\n\n".join(blocks) or "(no findings)"
+            blocks.append("\n".join(line for line in lines if line))
+        return "\n\n".join(blocks)
+
+    def _patterns(self, picked: list[dict]) -> str:
+        """What recurs across ``picked``, for the rewriter to fix patterns rather than
+        questions: the problems and the kinds of question they cluster in, how the interviewer
+        reacted, and what the session's answers measured against what the gate allows."""
+        n = len(picked)
+        lines = [f"Patterns across the {n} question{'s' if n != 1 else ''} picked for this round:"]
+        session_scores = [e["session"]["overall"] for e in picked]
+        human_scores = [e["human"]["overall"] for e in picked if e.get("human")]
+        scored = f"- The session's answers scored {mean(session_scores):.1f}/10 on average"
+        if human_scores:
+            scored += f"; the candidate's own {mean(human_scores):.1f}/10"
+        lines.append(scored + ".")
+
+        tagged: dict[str, list[int]] = {}
+        for e in picked:
+            for tag in e["session"].get("failure_tags", []):
+                tagged.setdefault(tag, []).append(e["idx"] + 1)
+        if tagged:
+            lines.append(
+                "- Problems, most frequent first: "
+                + "; ".join(
+                    f"{tag} ({len(idxs)} of {n}: exchange{'s' if len(idxs) != 1 else ''} "
+                    + ", ".join(map(str, idxs))
+                    + ")"
+                    for tag, idxs in sorted(tagged.items(), key=lambda kv: -len(kv[1]))
+                )
+                + "."
+            )
+
+        by_kind: dict[str, list[dict]] = {}
+        for e in picked:
+            by_kind.setdefault(e.get("kind", "other"), []).append(e)
+        if len(by_kind) > 1:
+            parts = []
+            for kind, group in by_kind.items():
+                tags = Counter(t for e in group for t in e["session"].get("failure_tags", []))
+                common = ", ".join(t for t, _ in tags.most_common(3)) or "none tagged"
+                average = mean(e["session"]["overall"] for e in group)
+                parts.append(f"{kind} ({len(group)}) scored {average:.1f}, problems {common}")
+            lines.append("- By kind of question: " + "; ".join(parts) + ".")
+
+        reactions: dict[str, list[int]] = {}
+        for e in picked:
+            signal = ((e.get("human") or {}).get("reaction") or {}).get("signal")
+            if signal and signal != "none":
+                reactions.setdefault(signal, []).append(e["idx"] + 1)
+        if reactions:
+            lines.append(
+                "- How the interviewer reacted to the candidate's own answers: "
+                + "; ".join(
+                    f"{signal} on exchange{'s' if len(idxs) != 1 else ''} "
+                    + ", ".join(map(str, idxs))
+                    for signal, idxs in sorted(reactions.items(), key=lambda kv: -len(kv[1]))
+                )
+                + "."
+            )
+
+        invented = sum(1 for e in picked if e["session"].get("invented_facts"))
+        if invented:
+            lines.append(
+                f"- Facts the profile does not support were invented in {invented} of {n} "
+                "answers (listed under each exchange)."
+            )
+
+        replays = [e["replays"]["baseline"][0] for e in picked]
+        full = [
+            (r.get("primary") or "").strip()
+            for r in replays
+            if not r.get("quick_only") and (r.get("primary") or "").strip()
+        ]
+        quick = [(r.get("quick") or "").strip() for r in replays if (r.get("quick") or "").strip()]
+        if full:
+            lines.append(
+                "- Measured on the session's full answers, against what verification allows: "
+                + _register_summary(full, ANSWER_BUDGET)
+                + "."
+            )
+        if quick:
+            lines.append(
+                "- Measured on the pre-answers: " + _register_summary(quick, QUICK_BUDGET) + "."
+            )
+        return "\n".join(lines)
 
     def _feedback(self, previous: dict, train: set[str]) -> str:
         """Why ``previous`` did not pass, told about the questions in ``train`` only: the ones
@@ -1675,6 +1836,61 @@ def _spoken(replay: dict) -> str:
 
 def _has_verdict(contract: str) -> bool:
     return "COMPLETE" in contract and "MORE" in contract
+
+
+_NEVER_ASKS = re.compile(r"\bnever\s+(?:ask|answer\s+with\s+a\s+question)\b", re.IGNORECASE)
+
+
+def _never_asks(contract: str) -> bool:
+    """Whether the contract keeps the rule that the model never asks the interviewer anything
+    (the answer's "never answer with a question", the pre-answer's "never ask anything")."""
+    return bool(_NEVER_ASKS.search(contract))
+
+
+def _budget(part: str) -> Budget:
+    return QUICK_BUDGET if part == "quick" else ANSWER_BUDGET
+
+
+def _registers(replays: list[dict], stage: str) -> list[dict]:
+    """The register of each replay's ``stage`` text that said anything. An empty one is a
+    lost comparison already; measuring it would only pull the averages down."""
+    return [register(r[stage]) for r in replays if (r.get(stage) or "").strip()]
+
+
+def _register_summary(texts: list[str], budget: Budget) -> str:
+    regs = [register(t) for t in texts]
+    return ", ".join(
+        f"{rule.label} {_fmt(mean(rule.value(r) for r in regs))} (at most {_fmt(rule.ceiling)})"
+        for rule in budget.rules
+    )
+
+
+def _fmt(value: float) -> str:
+    return f"{value:.0f}" if value == int(value) and value >= 10 else f"{value:.2g}"
+
+
+def _reaction_of(exchange: dict, transcript: Transcript) -> dict | None:
+    """How the interviewer took the candidate's real answer to ``exchange``, with what the
+    candidate had said, for the judge. None when it was not graded or there was no reaction."""
+    reaction = (exchange.get("human") or {}).get("reaction") or {}
+    if not reaction.get("signal") or reaction["signal"] == "none":
+        return None
+    return {
+        "signal": reaction["signal"],
+        "reading": reaction.get("reading", ""),
+        "evidence": reaction.get("evidence", ""),
+        "said": _clip(text_of(transcript, exchange["answer_turns"]), 400),
+    }
+
+
+def _family(provider: str, model: str) -> str:
+    """The model family behind a provider setting: Gemini is Google's; a routed model names
+    its vendor ("openai/gpt-oss-120b"); otherwise the provider stands for it."""
+    if provider == "gemini":
+        return "google"
+    if "/" in model:
+        return model.split("/", 1)[0].lower()
+    return provider
 
 
 def _shared_run(a: str, b: str) -> int:

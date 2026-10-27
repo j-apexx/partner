@@ -124,7 +124,10 @@ labelled `They:` / `You:`, you map them. The run then shows live, beside the tra
 - it grades each of your answers from the interviewer's reaction, highlighting what drove each
   grade;
 - it replays the interview through your prompt set and grades what the session would have said;
-- it rewrites the set and verifies the rewrite on fresh replays, judged blind.
+- it rewrites the set and verifies the rewrite on fresh replays, judged blind and measured for
+  how they sound: an answer that reads like documentation -- exact figures, version numbers, a
+  product name in every sentence -- makes an interviewer suspicious rather than impressed, so a
+  rewrite cannot pass by sounding more like one.
 
 You can steer it with notes, pause or cancel it, and approve or reject the result. Applying
 keeps the old version, and the prompt set editor's **History** restores it. See

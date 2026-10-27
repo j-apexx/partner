@@ -16,25 +16,43 @@ Two rules recur and are load-bearing:
   interview that is the answer that goes wrong on the follow-up. And the rewriter may only
   change *how* answers are given, never add facts: those belong in the profile, so it suggests
   them separately.
+- **An answer has to sound said, not read.** The interviews are with people, and the candidate
+  reads the answer off a screen seconds after it appears. Exact figures, decimals, version
+  numbers, feature lists and a product name in every sentence are the register of
+  documentation; an interviewer hears it as recited and doubts the rest. A model judging
+  answers likes that register, so the rubric names it as a fault (``credibility``), the grader
+  gets tags for it, the judge is shown each answer's measured counts, and the gate measures
+  them (see ``gate.py``), so a rewrite cannot win by being more encyclopaedic.
 """
 
 from __future__ import annotations
 
+from coach.gate import describe, register
 from coach.transcript import Transcript, text_of
 
 RUBRIC = """\
-Score on five dimensions, each 1-10, then an overall 1-10 (your judgement, not an average):
+Score on six dimensions, each 1-10, then an overall 1-10 (your judgement, not an average):
 
 - directness: answers the question that was actually asked, and early -- the first sentence or
   two carry the answer, not a preamble.
 - depth: technical depth and accuracy for the role's level; real mechanisms, correct details,
-  no confident wrong ones.
-- specificity: concrete evidence -- named systems, numbers, a real example -- that is true to
-  the candidate's own history.
+  no confident wrong ones. The depth a senior carries in their head, not a manual's: the right
+  mechanism explained plainly beats a feature list.
+- specificity: concrete evidence true to the candidate's own history -- a real example, the
+  system it happened on, one or two rounded numbers that matter. More numbers is not more
+  specific.
 - structure: easy to follow when heard rather than read; the right length for the question; no
   rambling; nothing a person cannot say out loud (lists, headings, tables).
 - seniority: what marks a senior professional -- trade-offs and judgement, ownership, impact,
-  asking a clarifying question when the question really needs one.
+  knowing what the interviewer is really after; with an unclear question, answering the likely
+  reading and checking it at the end rather than stalling on it.
+- credibility: sounds like a person recalling their own work, out loud, from memory. Figures
+  rounded the way people remember them ("about 400 down to under 100", "roughly a third"),
+  only the tools the story needs, says what they are sure of and what they would check. Exact
+  figures, decimals, version numbers, feature lists and a product name in every sentence read
+  as recited from documentation: an interviewer hears that, suspects the answer is being read,
+  and doubts the rest. So between two true answers, the one that reads like documentation is
+  worse, however much it knows.
 
 Anchors: 1-3 poor, 4-5 weak, 6-7 solid, 8-9 strong senior answer, 10 exceptional."""
 
@@ -130,7 +148,9 @@ Grade one answer the candidate gave in this interview.
 
 The interviewer's reaction -- their next turn -- is evidence of how the answer landed: a
 follow-up that digs into what was said, praise, moving on briskly, a correction, or asking the
-same thing again. Weigh it, but remember a polite interviewer moves on from a weak answer too.
+same thing again. Doubt is a reaction too: asking where a figure came from, checking a detail,
+a sceptical "and you did that yourself?" says the answer sounded rehearsed or read rather than
+recalled. Weigh it, but remember a polite interviewer moves on from a weak answer too.
 Read the reaction into `reaction`; use "none" when there is no next turn.
 
 Highlights point at the transcript: copy each quote word for word from the candidate's answer
@@ -188,8 +208,17 @@ Also:
   not facts about the candidate.
 - verdict_right: if the pre-answer claimed to be the whole answer, was it right? If it said
   more was needed, was it right? null when it gave no verdict.
+- failure_tags: every pattern that applies. Among them: over_precise for figures a person
+  would not carry in their head (decimals, exact counts, version numbers); sounds_scripted for
+  an answer that reads like a prepared statement or documentation rather than recall;
+  name_dropping for more tools and products than the story needs; overconfident for certainty
+  about details the profile or the question does not support.
 - senior_answer: what a strong senior candidate with this profile would say, as speech, at the
-  length the question deserves. It may only use facts from the profile."""
+  length the question deserves. It may only use facts from the profile, and it sounds like
+  recall: rounded figures, few names, plain mechanisms.
+
+Each of the assistant's answers comes with measured counts (words, numbers, names). They are
+measured, not estimated: use them rather than an impression of length and detail."""
     question = text_of(transcript, exchange["question_turns"])
     verdict = replay.get("verdict")
     verdict_text = (
@@ -206,12 +235,14 @@ Also:
         + "\n</conversation_so_far>",
         f"<question>\n{question}\n</question>",
         f'<assistant_pre_answer verdict="{verdict_text}">\n{replay.get("quick", "").strip()}'
-        "\n</assistant_pre_answer>",
+        f"\n{_measured(replay.get('quick', ''))}\n</assistant_pre_answer>",
         "<assistant_full_answer>\n"
         + (
             "(none -- the pre-answer ended the answer)"
             if replay.get("quick_only")
-            else replay.get("primary", "").strip() or "(none)"
+            else (replay.get("primary", "").strip() or "(none)")
+            + "\n"
+            + _measured(replay.get("primary", ""))
         )
         + "\n</assistant_full_answer>",
         "<what_the_candidate_really_said>\n"
@@ -235,6 +266,28 @@ def _tail(text: str, limit: int = 6000) -> str:
     return text if len(text) <= limit else "...\n" + text[-limit:]
 
 
+def _measured(text: str) -> str:
+    """The answer's measured register, for a grader or judge to check against."""
+    return f"(measured: {describe(register(text))})" if text.strip() else "(measured: nothing)"
+
+
+def _reaction_block(reaction: dict | None) -> str | None:
+    """How this interviewer took the candidate's own answer at this point, for the judge."""
+    if not reaction or reaction.get("signal") in (None, "none"):
+        return None
+    lines = [
+        "<how_this_interviewer_reacted>",
+        f"To what the candidate really said here, the interviewer was {reaction['signal']}: "
+        f"{reaction.get('reading', '').strip()}",
+    ]
+    if reaction.get("evidence"):
+        lines.append(f'Their words: "{reaction["evidence"].strip()}"')
+    if reaction.get("said"):
+        lines.append(f"What the candidate had said: {reaction['said'].strip()}")
+    lines.append("</how_this_interviewer_reacted>")
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------------ rewriting
 
 
@@ -247,6 +300,7 @@ def rewrite(
     notes: list[str],
     feedback: str | None,
     keep_verdict: bool,
+    keep_never_ask: bool = False,
 ) -> tuple[str, str]:
     verdict_rule = (
         "- The pre-answer prompt asks the model to start with a verdict line, COMPLETE or MORE, "
@@ -255,6 +309,14 @@ def rewrite(
         if keep_verdict
         else ""
     )
+    if keep_never_ask:
+        verdict_rule += (
+            "- The prompts tell the model never to ask the interviewer anything: the pre-answer "
+            "never, the answer only as one short check on its last line after a full answer. "
+            "Keep those rules as they are. The candidate reads the pre-answer aloud the moment "
+            "it appears, and a question back hands the floor over just as the real answer "
+            "arrives; the rubric's seniority does not want a question back either.\n"
+        )
     system = f"""You improve the prompts of an AI interview assistant.
 
 The assistant listens to a live job interview and suggests what the candidate should say. Each
@@ -267,14 +329,17 @@ rewrite:
 - quick_contract: for the short pre-answer the candidate can start saying immediately.
 
 You are given the current two contracts and findings from replaying a real interview through
-them: how each suggested answer was graded, what went wrong, and what a strong senior candidate
-would have said. Rewrite the contracts so that the assistant's answers get closer to that senior
-answer on interviews in general -- not just this one.
+them. The findings open with the patterns across the questions picked for this round -- which
+failures recur, in which kinds of question, how the interviewer reacted, and what the replayed
+answers measured -- and then go through the exchanges: how each suggested answer was graded,
+what went wrong, and what a strong senior candidate would have said. Rewrite the contracts so
+that the assistant's answers get closer to that senior answer on interviews in general -- not
+just this one.
 
 Rules:
 - Change how answers are given: what to lead with, length, structure for speech, depth, how to
-  use the candidate's notes, when to ask back. Fix the patterns behind the failures; do not
-  patch single questions.
+  use the candidate's notes. Fix the patterns behind the failures; do not patch single
+  questions.
 - Add no facts about the candidate, the company or this interview. Facts the answers lacked
   belong in the candidate's notes: put them in profile_suggestions instead.
 - Keep what already works. A finding that is not a pattern is not a reason to change anything.
@@ -282,6 +347,12 @@ Rules:
 - Do not repeat or paraphrase the brief; the contracts are added after it. Never quote it.
 {verdict_rule}- Answers are spoken aloud: no markdown, lists, headings or tables in what
   the contracts ask for.
+- Answers are read aloud by a person to a person, and have to sound recalled rather than read.
+  Verification measures every replayed answer -- words, numbers per hundred words, product
+  names per hundred words, decimal percentages, version numbers, sentences over thirty words --
+  and a rewrite that raises any of them fails, however well its answers score. Never ask for
+  more figures, more names or more detail as such; ask for rounded figures, the few names the
+  story needs, plain mechanisms and short sentences.
 - Each contract stays under 6000 characters.
 
 In the changelog, say what you changed, why, and which exchange numbers it addresses."""
@@ -308,7 +379,15 @@ In the changelog, say what you changed, why, and which exchange numbers it addre
 # ------------------------------------------------------------------ verification
 
 
-def judge(*, profile: str, context: str, question: str, a: dict, b: dict) -> tuple[str, str]:
+def judge(
+    *,
+    profile: str,
+    context: str,
+    question: str,
+    a: dict,
+    b: dict,
+    reaction: dict | None = None,
+) -> tuple[str, str]:
     system = f"""{_ROLE}
 
 Two AI-suggested answers to the same interview question follow, A and B. Each has a short
@@ -327,8 +406,17 @@ adopted separately, so judge them separately:
 {RUBRIC}
 
 Judge only what is said: ignore which is first, and do not prefer the longer one for being
-longer. An answer that invents facts about the candidate's history (anything the profile does not
-support) is worse than a plainer true one. Say "tie" only when you genuinely cannot separate them.
+longer, nor the one with more figures and names for having them -- a person says these aloud to
+a person, and the one that sounds recalled beats the one that sounds read. Each answer carries
+measured counts (words, numbers, names); use them rather than an impression. An answer that
+invents facts about the candidate's history (anything the profile does not support) is worse
+than a plainer true one. Say "tie" only when you genuinely cannot separate them.
+
+You may be shown how this interviewer reacted to what the candidate really said at this point.
+That is evidence of what this interviewer probes and doubts: an answer that would draw the same
+scepticism or the same correction is worse, and one that would have satisfied the follow-up is
+better. It is not a verdict on either answer.
+
 a_verdict_right / b_verdict_right: was each pre-answer right about whether it was the whole
 answer? null when it gave no verdict."""
 
@@ -341,26 +429,28 @@ answer? null when it gave no verdict."""
             if verdict is False
             else "gave no verdict"
         )
+        primary = replay.get("primary", "").strip()
         full = (
             "(none -- the pre-answer ended the answer)"
             if replay.get("quick_only")
-            else replay.get("primary", "").strip() or "(none)"
+            else (primary or "(none)") + "\n" + _measured(primary)
         )
+        quick = replay.get("quick", "").strip()
         return (
-            f"<answer_{name}>\nPre-answer ({said}):\n{replay.get('quick', '').strip()}\n\n"
+            f"<answer_{name}>\nPre-answer ({said}):\n{quick}\n{_measured(quick)}\n\n"
             f"Full answer:\n{full}\n</answer_{name}>"
             if not replay.get("quick_error")
             else f"<answer_{name}>\nPre-answer: (none -- it never arrived; its provider failed, "
             f"so leave the pre-answers tied)\n\nFull answer:\n{full}\n</answer_{name}>"
         )
 
-    user = "\n\n".join(
-        [
-            _profile_block(profile),
-            f"<conversation_so_far>\n{_tail(context)}\n</conversation_so_far>",
-            f"<question>\n{question}\n</question>",
-            block("A", a),
-            block("B", b),
-        ]
-    )
-    return system, user
+    parts = [
+        _profile_block(profile),
+        f"<conversation_so_far>\n{_tail(context)}\n</conversation_so_far>",
+        f"<question>\n{question}\n</question>",
+    ]
+    reacted = _reaction_block(reaction)
+    if reacted:
+        parts.append(reacted)
+    parts += [block("A", a), block("B", b)]
+    return system, "\n\n".join(parts)

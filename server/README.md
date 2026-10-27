@@ -391,27 +391,48 @@ The run then goes through these phases (`coach/runner.py`):
    are questions. *Checkpoint:* the user confirms, merges or removes them
    (`confirm_exchanges`).
 2. **Overview** of the whole interview.
-3. **Grading** each of your answers on a 1–10 rubric. The interviewer's reaction is the
-   evidence, and quotes are highlighted back onto the transcript. *Checkpoint:* the user can
-   override a grade or add a note (`override`), then carries on (`review_done`).
+3. **Grading** each of your answers on a 1–10 rubric of six dimensions: directness, depth,
+   specificity, structure, seniority and *credibility* -- whether it sounds recalled from
+   memory rather than read from documentation. These are interviews with people, and an
+   answer full of exact figures, version numbers and product names makes an interviewer
+   suspicious, not impressed; the rubric says so, and the grader has tags for it
+   (`over_precise`, `sounds_scripted`, `name_dropping`, `overconfident`). The interviewer's
+   reaction is the evidence, doubt included, and quotes are highlighted back onto the
+   transcript. *Checkpoint:* the user can override a grade or add a note (`override`), then
+   carries on (`review_done`).
 4. **Replay.** Each question is replayed through a real headless `Session` under the set
    (`coach/replay.py`): the same stages, models and keys as a live ask. The session's answer is
-   graded the same way, and also checked for facts the profile does not support. A replay the
-   provider failed is retried, then left out; it is never graded as a bad answer.
-   *Checkpoint:* the user picks the questions the first round learns from (`new_round` with
-   `selected`, the question numbers; all of them when left out).
-5. **Rewrite & verify,** one round at a time. The coach rewrites both contracts from patterns
-   across the picked questions, never from one interview's facts; the questions not picked are
-   held out, never shown to the rewriter. Facts the profile lacked become *profile
-   suggestions*, which are never applied for you. Each rewrite is replayed against the current
-   set, twice per question, and judged blind with the order swapped. A prompt passes if
-   `coach/gate.py` passes it:
+   graded the same way, checked for facts the profile does not support, and measured -- words,
+   numbers and names per hundred words, decimal percentages, version numbers, sentences too
+   long for a breath -- with the counts shown to the grader. A replay the provider failed is
+   retried, then left out; it is never graded as a bad answer. The run's log says when the
+   coach's model is of the same family as the answers' (both default to Gemini), since a model
+   leans towards its own family's answers. *Checkpoint:* the user picks the questions the first
+   round learns from (`new_round` with `selected`, the question numbers; all of them when left
+   out).
+5. **Rewrite & verify,** one round at a time. The rewriter is shown the patterns across the
+   picked questions first -- which problems recur and in which kinds of question, how the
+   interviewer reacted, what the replays measured against the gate's ceilings -- then each
+   exchange with its pre-answer and full answer apart, since each has its own prompt. It
+   rewrites both contracts from those patterns, never from one interview's facts; the
+   questions not picked are held out, never shown to the rewriter. Facts the profile lacked
+   become *profile suggestions*, which are never applied for you. A rewrite that drops the
+   pre-answer's verdict line, or either prompt's rule never to ask the interviewer anything, is
+   refused before it is replayed. Each rewrite is replayed against the current set, twice per
+   question, and judged blind with the order swapped; the judge is shown each answer's
+   measured counts and how this interviewer reacted to the candidate's own answer, as evidence
+   of what they probe and doubt. A prompt passes if `coach/gate.py` passes it:
    - it wins at least 60% of decided comparisons;
    - the mean score is up by at least 0.5;
    - no question drops by more than 1.5;
-   - the held-out questions (those not picked for the round, if any) do not get worse;
+   - the held-out questions (those not picked for the round, if any) do not get worse, within
+     0.25 of judge noise;
    - the quick verdict line still parses;
-   - no markdown creeps in.
+   - no markdown creeps in;
+   - the answers have not drifted towards recital: no longer, no more numbers, decimals,
+     version numbers or product names, and no more over-long sentences than before, and never
+     many. The judge is a model and models like the register of documentation; this is what
+     stops a rewrite winning by sounding more like one.
 
    The newest exchanges from this set's earlier runs are re-verified too, so a run cannot undo
    an earlier gain. *Checkpoint* after each round: `new_round` (with its own `selected`; the
@@ -440,7 +461,7 @@ the dashboard's Settings page under "Interview Coach":
 
 | setting | default | notes |
 | --- | --- | --- |
-| `coach_provider` | `gemini` | `gemini`, `groq` or `openrouter`; another family than the answers' reduces self-preference in judging |
+| `coach_provider` | `gemini` | `gemini`, `groq` or `openrouter`; another family than the answers' reduces self-preference in judging, and a run says in its log when they match |
 | `coach_model` | empty | empty means `COACH_DEFAULT_MODELS` for the provider; on Gemini that is a Flash model, because Pro models have no free-tier quota |
 | `coach_reasoning_effort` | `high` | sent as `reasoning_effort` |
 | `coach_timeout_s` | `240` | one coach request, whole |

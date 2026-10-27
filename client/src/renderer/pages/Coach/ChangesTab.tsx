@@ -635,6 +635,7 @@ function Verification({ round, part, gate }: { round: CoachRound; part: CoachPar
           <Metric label="Earlier runs" value={signed(m.regression_gain)} />
         )}
       </div>
+      {m.register ? <RegisterRow register={m.register} /> : null}
       {gate.reasons.length ? (
         <ul className="mt-2 list-inside list-disc text-[12px] text-red-300/90">
           {gate.reasons.map((reason) => (
@@ -671,6 +672,50 @@ function Verification({ round, part, gate }: { round: CoachRound; part: CoachPar
           </table>
         </details>
       ) : null}
+    </div>
+  )
+}
+
+/** What the gate measured on the answers themselves, the rewrite's against the current prompt's. */
+const REGISTER: { key: string; label: string; fmt: (v: number) => string }[] = [
+  { key: 'words', label: 'Words', fmt: (v) => v.toFixed(0) },
+  { key: 'numbers_per_100', label: 'Numbers /100 words', fmt: (v) => v.toFixed(1) },
+  { key: 'names_per_100', label: 'Names /100 words', fmt: (v) => v.toFixed(1) },
+  { key: 'decimals', label: 'Decimal %s', fmt: (v) => v.toFixed(1) },
+  { key: 'versions', label: 'Version numbers', fmt: (v) => v.toFixed(1) },
+  { key: 'long_sentence_rate', label: 'Long sentences', fmt: (v) => `${Math.round(v * 100)}%` },
+]
+
+function RegisterRow({ register }: { register: NonNullable<CoachGate['metrics']['register']> }) {
+  const rows = REGISTER.flatMap(({ key, label, fmt }) => {
+    const metric = register[key]
+    return metric && metric.candidate != null
+      ? [{ key, label, fmt, candidate: metric.candidate, baseline: metric.baseline, ceiling: metric.ceiling }]
+      : []
+  })
+  if (!rows.length) return null
+  return (
+    <div className="mt-2">
+      <p className="mb-1 text-[11px] text-zinc-500">
+        How its answers sound, measured: no more than before, and never much. An answer full of exact
+        figures and product names reads as recited.
+      </p>
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+        {rows.map(({ key, label, fmt, candidate, baseline, ceiling }) => {
+          const over = candidate > Math.max(baseline ?? 0, ceiling)
+          return (
+            <div key={key} className={`rounded-lg px-2.5 py-2 ${over ? 'bg-red-400/10' : 'bg-white/[0.03]'}`}>
+              <p className="text-[10.5px] uppercase tracking-wide text-zinc-500">{label}</p>
+              <p className={`font-mono text-[13px] ${over ? 'text-red-300' : 'text-zinc-100'}`}>
+                {fmt(candidate)}
+                <span className="ml-1.5 text-[10.5px] text-zinc-500">
+                  {baseline != null ? `was ${fmt(baseline)} · ` : ''}max {fmt(ceiling)}
+                </span>
+              </p>
+            </div>
+          )
+        })}
+      </div>
     </div>
   )
 }
