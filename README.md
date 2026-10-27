@@ -115,7 +115,8 @@ several of them under tag names, created from the server's and edited there. The
 answered under the set you pick, or the server's prompts if you pick "Server prompts". On the
 **Free plan** there is no picker, the server's prompts are always used, and their text is not
 shown to you. The gear in the title bar opens **Settings**: a Profile tab to change your
-name and password, and a Hotkeys tab to change every session hotkey (your name in the title bar
+name and password, a Plan tab showing your plan (read only; an administrator sets it), and a
+Hotkeys tab to change every session hotkey (your name in the title bar
 opens the Profile tab directly). Pressing Start closes
 every other window and leaves the **session overlay**: a small frameless panel, always on top,
 parked in the corner of the screen next to your meeting.

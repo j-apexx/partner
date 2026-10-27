@@ -1,5 +1,6 @@
 /**
- * Settings, in the main window: who you are (Profile) and the session's keys (Hotkeys).
+ * Settings, in the main window: who you are (Profile), what you are on (Plan), and the
+ * session's keys (Hotkeys).
  *
  * Opened from the gear in the title bar, or from your name beside it, which lands on Profile.
  * It takes the place of the dashboard's two columns rather than covering them, and Back -- or
@@ -7,6 +8,10 @@
  *
  * Profile changes your name and your password on the server. Changing the password signs the
  * account out everywhere else; this app is handed a fresh token and stays signed in.
+ *
+ * Plan shows the account's plan -- Free, Pro or Max -- and what each includes. It is read only:
+ * an administrator changes it on the dashboard. The tab re-reads the account when it opens, so
+ * a change made since sign-in shows up there.
  *
  * Hotkeys are this install's own, stored with its other settings, and registered globally when
  * a session starts -- so a change applies from the next session. Each is recorded by pressing
@@ -24,11 +29,11 @@ import {
   type HotkeyAction,
   type Hotkeys,
 } from '@shared/hotkeys'
-import type { Account } from '@shared/types'
+import type { Account, Plan } from '@shared/types'
 
 import { Banner, Button, Card, Field, inputStyles, messageOf, platform } from '../ui'
 
-export type SettingsTab = 'profile' | 'hotkeys'
+export type SettingsTab = 'profile' | 'plan' | 'hotkeys'
 
 /** The server's one password rule (`MIN_PASSWORD_CHARS` in `server/src/passwords.py`). */
 const MIN_PASSWORD_CHARS = 12
@@ -93,7 +98,13 @@ export function Settings({
           <h3 className="mb-4 text-[15px] font-semibold tracking-tight">
             {TABS.find(({ key }) => key === tab)?.label}
           </h3>
-          {tab === 'profile' ? <ProfileTab user={user} onUser={onUser} /> : <HotkeysTab />}
+          {tab === 'profile' ? (
+            <ProfileTab user={user} onUser={onUser} />
+          ) : tab === 'plan' ? (
+            <PlanTab user={user} onUser={onUser} />
+          ) : (
+            <HotkeysTab />
+          )}
         </div>
       </div>
     </div>
@@ -109,6 +120,18 @@ const TABS: readonly { key: SettingsTab; label: string; icon: React.ReactNode }[
       <>
         <circle cx="8" cy="5.5" r="2.75" />
         <path d="M2.75 13.75c.5-2.6 2.6-4.25 5.25-4.25s4.75 1.65 5.25 4.25" />
+      </>
+    ),
+  },
+  {
+    key: 'plan',
+    label: 'Plan',
+    // Three stacked layers.
+    icon: (
+      <>
+        <path d="M8 2.25l5.75 3L8 8.25l-5.75-3L8 2.25z" />
+        <path d="M2.25 8.25L8 11.25l5.75-3" />
+        <path d="M2.25 11.25L8 14.25l5.75-3" />
       </>
     ),
   },
@@ -289,6 +312,46 @@ function PasswordForm({ onUser }: { onUser: (user: Account) => void }) {
         </Button>
       </form>
     </Card>
+  )
+}
+
+// ---------------------------------------------------------------- Plan
+
+/** Each plan, in order, with what it adds. Prompt sets are the one thing that differs today. */
+const PLAN_INFO: readonly { plan: Plan; name: string; includes: string }[] = [
+  { plan: 'free', name: 'Free', includes: 'Answers written under the server’s prompts.' },
+  { plan: 'pro', name: 'Pro', includes: 'Your own prompt sets, picked before each session.' },
+  { plan: 'max', name: 'Max', includes: 'Your own prompt sets, picked before each session.' },
+]
+
+function PlanTab({ user, onUser }: { user: Account; onUser: (user: Account) => void }) {
+  // What the server says now, not what it said at sign-in: an administrator may have changed
+  // the plan since. A failure is not worth a banner; the stored copy stands.
+  useEffect(() => {
+    void window.ms.auth.refresh().then(onUser, () => undefined)
+  }, []) // Once per opening of the tab.
+
+  const plan: Plan = user.plan ?? 'free'
+
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-zinc-500">An administrator sets your plan.</p>
+      <Card className="divide-y divide-white/[0.06]">
+        {PLAN_INFO.map(({ plan: option, name, includes }) => (
+          <div key={option} className="flex items-center gap-3 px-4 py-3">
+            <div className="min-w-0 flex-1">
+              <p className={`text-sm font-medium ${option === plan ? 'text-zinc-100' : 'text-zinc-400'}`}>{name}</p>
+              <p className="mt-0.5 text-xs text-zinc-500">{includes}</p>
+            </div>
+            {option === plan ? (
+              <span className="shrink-0 rounded-full bg-accent-500/20 px-2 py-0.5 text-[11px] font-semibold text-accent-300">
+                Current plan
+              </span>
+            ) : null}
+          </div>
+        ))}
+      </Card>
+    </div>
   )
 }
 
