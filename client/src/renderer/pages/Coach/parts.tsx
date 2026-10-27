@@ -71,6 +71,7 @@ export function Stepper({ phase, status }: { phase: string; status: CoachStatus 
       {STEPS.map((step, i) => {
         const done = i < current || (status === 'completed' && phase === 'done')
         const here = i === current && status !== 'completed'
+        const spinning = here && status === 'running'
         const tone = done
           ? 'text-emerald-300'
           : here
@@ -85,10 +86,16 @@ export function Stepper({ phase, status }: { phase: string; status: CoachStatus 
             {i > 0 ? <span className={`h-px w-4 ${done || here ? 'bg-white/20' : 'bg-white/[0.06]'}`} /> : null}
             <span className={`flex items-center gap-1 font-medium ${tone}`}>
               <span
-                className={`flex h-4 w-4 items-center justify-center rounded-full text-[9px] ring-1 ring-inset ${
-                  done ? 'bg-emerald-500/15 ring-emerald-500/30' : here ? 'ring-current' : 'ring-white/10'
+                className={`relative flex h-4 w-4 items-center justify-center rounded-full text-[9px] ring-1 ring-inset ${
+                  done ? 'bg-emerald-500/15 ring-emerald-500/30' : spinning ? 'ring-white/10' : here ? 'ring-current' : 'ring-white/10'
                 }`}
               >
+                {spinning ? (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-transparent border-t-current border-r-current motion-reduce:animate-none"
+                  />
+                ) : null}
                 {done ? '✓' : i + 1}
               </span>
               {step.title}
