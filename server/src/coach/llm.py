@@ -28,6 +28,7 @@ from typing import Any, Protocol, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from answers import AnswerError, OpenAICompatibleAnswerEngine
+from keypool import KeyPool
 from runtime import LlmRuntime
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,10 @@ T = TypeVar("T", bound=BaseModel)
 
 #: The longest a rate-limited call waits before trying again, whatever the provider says.
 RATE_LIMIT_MAX_WAIT_S = 90.0
+
+#: Failures a wait can fix, as long as the pool still has a key that is not spent: with several
+#: keys, the last one tried may be out for the day while another is only out for the minute.
+_WAITABLE = frozenset({"answer_rate_limited", "answer_quota"})
 
 #: Called with each piece of a reply as it streams, for the live view.
 OnText = Callable[[str], Awaitable[None] | None]
@@ -114,10 +119,13 @@ class CoachLlm:
     engine: _Engine
     timeout_s: float
     usage: Usage = field(default_factory=Usage)
-    #: Seconds to wait before each retry of a rate-limited call, when the provider does not say
-    #: (it usually does, and that is used instead, up to ``RATE_LIMIT_MAX_WAIT_S``). A run is a
-    #: background job: waiting out a free-tier minute beats failing a phase over it.
-    rate_limit_waits: tuple[float, ...] = (20.0, 45.0, 60.0)
+    #: The provider's keys, to ask how long until one is free and whether all are spent.
+    pool: KeyPool | None = None
+    #: Seconds to wait before each retry of a rate-limited call, when neither the pool nor the
+    #: provider knows better (they usually do, and that is used instead, up to
+    #: ``RATE_LIMIT_MAX_WAIT_S``). A run is a background job: waiting out a free-tier minute
+    #: beats failing a phase over it, and a burst of judgments can need a few minutes.
+    rate_limit_waits: tuple[float, ...] = (20.0, 30.0, 45.0, 60.0, 60.0, 60.0)
     #: Downgraded once per model when the provider refuses structured output, so the next call
     #: does not pay for the same 400.
     _format_mode: str = "json_schema"
@@ -174,10 +182,11 @@ class CoachLlm:
             except AnswerError as exc:
                 if exc.code == "answer_bad_request" and self._downgrade(exc):
                     continue
-                if exc.code == "answer_rate_limited" and waits:
-                    fallback = waits.pop(0)
-                    wait = min(exc.retry_after or fallback, RATE_LIMIT_MAX_WAIT_S)
-                    logger.info("%s rate limited the coach; waiting %.0fs", self.description, wait)
+                if exc.code in _WAITABLE and waits and not self._spent(exc):
+                    wait = self._wait(exc, waits.pop(0))
+                    logger.info(
+                        "%s limited the coach (%s); waiting %.0fs", self.description, exc.code, wait
+                    )
                     await asyncio.sleep(wait)
                     continue
                 self.usage.failures += 1
@@ -188,6 +197,19 @@ class CoachLlm:
                     "timeout", f"the coach model took longer than {self.timeout_s:.0f}s"
                 ) from exc
             return "".join(parts)
+
+    def _spent(self, exc: AnswerError) -> bool:
+        """Whether no wait short of tomorrow will help."""
+        if self.pool is not None:
+            return self.pool.spent()
+        return exc.code != "answer_rate_limited"
+
+    def _wait(self, exc: AnswerError, fallback: float) -> float:
+        """How long until a key is worth asking again: the soonest cooldown in the pool, which
+        holds each key's own retry delay, else what the provider said, else ``fallback``."""
+        ready = self.pool.ready_in() if self.pool is not None else 0.0
+        wait = ready or exc.retry_after or fallback
+        return min(max(wait, 1.0), RATE_LIMIT_MAX_WAIT_S)
 
     def _downgrade(self, exc: AnswerError) -> bool:
         """Step down from a schema to JSON mode to nothing, once each, on a 400 about it."""
@@ -223,11 +245,13 @@ def build_coach_model(run: LlmRuntime) -> CoachModel | None:
         # A thinking model can say nothing for a long time before its first token.
         stall_timeout_s=settings.coach_timeout_s,
         retries=1,
-        key_attempts=3,
+        # Every key before giving up: a run is a background job, and the key that answers may
+        # well be the fifth. The live answers keep their smaller budget, where seconds count.
+        key_attempts=len(pool),
         reasoning_effort=settings.coach_reasoning_effort,
         model_setting="coach_model",
     )
-    return CoachLlm(engine=engine, timeout_s=settings.coach_timeout_s)
+    return CoachLlm(engine=engine, timeout_s=settings.coach_timeout_s, pool=pool)
 
 
 # ------------------------------------------------------------------ JSON

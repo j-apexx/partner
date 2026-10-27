@@ -302,6 +302,23 @@ class KeyPool:
         )
         return True
 
+    def ready_in(self) -> float:
+        """Seconds until some key is back in rotation: 0 when one is in rotation now."""
+        now = self._clock()
+        waits = [(k.cooling_until or now) - now if k.cooling(now) else 0.0 for k in self._keys]
+        return max(0.0, min(waits)) if waits else 0.0
+
+    def spent(self) -> bool:
+        """Whether every key is out for something a short wait will not fix.
+
+        True when each key is cooling as exhausted or rejected. A single rate-limited key among
+        them means a background job is better off waiting a minute than giving up.
+        """
+        now = self._clock()
+        return bool(self._keys) and all(
+            k.cooling(now) and k.state in ("exhausted", "rejected") for k in self._keys
+        )
+
     def clear_cooldown(self, key_fingerprint: str) -> bool:
         """Put a key back in rotation now, for an operator who has just fixed the billing."""
         key = self._by_fingerprint.get(key_fingerprint)

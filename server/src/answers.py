@@ -25,9 +25,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -65,6 +66,72 @@ _REGION_MARKERS = (
 def _is_region(detail: str) -> bool:
     lowered = detail.lower()
     return any(marker in lowered for marker in _REGION_MARKERS)
+
+
+def _json_or_none(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _error_object(payload: Any) -> dict | None:
+    """The ``error`` object of a provider's error body. Gemini's OpenAI-compatible endpoint
+    wraps it in a one-element list; everyone else sends it bare."""
+    if isinstance(payload, list) and payload:
+        payload = payload[0]
+    if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+        return payload["error"]
+    return None
+
+
+def _seconds(value: Any) -> float | None:
+    """A protobuf duration such as ``"37s"`` or ``"1.5s"`` as seconds."""
+    if not isinstance(value, str) or not value.endswith("s"):
+        return None
+    try:
+        return max(0.0, float(value[:-1]))
+    except ValueError:
+        return None
+
+
+def google_quota(payload: Any) -> tuple[str | None, float | None]:
+    """Which Google limit a 429 hit, and when Google says to come back.
+
+    Gemini words every 429 the same way -- "You exceeded your current quota, please check your
+    plan and billing details" -- whether the key went too fast this minute or used up its day.
+    Only the structured details tell them apart: a ``QuotaFailure`` whose ``quotaId`` names the
+    window, and a ``RetryInfo`` with the delay. Read by the word "billing" alone, a per-minute
+    limit looked like a spent account and benched the key for fifteen minutes.
+
+    Returns ``("day" | "minute" | "none" | None, delay)``. ``"none"`` is a limit of zero: this
+    model has no free quota on this key at all, which no wait fixes. ``None`` is not a Google
+    quota error, or one without details.
+    """
+    error = _error_object(payload)
+    if error is None:
+        return None, None
+    window: str | None = None
+    delay: float | None = None
+    for detail in error.get("details") or ():
+        if not isinstance(detail, dict):
+            continue
+        kind = str(detail.get("@type", ""))
+        if kind.endswith("RetryInfo"):
+            delay = _seconds(detail.get("retryDelay"))
+        elif kind.endswith("QuotaFailure"):
+            for violation in detail.get("violations") or ():
+                quota_id = str((violation or {}).get("quotaId", "")).lower()
+                if "perday" in quota_id:
+                    window = "day"
+                elif window is None and ("perminute" in quota_id or "persecond" in quota_id):
+                    window = "minute"
+    if window is None and error.get("status") == "RESOURCE_EXHAUSTED":
+        # No details to go by: a rate limit is the common case, and the one that lifts.
+        window = "minute"
+    if window is not None and re.search(r"\blimit: 0\b", str(error.get("message", ""))):
+        window = "none"
+    return window, delay
 
 
 #: Framing for the user turn. Not instructional -- what to say lives in the client's prompt
@@ -784,7 +851,20 @@ class OpenAICompatibleAnswerEngine:
                 f"{self._provider} rejected the API key ({status})",
                 status=status,
             )
-        if status == 402 or (status == 429 and _is_quota(detail)):
+        window, google_delay = (None, None)
+        if status == 429:
+            window, google_delay = google_quota(_json_or_none(response))
+        if window == "day" or window == "none":
+            # Gemini's own say-so, read off the quota it names rather than its wording.
+            why = (
+                "has used up its daily quota"
+                if window == "day"
+                else "has no free quota for this model (limit: 0)"
+            )
+            return AnswerError(
+                "answer_quota", f"{self._provider} says this key {why} ({detail})", status=status
+            )
+        if status == 402 or (status == 429 and window is None and _is_quota(detail)):
             # Out of credit rather than going too fast, which the key pool has to tell apart:
             # a rate limit lifts by itself in seconds, a spent account does not, and retrying
             # it on that cadence for the rest of the interview wastes a request per ask.
@@ -797,6 +877,8 @@ class OpenAICompatibleAnswerEngine:
             )
         if status == 429:
             retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            if retry_after is None:
+                retry_after = google_delay
             suffix = f", retry in {retry_after:.0f}s" if retry_after is not None else ""
             return AnswerError(
                 "answer_rate_limited",
@@ -827,14 +909,15 @@ class OpenAICompatibleAnswerEngine:
 
     @staticmethod
     def _detail(response: httpx.Response) -> str:
-        try:
-            payload = response.json()
-        except ValueError:
+        payload = _json_or_none(response)
+        if payload is None:
             return response.text[:200].strip() or "no detail"
-        error = payload.get("error") if isinstance(payload, dict) else None
-        if isinstance(error, dict):
+        error = _error_object(payload)
+        if error is not None:
             return str(error.get("message") or error)[:200]
-        return str(error or payload)[:200]
+        if isinstance(payload, dict) and payload.get("error"):
+            return str(payload["error"])[:200]
+        return str(payload)[:200]
 
     async def shutdown(self) -> None:
         if self._http is not None:

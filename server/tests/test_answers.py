@@ -661,6 +661,83 @@ async def test_a_spent_account_is_told_apart_from_a_rate_limit():
     assert p.health()[0].state == "exhausted"
 
 
+def _gemini_body(
+    quota_id: str | None,
+    message: str = "You exceeded your current quota, please check your plan and billing details.",
+) -> list:
+    details = [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "41s"}]
+    if quota_id:
+        details.insert(
+            0,
+            {
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [{"quotaId": quota_id}],
+            },
+        )
+    return [
+        {
+            "error": {
+                "code": 429,
+                "message": message,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": details,
+            }
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "state", "retry_after"),
+    [
+        (
+            _gemini_body("GenerateRequestsPerMinutePerProjectPerModel-FreeTier"),
+            "answer_rate_limited",
+            "rate_limited",
+            41.0,
+        ),
+        (
+            _gemini_body("GenerateContentInputTokensPerModelPerMinute-FreeTier"),
+            "answer_rate_limited",
+            "rate_limited",
+            41.0,
+        ),
+        # No details: the common case, and the one that lifts by itself.
+        (_gemini_body(None), "answer_rate_limited", "rate_limited", 41.0),
+        (
+            _gemini_body("GenerateRequestsPerDayPerProjectPerModel-FreeTier"),
+            "answer_quota",
+            "exhausted",
+            None,
+        ),
+        (
+            _gemini_body(
+                "GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                message="Quota exceeded for metric: x, limit: 0, model: gemini-pro",
+            ),
+            "answer_quota",
+            "exhausted",
+            None,
+        ),
+    ],
+)
+async def test_gemini_429s_are_read_by_the_quota_they_name(body, code, state, retry_after):
+    """Gemini says "quota ... billing" for every 429; only the details say which window."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=body)
+
+    p = KeyPool("gemini", ("k1",))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as excinfo:
+        await collect(eng)
+    await eng.shutdown()
+    assert excinfo.value.code == code
+    assert excinfo.value.retry_after == retry_after
+    assert p.health()[0].state == state
+    # The provider's sentence, not the Python repr of the list it came in.
+    assert "[{" not in str(excinfo.value)
+
+
 async def test_both_stages_share_one_providers_pool():
     """A limit the bridge ran into is one the answer proper must not walk straight back into."""
     seen: list[httpx.Request] = []
