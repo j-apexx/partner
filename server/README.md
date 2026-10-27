@@ -484,13 +484,10 @@ the server and its migrations cannot disagree about which database they mean. If
 missing; the server itself compares its applied revision against head at startup and **disables
 the Postgres half with a loud log line** rather than writing against a schema it does not match.
 
-**Backups.** `make backup` (or `scripts/backup-db.sh`, which cron can run) dumps the database
-with `pg_dump`, checks the dump reads back, optionally encrypts it with gpg
-(`MS_BACKUP_PASSPHRASE`), uploads it to Mega and keeps the newest `MS_BACKUP_KEEP` there. The
-upload needs MEGAcmd, Mega's own client: megatools can no longer log in, because Mega now asks
-every login for a proof of work it does not do. The settings, the install line and the restore
-command are at the top of the script. A dump carries the live provider keys (see the Admin API
-section), so encrypt it unless Mega's own encryption is enough.
+**Backups.** `python3 scripts/mega_db.py` asks whether to back up or import, then for a Mega
+account. A backup is a `pg_dump` uploaded to the root of the drive as `Partner` (the previous one
+goes to the Rubbish Bin); an import restores `Partner` over `MS_DATABASE_URL` in one transaction,
+after saving the current database to `~/meeting-support-backups/`. Stop the server first.
 
 Run Redis with `maxmemory-policy noeviction`. Under any evicting policy the live transcript can
 be thrown away mid-meeting and the model then reads a silently shortened one, with no error
