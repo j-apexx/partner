@@ -8,12 +8,15 @@
  * started -- not the profile as it is now, which may have been edited or deleted since. The
  * Transcript tab shows the stored finals in the order they were heard; whatever was still being
  * spoken when the session ended existed only as a caption and is not there.
+ *
+ * On the Max plan (`coach`), a finished session can be handed to the Interview Coach from here,
+ * and the coach runs already made from it are a click away.
  */
 
 import { useCallback, useEffect, useState } from 'react'
 
 import { SOURCE_MIC } from '@shared/protocol'
-import type { SessionDetail, TranscriptTurn } from '@shared/types'
+import type { CoachRunSummary, SessionDetail, TranscriptTurn } from '@shared/types'
 
 import { Banner, Button, Card, Dot, Spinner, messageOf } from '../ui'
 
@@ -24,12 +27,15 @@ export function SessionView({
   onBack,
   onDelete,
   revision = 0,
+  coach,
 }: {
   id: string
   onBack: () => void
   onDelete: (id: string) => void
   /** Changes when this session may have changed on the server, to read it again. */
   revision?: number
+  /** The Interview Coach, for an account that has it: start a run on this session, or open one. */
+  coach?: { start: (sessionId: string) => void; open: (runId: string) => void }
 }) {
   const [detail, setDetail] = useState<SessionDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -48,6 +54,20 @@ export function SessionView({
   useEffect(() => {
     void load()
   }, [load, revision])
+
+  // The coach runs made from this session, newest first.
+  const [coachRuns, setCoachRuns] = useState<CoachRunSummary[]>([])
+  useEffect(() => {
+    if (!coach) return
+    let stopped = false
+    window.ms.coach
+      .list()
+      .then((runs) => !stopped && setCoachRuns(runs.filter((run) => run.session_id === id)))
+      .catch(() => undefined)
+    return () => {
+      stopped = true
+    }
+  }, [coach !== undefined, id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Back on Escape, the way the editor closes.
   useEffect(() => {
@@ -92,21 +112,51 @@ export function SessionView({
             </p>
           </div>
         </div>
-        {confirmDelete ? (
-          <span className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
-            Delete this session?
-            <Button variant="danger" size="sm" onClick={() => onDelete(id)}>
+        <div className="flex shrink-0 items-center gap-2">
+          {coach && session && !confirmDelete ? (
+            <>
+              {coachRuns[0] ? (
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  title={coachRuns.length > 1 ? `${coachRuns.length} coach runs from this session` : undefined}
+                  onClick={() => coach.open(coachRuns[0]!.id)}
+                >
+                  {coachRuns.length > 1 ? 'Last coach run' : 'Coach run'}
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                disabled={session.live || session.turn_count === 0}
+                title={
+                  session.live
+                    ? 'The session is still going; coach it once it ends'
+                    : session.turn_count === 0
+                      ? 'Nothing was said in this session'
+                      : 'Grade this interview and tune a prompt set from it'
+                }
+                onClick={() => coach.start(id)}
+              >
+                Coach this interview
+              </Button>
+            </>
+          ) : null}
+          {confirmDelete ? (
+            <span className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
+              Delete this session?
+              <Button variant="danger" size="sm" onClick={() => onDelete(id)}>
+                Delete
+              </Button>
+              <Button variant="subtle" size="sm" onClick={() => setConfirmDelete(false)}>
+                Keep
+              </Button>
+            </span>
+          ) : (
+            <Button variant="danger" size="sm" onClick={() => setConfirmDelete(true)}>
               Delete
             </Button>
-            <Button variant="subtle" size="sm" onClick={() => setConfirmDelete(false)}>
-              Keep
-            </Button>
-          </span>
-        ) : (
-          <Button variant="danger" size="sm" onClick={() => setConfirmDelete(true)}>
-            Delete
-          </Button>
-        )}
+          )}
+        </div>
       </div>
 
       <div className="mb-3 flex gap-1 rounded-lg bg-white/[0.03] p-1 ring-1 ring-inset ring-white/[0.06]" role="tablist">

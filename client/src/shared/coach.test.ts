@@ -134,6 +134,7 @@ function run(): CoachRun {
     status: 'running',
     phase: 'intake',
     profile_title: 'Me',
+    session_id: null,
     profile_content: 'Backend engineer.',
     transcript: 'They: Q?\nYou: A.\nThey: Nice.',
     baseline: { answer_contract: 'a', quick_contract: 'q' },

@@ -6,6 +6,9 @@
  *
  * Three screens, in place of the dashboard's two columns as Settings is: the runs so far
  * (`CoachHome`), a new run (`NewRun`), and one run, live (`RunView`).
+ *
+ * A finished session's page opens it at a new run filled in from that session, or at one of the
+ * session's runs (`start`). Opened that way, Back from the first screen returns to the session.
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -18,22 +21,27 @@ import { NewRun } from './NewRun'
 import { RunView } from './RunView'
 import { BackButton, Score, StatusBadge, signed } from './parts'
 
-type Screen = { kind: 'home' } | { kind: 'new' } | { kind: 'run'; id: string }
+export type CoachScreen = { kind: 'home' } | { kind: 'new'; sessionId?: string } | { kind: 'run'; id: string }
 
-export function Coach({ onClose }: { onClose: () => void }) {
-  const [screen, setScreen] = useState<Screen>({ kind: 'home' })
+export function Coach({ onClose, start = { kind: 'home' } }: { onClose: () => void; start?: CoachScreen }) {
+  const [screen, setScreen] = useState<CoachScreen>(start)
+  // Opened from a session, the screen it opened on goes back to that session.
+  const fromSession = start.kind !== 'home'
+  const back = (from: CoachScreen) => (fromSession && from === start ? onClose() : setScreen({ kind: 'home' }))
 
   if (screen.kind === 'new') {
     return (
       <NewRun
-        onCancel={() => setScreen({ kind: 'home' })}
+        sessionId={screen.sessionId}
+        backLabel={fromSession && screen === start ? 'Back to the session' : 'Back to runs'}
+        onCancel={() => back(screen)}
         onStarted={(id) => setScreen({ kind: 'run', id })}
         onOpenRun={(id) => setScreen({ kind: 'run', id })}
       />
     )
   }
   if (screen.kind === 'run') {
-    return <RunView key={screen.id} runId={screen.id} onBack={() => setScreen({ kind: 'home' })} />
+    return <RunView key={screen.id} runId={screen.id} onBack={() => back(screen)} />
   }
   return (
     <CoachHome
@@ -142,6 +150,7 @@ function CoachHome({
                     </div>
                     <p className="mt-0.5 text-xs text-zinc-500">
                       {formatDate(run.created_at)}
+                      {run.session_id ? ' · from a recorded session' : ''}
                       {run.summary?.questions ? ` · ${run.summary.questions} questions` : ''}
                       {run.summary?.decision === 'applied'
                         ? ' · applied'

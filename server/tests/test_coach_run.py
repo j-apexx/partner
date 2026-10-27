@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from dataclasses import replace
 
 import pytest
 from conftest import (
@@ -21,6 +22,7 @@ from conftest import (
     FakeControlStore,
     FakePersistence,
     FakeTranscriber,
+    fake_meeting,
 )
 from fastapi.testclient import TestClient
 
@@ -36,7 +38,10 @@ from coach.schemas import (
     Rewrite,
     SessionGrade,
 )
+from coach.transcript import parse
 from config import LlmSettings, Settings
+from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
+from store.control import TurnRow
 
 VIEWER = "viewer@example.com"
 
@@ -590,3 +595,95 @@ def test_the_stream_refuses_strangers():
         with client.websocket_connect("/v1/coach/stream") as ws:
             ws.send_json({"type": "hello", "token": "nope", "run_id": str(uuid.uuid4())})
             assert ws.receive_json() == {"type": "error", "code": "not_authenticated"}
+
+
+def recorded(control, *, owner, ended=True, hidden=False, profile=True):
+    """A finished session of ``owner``'s, recorded with TRANSCRIPT's turns."""
+    detail = fake_meeting(owner=owner, ended=ended)
+    meeting = replace(
+        detail.meeting,
+        hidden_at=detail.meeting.started_at if hidden else None,
+        profile_id=None,
+        profile_title="Payments lead" if profile else None,
+        profile_content="Ten years of payments." if profile else None,
+    )
+    control.meetings[meeting.id] = replace(detail, meeting=meeting)
+    turns = []
+    for number, line in enumerate(TRANSCRIPT.strip().splitlines(), start=1):
+        speaker, text = line.split(": ", 1)
+        turns.append(
+            TurnRow(
+                turn_no=number,
+                source=SOURCE_SPEAKER if speaker == "They" else SOURCE_MIC,
+                text=text,
+                start_s=float(number),
+                end_s=number + 0.5,
+                reason="silence",
+                at=meeting.started_at,
+            )
+        )
+    control.turns[meeting.id] = turns
+    return meeting
+
+
+def test_a_run_can_start_from_a_finished_session():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        owner = control.accounts[VIEWER].account
+        meeting = recorded(control, owner=owner)
+        response = client.post(
+            "/v1/coach/runs",
+            json={"prompt_set_id": str(prompt_set.id), "session_id": str(meeting.id)},
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        run = response.json()
+        # The transcript and the profile are the session's, as recorded.
+        assert run["transcript"] == parse(TRANSCRIPT).text
+        assert (run["profile_title"], run["profile_content"]) == (
+            "Payments lead",
+            "Ten years of payments.",
+        )
+        assert run["session_id"] == str(meeting.id)
+        [summary] = client.get("/v1/coach/runs", headers=headers).json()["runs"]
+        assert summary["session_id"] == str(meeting.id)
+        command(client, headers, run["id"], type="cancel")
+        wait_for(client, headers, run["id"], finished)
+
+
+def test_a_session_run_keeps_a_profile_and_transcript_it_is_given():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        meeting = recorded(control, owner=control.accounts[VIEWER].account, profile=False)
+        run = start(client, headers, prompt_set, session_id=str(meeting.id))
+        assert run["profile_title"] == "Senior backend" and run["session_id"] == str(meeting.id)
+        command(client, headers, run["id"], type="cancel")
+        wait_for(client, headers, run["id"], finished)
+
+
+def test_a_session_that_is_not_yours_live_or_hidden_is_refused():
+    client, control, prompt_set, model = make()
+    with client:
+        headers = login(client)
+        mine = control.accounts[VIEWER].account
+        cases = [
+            (recorded(control, owner=uuid.uuid4()), 404, "unknown_session"),
+            (recorded(control, owner=mine, hidden=True), 404, "unknown_session"),
+            (recorded(control, owner=mine, ended=False), 409, "session_live"),
+            (recorded(control, owner=mine, profile=False), 422, "profile_required"),
+        ]
+        for meeting, status, code in cases:
+            response = client.post(
+                "/v1/coach/runs",
+                json={"prompt_set_id": str(prompt_set.id), "session_id": str(meeting.id)},
+                headers=headers,
+            )
+            assert (response.status_code, response.json()["detail"]["code"]) == (status, code)
+        missing = client.post(
+            "/v1/coach/runs",
+            json={"prompt_set_id": str(prompt_set.id), "profile": {"title": "t", "content": "c"}},
+            headers=headers,
+        )
+        assert missing.json()["detail"]["code"] == "transcript_required"

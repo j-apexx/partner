@@ -633,6 +633,7 @@ class PostgresControlStore:
                         CoachRun.created_at,
                         CoachRun.updated_at,
                         CoachRun.finished_at,
+                        CoachRun.options["session_id"].astext,
                     )
                     .where(CoachRun.user_id == owner_id)
                     .order_by(CoachRun.created_at.desc(), CoachRun.id)
@@ -653,6 +654,7 @@ class PostgresControlStore:
                 created_at=r[9],
                 updated_at=r[10],
                 finished_at=r[11],
+                session_id=uuid.UUID(r[12]) if r[12] else None,
             )
             for r in rows
         ]

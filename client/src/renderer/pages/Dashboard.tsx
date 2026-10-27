@@ -29,7 +29,7 @@ import { Banner, Button, Card, Field, RowDelete, Spinner, TitleBar, inputStyles,
 import { ProfileEditor, ProfileList } from './Profiles'
 import { PromptSetEditor, PromptSetPicker } from './PromptSets'
 import { Settings, type SettingsTab } from './Settings'
-import { Coach } from './Coach'
+import { Coach, type CoachScreen } from './Coach'
 import { SessionView, formatDate } from './SessionView'
 
 /** Development affordances are offered only where there is nothing to capture; see below. */
@@ -79,7 +79,7 @@ export function Dashboard({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile')
   // The Interview Coach (Max), in place of both columns like Settings.
-  const [coachOpen, setCoachOpen] = useState(false)
+  const [coach, setCoach] = useState<CoachScreen | null>(null)
   // The dialog that asks for a session ID to join.
   const [joinOpen, setJoinOpen] = useState(false)
   // Prompt sets, on Pro and Max only. `null` while loading, and on Free.
@@ -368,10 +368,11 @@ export function Dashboard({
         </TitleBarIcon>
       </TitleBar>
 
-      {coachOpen && !settingsOpen ? (
+      {coach && !settingsOpen ? (
         <Coach
+          start={coach}
           onClose={() => {
-            setCoachOpen(false)
+            setCoach(null)
             setSetsRevision((n) => n + 1)
           }}
         />
@@ -393,6 +394,14 @@ export function Dashboard({
                 revision={revision}
                 onBack={() => setOpenSession(null)}
                 onDelete={(id) => void removeSession(id)}
+                coach={
+                  hasCoach(user)
+                    ? {
+                        start: (sessionId) => setCoach({ kind: 'new', sessionId }),
+                        open: (id) => setCoach({ kind: 'run', id }),
+                      }
+                    : undefined
+                }
               />
             ) : (
               <SessionList
@@ -408,7 +417,7 @@ export function Dashboard({
           </section>
 
           <section className="col-span-2 flex min-h-0 flex-col gap-4">
-            {hasCoach(user) ? <CoachCard onOpen={() => setCoachOpen(true)} /> : null}
+            {hasCoach(user) ? <CoachCard onOpen={() => setCoach({ kind: 'home' })} /> : null}
             {paid ? (
               <PromptSetPicker
                 sets={promptSets}

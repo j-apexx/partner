@@ -1,7 +1,9 @@
 """The Interview Coach API, for Max accounts: start a run, watch it live, steer it, apply it.
 
 ``POST /v1/coach/runs`` starts a run on a profile, a They/You transcript and one of the
-account's prompt sets (see ``coach/`` for what a run does). The run works in the background;
+account's prompt sets (see ``coach/`` for what a run does). Naming one of the account's finished
+sessions as ``session_id`` takes the transcript, and the profile it was started with, from that
+session's record, and the run remembers where it came from. The run works in the background;
 the desktop client watches it over ``WS /v1/coach/stream``, which replays the run's stored
 events after the last one the client saw and then forwards new ones as they happen -- so a
 client that drops off and comes back misses nothing. Commands (confirm the questions, override
@@ -26,12 +28,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from auth import CoachDep, ControlDep, error
 from coach.registry import CoachRegistry, CoachUnavailable
 from coach.runner import day_ago
-from coach.transcript import TranscriptError, parse
+from coach.transcript import TranscriptError, from_turns, parse
 from routes.stream import BadToken, account_for
 from store.control import COACH_ACTIVE_STATUSES, CoachRunRow, CoachRunSummary
 from store.models import PROFILE_CONTENT_MAX, PROFILE_TITLE_MAX
 
 logger = logging.getLogger(__name__)
+
+#: Turns read per page when a run starts from a recorded session.
+TURN_PAGE = 2000
 
 router = APIRouter(prefix="/v1/coach", tags=["coach"])
 
@@ -51,10 +56,14 @@ class CreateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prompt_set_id: uuid.UUID
-    transcript: str
-    #: One of the account's saved profiles, or one given here (an imported file, say).
+    #: Required unless ``session_id`` is given, whose recorded transcript it then defaults to.
+    transcript: str | None = None
+    #: One of the account's saved profiles, or one given here (an imported file, say). With
+    #: neither, a ``session_id``'s profile as it was when that session started.
     profile_id: uuid.UUID | None = None
     profile: InlineProfile | None = None
+    #: One of the account's finished sessions: the interview this run is about.
+    session_id: uuid.UUID | None = None
     #: Run straight through without stopping at the two checkpoints.
     auto_run: bool = False
 
@@ -77,6 +86,7 @@ def summary_json(row: CoachRunSummary, *, active: bool) -> dict:
         "status": _shown_status(row.status, active),
         "phase": row.phase,
         "profile_title": row.profile_title,
+        "session_id": None if row.session_id is None else str(row.session_id),
         "summary": row.summary,
         "error": row.error,
         "applied_version_id": None
@@ -97,6 +107,7 @@ def run_json(row: CoachRunRow, *, active: bool) -> dict:
         "phase": row.phase,
         "profile_title": row.profile_title,
         "profile_content": row.profile_content,
+        "session_id": row.options.get("session_id"),
         "transcript": row.transcript,
         "baseline": {
             "answer_contract": row.baseline_answer_contract,
@@ -150,6 +161,25 @@ async def create_run(
     prompt_set = await control.get_prompt_set(body.prompt_set_id, owner_id=account.id)
     if prompt_set is None:
         raise error(404, "unknown_prompt_set", "no prompt set with that id")
+    meeting = None
+    raw = body.transcript
+    if body.session_id is not None:
+        detail = await control.get_meeting(body.session_id)
+        if (
+            detail is None
+            or detail.meeting.user_id != account.id
+            or detail.meeting.hidden_at is not None
+        ):
+            raise error(404, "unknown_session", "no session with that id")
+        meeting = detail.meeting
+        if meeting.live:
+            raise error(409, "session_live", "that session is still going; coach it once it ends")
+        if raw is None:
+            raw = await _session_transcript(control, meeting.id, account.id)
+            if not raw:
+                raise error(422, "empty_session", "that session has no transcript to coach")
+    if raw is None:
+        raise error(422, "transcript_required", "give a transcript or a session_id")
     if body.profile_id is not None:
         profile = await control.get_profile(body.profile_id, owner_id=account.id)
         if profile is None:
@@ -157,10 +187,13 @@ async def create_run(
         title, content = profile.title, profile.content
     elif body.profile is not None:
         title, content = body.profile.title.strip(), body.profile.content.strip()
+    elif meeting is not None and meeting.profile_content:
+        title = (meeting.profile_title or "Profile").strip()[:PROFILE_TITLE_MAX]
+        content = meeting.profile_content.strip()[:PROFILE_CONTENT_MAX]
     else:
         raise error(422, "profile_required", "give a profile_id or a profile")
     try:
-        transcript = parse(body.transcript)
+        transcript = parse(raw)
     except TranscriptError as exc:
         raise error(422, "bad_transcript", str(exc)) from exc
     row = await control.create_coach_run(
@@ -172,7 +205,10 @@ async def create_run(
         transcript=transcript.text,
         baseline_answer_contract=prompt_set.answer_contract,
         baseline_quick_contract=prompt_set.quick_contract,
-        options={"auto_run": body.auto_run},
+        options={
+            "auto_run": body.auto_run,
+            **({"session_id": str(meeting.id)} if meeting is not None else {}),
+        },
     )
     try:
         registry.start(row)
@@ -180,6 +216,20 @@ async def create_run(
         await control.update_coach_run(row.id, status="failed", error=str(exc), finished=True)
         raise error(503, "coach_unavailable", str(exc)) from exc
     return run_json(row, active=True)
+
+
+async def _session_transcript(control, meeting_id: uuid.UUID, owner_id: uuid.UUID) -> str:
+    """The session's stored finals, every page of them, as a They/You transcript."""
+    turns: list[tuple[int, str]] = []
+    after: int | None = None
+    while True:
+        page = await control.list_turns(
+            meeting_id, limit=TURN_PAGE, after_turn_no=after, owner_id=owner_id
+        )
+        turns.extend((turn.source, turn.text) for turn in page)
+        if len(page) < TURN_PAGE:
+            return from_turns(turns)
+        after = page[-1].turn_no
 
 
 @router.get("/runs")

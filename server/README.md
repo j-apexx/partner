@@ -372,8 +372,19 @@ Hosted model ids are retired on short notice. A dead one returns 404, which is r
 
 On the Max plan (`COACH_PLANS`), a user can hand the server an interview they had and a prompt
 set, and get the set back improved, with evidence that it is better. A run takes a profile, a
-transcript labelled `They:` / `You:` and one of the user's prompt sets, and goes through these
-phases (`coach/runner.py`):
+transcript labelled `They:` / `You:` and one of the user's prompt sets.
+
+It can also start from one of the user's finished sessions, named as `session_id` in
+`POST /runs`:
+- With no `transcript`, the server builds one from the session's stored finals, labelled from
+  the protocol's source table. Screen captures are left out.
+- With no profile, it uses the one the session was started with, as it was then.
+- The run keeps the session's id, and both the run and the run list return it, so a session
+  can find the runs made from it.
+- Someone else's session, or one its owner deleted, is a 404 `unknown_session`. A session
+  still going is a 409 `session_live`.
+
+The run then goes through these phases (`coach/runner.py`):
 
 1. **Questions.** The transcript is split into exchanges: the interviewer's question, your
    answer, and the interviewer's next turn as the reaction. The coach marks which `They` turns

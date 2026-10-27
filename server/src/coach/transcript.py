@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Literal
+
+from meeting_protocol import SOURCE_LABELS
 
 Speaker = Literal["They", "You"]
 
@@ -120,6 +123,20 @@ def parse(raw: str) -> Transcript:
     if speakers != {"They", "You"}:
         raise TranscriptError('the transcript needs both "They:" and "You:" turns')
     return Transcript(text="\n".join(out), turns=tuple(turns))
+
+
+def from_turns(turns: Iterable[tuple[int, str]]) -> str:
+    """A recorded session's stored finals, ``(source, text)`` in order, as a They/You transcript
+    for :func:`parse`. The labels come from the protocol's own table, as the sessions API's do;
+    a source that is neither speaker (a screen capture, one this build does not know) is left
+    out, because the coach would read it as somebody talking."""
+    lines: list[str] = []
+    for source, text in turns:
+        speaker = SOURCE_LABELS.get(source)
+        text = " ".join(text.split())
+        if speaker in ("They", "You") and text:
+            lines.append(f"{speaker}: {text}")
+    return "\n".join(lines)
 
 
 def candidate_exchanges(transcript: Transcript) -> list[dict]:

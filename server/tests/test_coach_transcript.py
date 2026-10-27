@@ -7,10 +7,13 @@ import pytest
 from coach.transcript import (
     TranscriptError,
     candidate_exchanges,
+    from_turns,
     locate,
     parse,
     validate_exchanges,
 )
+from meeting_protocol import SOURCE_MIC, SOURCE_SPEAKER
+from transcript import SOURCE_SCREEN
 
 RAW = """\
 They: Thanks for joining. Tell me about yourself.
@@ -107,3 +110,27 @@ def test_locate_can_be_kept_to_one_span():
     t = parse(RAW)
     answer = t.turns[1]
     assert locate(t.text, "outbox", within=(answer.start, answer.end)) is None
+
+
+def test_a_recorded_session_becomes_a_transcript_without_its_screen_turns():
+    raw = from_turns(
+        [
+            (SOURCE_SPEAKER, "Tell me about the ledger."),
+            (SOURCE_SCREEN, "def ledger():\n    pass"),
+            (SOURCE_MIC, "It records every\nmoney movement."),
+            (SOURCE_MIC, "  "),
+            (SOURCE_MIC, "On Postgres."),
+            (SOURCE_SPEAKER, "Why Postgres?"),
+        ]
+    )
+    assert raw == (
+        "They: Tell me about the ledger.\n"
+        "You: It records every money movement.\n"
+        "You: On Postgres.\n"
+        "They: Why Postgres?"
+    )
+    assert [t.text for t in parse(raw).turns] == [
+        "Tell me about the ledger.",
+        "It records every money movement. On Postgres.",
+        "Why Postgres?",
+    ]

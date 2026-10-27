@@ -303,6 +303,8 @@ class CoachRunSummary:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    #: ``options["session_id"]``: the recorded session the run was started from, if any.
+    session_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

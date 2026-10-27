@@ -1056,6 +1056,9 @@ class FakeControlStore:
                 created_at=r.created_at,
                 updated_at=r.updated_at,
                 finished_at=r.finished_at,
+                session_id=uuid.UUID(r.options["session_id"])
+                if r.options.get("session_id")
+                else None,
             )
             for r in rows
         ]

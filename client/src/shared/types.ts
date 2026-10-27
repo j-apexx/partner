@@ -470,6 +470,8 @@ export interface CoachRunSummary {
   status: CoachStatus
   phase: CoachPhase
   profile_title: string
+  /** The recorded session the run was started from, if any. */
+  session_id: string | null
   summary: CoachSummary | null
   error: string | null
   applied_version_id: string | null
@@ -499,6 +501,8 @@ export interface CoachRunInput {
   /** One of the account's profiles, or `profile` given inline. */
   profile_id?: string
   profile?: { title: string; content: string }
+  /** One of your finished sessions: the interview this run is about. */
+  session_id?: string
   /** Run straight through, without stopping at the checkpoints. */
   auto_run?: boolean
 }

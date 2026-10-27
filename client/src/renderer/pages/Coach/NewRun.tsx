@@ -5,9 +5,13 @@
  * The transcript has to say who spoke each line as "They:" (the interviewer) or "You:". One
  * exported from a meeting tool names people instead, so the speakers are found and each is mapped
  * here; a recorded session is already in that shape.
+ *
+ * Opened from a finished session (`sessionId`), the form starts filled in from it: its transcript,
+ * and the profile it was started with, as it was then. The run is then started with the session's
+ * id too, so the run and the session point at each other.
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { applySpeakers, detectSpeakers, isLabelled, transcriptFromTurns, type SpeakerRole } from '@shared/coach'
 import type { CoachRunSummary, Profile, PromptSet, SessionRow, TranscriptTurn } from '@shared/types'
@@ -59,10 +63,15 @@ export function NewRun({
   onCancel,
   onStarted,
   onOpenRun,
+  sessionId,
+  backLabel = 'Back to runs',
 }: {
   onCancel: () => void
   onStarted: (id: string) => void
   onOpenRun: (id: string) => void
+  /** A finished session to start from. */
+  sessionId?: string
+  backLabel?: string
 }) {
   const [sets, setSets] = useState<PromptSet[] | null>(null)
   const [profiles, setProfiles] = useState<Profile[] | null>(null)
@@ -76,6 +85,8 @@ export function NewRun({
   const [profileText, setProfileText] = useState('')
   const [raw, setRaw] = useState('')
   const [source, setSource] = useState<string | null>(null)
+  /** The session the transcript was loaded from, while it is still that session's. */
+  const [fromSessionId, setFromSessionId] = useState<string | null>(null)
   const [roles, setRoles] = useState<Record<string, SpeakerRole>>({})
   const [autoRun, setAutoRun] = useState(false)
 
@@ -164,21 +175,32 @@ export function NewRun({
     try {
       const turns: TranscriptTurn[] = []
       let after: number | null = null
+      const detail = window.ms.sessions.get(id)
+      detail.catch(() => undefined) // read below; an early failure is not unhandled
       do {
         const page = await window.ms.sessions.transcript(id, after)
         turns.push(...page.turns)
         after = page.next_after_turn_no
       } while (after !== null)
+      const { session } = await detail
       const text = transcriptFromTurns(turns)
       if (!text) throw new Error('That session has no transcript.')
       setRaw(text)
-      const row = sessions?.find((s) => s.id === id)
-      setSource(row ? `Session of ${formatDate(row.started_at)}` : 'A recorded session')
-      // The profile it was run with is the natural one to grade it against.
-      const profile = row?.profile?.id ? profiles?.find((p) => p.id === row.profile?.id) : undefined
-      if (profile) {
-        setProfileMode('saved')
-        setProfileId(profile.id)
+      setFromSessionId(id)
+      setSource(`Your session of ${formatDate(session.started_at)}`)
+      // Grade it against what the session knew about you: the profile as it was when the
+      // session started. The saved one when it is unchanged, its copy otherwise.
+      const snapshot = session.profile
+      if (snapshot) {
+        const saved = snapshot.id ? profiles?.find((p) => p.id === snapshot.id) : undefined
+        if (saved && saved.content.trim() === snapshot.content.trim()) {
+          setProfileMode('saved')
+          setProfileId(saved.id)
+        } else if (snapshot.content.trim()) {
+          setProfileMode('inline')
+          setProfileTitle(snapshot.title.slice(0, TITLE_MAX))
+          setProfileText(snapshot.content.slice(0, PROFILE_MAX))
+        }
       }
     } catch (cause) {
       setError(messageOf(cause) || 'The server could not be reached.')
@@ -186,6 +208,14 @@ export function NewRun({
       setLoadingSession(false)
     }
   }
+
+  // Opened from a session: fill the form from it once the profiles are in.
+  const prefilled = useRef(false)
+  useEffect(() => {
+    if (!sessionId || !profiles || prefilled.current) return
+    prefilled.current = true
+    void fromSession(sessionId)
+  }, [sessionId, profiles]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = async () => {
     if (!canStart) return
@@ -196,6 +226,7 @@ export function NewRun({
       const run = await window.ms.coach.create({
         prompt_set_id: setId,
         transcript,
+        ...(fromSessionId ? { session_id: fromSessionId } : {}),
         ...(profileMode === 'saved'
           ? { profile_id: profileId }
           : { profile: { title: profileTitle.trim(), content: profileText.trim() } }),
@@ -216,21 +247,21 @@ export function NewRun({
 
   if (loadError) {
     return (
-      <Shell onCancel={onCancel}>
+      <Shell onCancel={onCancel} backLabel={backLabel}>
         <Banner kind="error">{loadError}</Banner>
       </Shell>
     )
   }
   if (!sets || !profiles) {
     return (
-      <Shell onCancel={onCancel}>
+      <Shell onCancel={onCancel} backLabel={backLabel}>
         <Spinner label="Loading" />
       </Shell>
     )
   }
 
   return (
-    <Shell onCancel={onCancel}>
+    <Shell onCancel={onCancel} backLabel={backLabel}>
       <div className="space-y-4">
         <Card className="space-y-3 px-4 py-4">
           <StepTitle n={1} title="Prompt set to tune" />
@@ -328,6 +359,7 @@ export function NewRun({
                   void importInto('Import an interview transcript', (name, text) => {
                     setRaw(text)
                     setSource(name)
+                    setFromSessionId(null)
                   })
                 }
               >
@@ -392,7 +424,7 @@ export function NewRun({
 
         <div className="flex items-center justify-between gap-3">
           <p className="text-xs text-zinc-500">
-            A run takes a few minutes and makes a few dozen model calls on the server. It counts toward your daily limit.
+            A run takes a few minutes and makes many model calls on the server. It counts toward your daily limit.
           </p>
           <div className="flex shrink-0 gap-2">
             <Button variant="subtle" onClick={onCancel}>
@@ -408,12 +440,12 @@ export function NewRun({
   )
 }
 
-function Shell({ onCancel, children }: { onCancel: () => void; children: ReactNode }) {
+function Shell({ onCancel, backLabel, children }: { onCancel: () => void; backLabel: string; children: ReactNode }) {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl px-6 py-5">
         <div className="mb-4 flex items-center gap-1.5">
-          <BackButton label="Back to runs" onClick={onCancel} />
+          <BackButton label={backLabel} onClick={onCancel} />
           <h2 className="text-[15px] font-semibold tracking-tight">New coach run</h2>
         </div>
         {children}
