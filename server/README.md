@@ -51,6 +51,11 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
   — your own output contracts, on the Pro and Max plans only (`403 plan_required` otherwise).
   Only you can change them; an admin can read them with `GET /v1/users/{id}/prompt-sets`. See
   **Prompt sets** below
+- `GET /v1/prompt-sets/{id}/versions`, `POST /v1/prompt-sets/{id}/versions/{vid}/restore` —
+  every earlier version of a set, newest first, and putting one back (itself a new version)
+- `/v1/coach/…` — the Interview Coach, on the Max plan only: `GET|POST /runs`,
+  `GET|DELETE /runs/{id}`, `GET /runs/{id}/events`, `POST /runs/{id}/resume`,
+  `POST /runs/{id}/commands` and `WS /stream`. See **Interview Coach** below
 
 With `MS_DASHBOARD_DIR` set, the built dashboard is served from `/` by this same process — see
 **Dashboard** below.
@@ -146,6 +151,14 @@ All paths below are under `src/`.
 | `filters.py`    | text normalisation and the hallucination filter                         |
 | `routes/stream.py` | the WebSocket endpoint: receive loop, single writer task             |
 | `bench.py`      | latency sweep used to pick the defaults above                           |
+| `coach/transcript.py` | the coach's transcript: `They:`/`You:` turns, exchanges, prefixes, quotes back to offsets |
+| `coach/llm.py`  | the coach's own model calls: JSON-schema output, streaming, key rotation, rate-limit waits |
+| `coach/prompts.py`, `coach/schemas.py` | what the coach is told, and the shape of every answer it must give |
+| `coach/replay.py` | a question replayed through a headless `Session`, the way a live ask runs |
+| `coach/gate.py` | the verification verdict; a pure function                                 |
+| `coach/runner.py` | one run: the phases, checkpoints, rounds, and what gets persisted after each step |
+| `coach/registry.py` | the runs in progress: tasks, limits, commands, and the live event fan-out |
+| `routes/coach.py` | the coach's REST routes and its WebSocket                               |
 
 ## Caption engines
 
@@ -354,6 +367,74 @@ invariant with a test rather than a hope. The pre-answer stage never contributes
 Hosted model ids are retired on short notice. A dead one returns 404, which is reported as
 `answer_bad_request` naming the setting for the stage that used it — `answer_model` or
 `answer_quick_model`.
+
+## Interview Coach
+
+On the Max plan (`COACH_PLANS`), a user can hand the server an interview they had and a prompt
+set, and get the set back improved, with evidence that it is better. A run takes a profile, a
+transcript labelled `They:` / `You:` and one of the user's prompt sets, and goes through these
+phases (`coach/runner.py`):
+
+1. **Questions.** The transcript is split into exchanges: the interviewer's question, your
+   answer, and the interviewer's next turn as the reaction. The coach marks which `They` turns
+   are questions. *Checkpoint:* the user confirms, merges or removes them
+   (`confirm_exchanges`).
+2. **Overview** of the whole interview.
+3. **Grading** each of your answers on a 1–10 rubric. The interviewer's reaction is the
+   evidence, and quotes are highlighted back onto the transcript. *Checkpoint:* the user can
+   override a grade or add a note (`override`), then carries on (`review_done`).
+4. **Replay.** Each question is replayed through a real headless `Session` under the set
+   (`coach/replay.py`): the same stages, models and keys as a live ask. The session's answer is
+   graded the same way, and also checked for facts the profile does not support. A replay the
+   provider failed is retried, then left out; it is never graded as a bad answer.
+5. **Rewrite & verify,** in rounds (`coach_max_rounds`). The coach rewrites both contracts from
+   patterns across the questions, never from one interview's facts. Facts the profile lacked
+   become *profile suggestions*, which are never applied for you. Each rewrite is replayed
+   against the current set, twice per question, and judged blind with the order swapped. It
+   is offered only if `coach/gate.py` passes it:
+   - it wins at least 60% of decided comparisons;
+   - the mean score is up by at least 0.5;
+   - no question drops by more than 1.5;
+   - the held-out questions (a third, from 6 up) do not get worse;
+   - the quick verdict line still parses;
+   - no markdown creeps in.
+
+   The newest exchanges from this set's earlier runs are re-verified too, so a run cannot undo
+   an earlier gain. A failed round's reasons go into the next one.
+6. **Approve.** The best verified round is shown as a diff. *Checkpoint:* `approve` (optionally
+   with edited text, which is verified again first) or `reject`. Applying updates the set in
+   place and writes a `prompt_set_versions` row, so the old text is one Restore away.
+
+At any time the user can send `note` (steering for the next coach call), `pause`, `resume` and
+`cancel`. Commands go over `POST /runs/{id}/commands`. `WS /v1/coach/stream` only sends events:
+- the hello is `{token, run_id, after_seq}`;
+- the server sends the persisted events after `after_seq`, then live ones;
+- the replayed answers stream as live-only events, with a null `seq`.
+
+The run, its exchanges and its rounds are kept in `coach_runs` (exchanges in the `state`
+column), and the activity log in `coach_events`. Every step is persisted as it finishes. A run
+a restart cut off is marked `interrupted` at startup, and `POST /runs/{id}/resume` carries on
+from what was saved.
+
+The coach's own calls (analysis, grading, rewriting, judging) use the server's existing provider
+keys and rotation. There is nothing new to configure. Its settings are in `LlmSettings` and on
+the dashboard's Settings page under "Interview Coach":
+
+| setting | default | notes |
+| --- | --- | --- |
+| `coach_provider` | `gemini` | `gemini`, `groq` or `openrouter`; another family than the answers' reduces self-preference in judging |
+| `coach_model` | empty | empty means `COACH_DEFAULT_MODELS` for the provider |
+| `coach_reasoning_effort` | `high` | sent as `reasoning_effort` |
+| `coach_timeout_s` | `240` | one coach request, whole |
+| `coach_max_rounds` | `3` | rewrite-and-verify rounds before "no verified improvement" |
+| `coach_daily_runs` | `5` | per account per 24 hours; 0 is no limit |
+| `coach_max_concurrent` | `2` | runs working at once, server-wide; they share the event loop with live sessions |
+| `coach_concurrency` | `3` | questions one run replays or grades at once |
+
+A run makes many model calls: a 6-question run that needs three rounds makes well over a
+hundred. The coach waits out rate limits (up to 90 s at a time) rather than failing. One limit it
+cannot wait out is request size: on Groq's free tier, a replay under the default prompt set is
+bigger than the per-minute token limit, so Groq refuses it.
 
 ## Persistence
 

@@ -114,7 +114,20 @@ profiles: your own versions of the server's two answer prompts (full answer and 
 several of them under tag names, created from the server's and edited there. The session is
 answered under the set you pick, or the server's prompts if you pick "Server prompts". On the
 **Free plan** there is no picker, the server's prompts are always used, and their text is not
-shown to you. The gear in the title bar opens **Settings**: a Profile tab to change your
+shown to you. On the **Max plan** the dashboard also has the **Interview Coach**. You give it a
+profile, an interview transcript (pasted, imported from a .txt, .md, .vtt, .srt, .docx or .pdf,
+or taken from a recorded session) and a prompt set. If the transcript's speakers are not
+labelled `They:` / `You:`, you map them. The run then shows live, beside the transcript:
+- it finds the questions, which you confirm;
+- it grades each of your answers from the interviewer's reaction, highlighting what drove each
+  grade;
+- it replays the interview through your prompt set and grades what the session would have said;
+- it rewrites the set and verifies the rewrite on fresh replays, judged blind.
+
+You can steer it with notes, pause or cancel it, and approve or reject the result. Applying
+keeps the old version, and the prompt set editor's **History** restores it. See
+[server/README.md](server/README.md#interview-coach) for how it is verified. The gear in the
+title bar opens **Settings**: a Profile tab to change your
 name and password, a Plan tab showing your plan (read only; an administrator sets it), and a
 Hotkeys tab to change every session hotkey (your name in the title bar
 opens the Profile tab directly). Pressing Start closes
