@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any
 from coach import prompts
 from coach.gate import GateResult, QuestionResult, decide, looks_like_markdown, score
 from coach.llm import CoachModel, CoachModelError, Usage
-from coach.replay import replay_ask
+from coach.replay import coach_quick_engine, replay_ask
 from coach.schemas import Exchanges, HumanGrade, Overview, PairJudgment, Rewrite, SessionGrade
 from coach.transcript import (
     Transcript,
@@ -98,6 +98,10 @@ KEEP_TRYING = frozenset(
 #: time limit). After these the answer is kept without one, and the log says so: the answer
 #: proper is what the grading needs, and a live session drops a failed pre-answer too.
 QUICK_RETRY_WAITS: tuple[float, ...] = (20.0, 45.0, 60.0)
+#: The longest a replay waits for a pre-answer key to come back. Past it (a daily cap, which
+#: Groq lifts in tens of minutes) waiting only stalls the run: it goes on without pre-answers,
+#: which then count for neither prompt.
+QUICK_MAX_WAIT_S = 90.0
 #: Replay failures that are the provider's, not the prompt set's.
 PROVIDER_FAULTS = frozenset(
     {
@@ -174,6 +178,8 @@ class Runner:
         self._resume.set()
         #: Replays in flight at once, across every phase of the run (see
         #: `coach_replay_concurrency`). Grading and judging keep `coach_concurrency`.
+        #: Why replays went on without pre-answers, said once each (see `_quick_notice`).
+        self._quick_notices: set[str] = set()
         self._replay_slots = asyncio.Semaphore(
             registry.llm.current().settings.coach_replay_concurrency
         )
@@ -917,6 +923,10 @@ class Runner:
         ]
         cand = round_["replays"].get(key, [])
         base = self.state["verify_baseline"].get(key, [])[:SAMPLES]
+        if part == "quick":
+            # A pre-answer whose provider failed is not the prompt's doing.
+            cand = [r for r in cand if not r.get("quick_error")]
+            base = [r for r in base if not r.get("quick_error")]
         result = QuestionResult(
             key=key,
             split=item["split"],
@@ -1209,28 +1219,34 @@ class Runner:
 
         tries = quick_tries = 0
         while True:
-            async with self._replay_slots:
-                replay = await replay_ask(
-                    self.registry.llm,
-                    self.registry.settings,
-                    contracts=contracts,
-                    profile=profile,
-                    transcript=context,
-                    on_delta=on_delta,
-                )
+            run = self.registry.llm.current()
+            quick = coach_quick_engine(run, run.settings.coach_quick_share)
+            try:
+                async with self._replay_slots:
+                    replay = await replay_ask(
+                        self.registry.llm,
+                        self.registry.settings,
+                        contracts=contracts,
+                        profile=profile,
+                        transcript=context,
+                        on_delta=on_delta,
+                        quick_engine=quick,
+                    )
+            finally:
+                if quick is not None:
+                    await quick.shutdown()  # type: ignore[attr-defined]
             # The answer proper is what failed to come: a pre-answer alone, when it said there
             # was more to say, is not what the session would have said.
             cut_short = not replay.primary.strip() and not replay.quick_only
             if not (cut_short and replay.error_code in PROVIDER_FAULTS):
                 if replay.quick_error is None:
                     break
-                if quick_tries >= len(QUICK_RETRY_WAITS):
-                    await self.log(
-                        f"The pre-answer kept failing ({replay.quick_error}); keeping this "
-                        "answer without one."
-                    )
+                pool = run.pools.get(run.settings.answer_quick_provider)
+                ready = pool.ready_in(replay.quick_model) if pool and replay.quick_model else 0.0
+                wait = _quick_wait(replay.quick_error_code, ready, quick_tries)
+                if wait is None:
+                    await self._quick_notice(replay, ready)
                     break
-                wait = QUICK_RETRY_WAITS[quick_tries]
                 quick_tries += 1
                 await self.log(
                     f"The pre-answer failed ({replay.quick_error}); replaying again in {wait:.0f}s."
@@ -1255,6 +1271,32 @@ class Runner:
         result = replay.to_json()
         await self.emit("replay_done", {**where, "replay": result})
         return result
+
+    async def _quick_notice(self, replay, ready: float) -> None:
+        """Say once per run, not per replay, why replays go on without pre-answers."""
+        notices = self._quick_notices
+        if replay.quick_error_code == "coach_share":
+            kind = "share"
+            text = (
+                f"The pre-answer stopped: {replay.quick_error}. Replays go on without "
+                "pre-answers, which count for neither prompt."
+            )
+        elif ready > QUICK_MAX_WAIT_S:
+            kind = "limited"
+            text = (
+                f"Every pre-answer key is limited for about {ready / 60:.0f} more minutes "
+                f"({replay.quick_error}). Replays go on without pre-answers until then; those "
+                "count for neither prompt."
+            )
+        else:
+            kind = "failing"
+            text = (
+                f"The pre-answer kept failing ({replay.quick_error}); keeping this answer "
+                "without one."
+            )
+        if kind == "failing" or kind not in notices:
+            notices.add(kind)
+            await self.log(text)
 
     async def emit(self, kind: str, payload: dict, *, persist: bool = True) -> None:
         at = _now()
@@ -1466,6 +1508,15 @@ class Runner:
         }
 
 
+def _quick_wait(code: str | None, ready: float, tries: int) -> float | None:
+    """Seconds to wait before replaying for a pre-answer that failed, or None to go on
+    without it: when the coach has used its share, when no key is back for longer than is
+    worth waiting, or after the listed tries."""
+    if code == "coach_share" or ready > QUICK_MAX_WAIT_S or tries >= len(QUICK_RETRY_WAITS):
+        return None
+    return max(ready, 1.0) if ready else QUICK_RETRY_WAITS[tries]
+
+
 def _gate_score(gate: dict) -> float:
     return score(GateResult(gate["passed"], gate["reasons"], gate["metrics"]))
 
@@ -1493,6 +1544,9 @@ def _overall(gates: dict) -> dict:
 def _quick_outcome(a: dict, b: dict) -> str | None:
     """How the pre-answers are compared: "judge", a side that wins for the other being empty,
     or None when neither said anything."""
+    if a.get("quick_error") or b.get("quick_error"):
+        # Its provider failed, which says nothing about the prompt: not compared.
+        return None
     has_a, has_b = bool((a.get("quick") or "").strip()), bool((b.get("quick") or "").strip())
     if has_a and has_b:
         return "judge"

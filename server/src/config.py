@@ -532,6 +532,12 @@ class LlmSettings(BaseModel):
     #: of the limit, counting live answers' requests too. The fallback is usually the live
     #: answers' own model, and an interview tomorrow morning needs the rest.
     coach_fallback_share: float = Field(default=0.5, ge=0.0, le=1.0)
+    #: The most of each key's daily pre-answer requests (`answer_quick_provider`, Groq by
+    #: default) the coach's replays may bring it to, live interviews' requests included: a run
+    #: replays dozens of asks, and on a free tier that is a day's tokens that interviews need.
+    #: The daily figure is learned when a key first hits its cap; until then the replays spend
+    #: one key at a time. 1 means no limit.
+    coach_quick_share: float = Field(default=0.5, ge=0.0, le=1.0)
     #: The fallback model's requests per key per day. 0 means learn it from the provider, which
     #: says when the limit is hit; until then the coach spends one key at a time, so learning it
     #: costs one key's day rather than all of them. Set it to skip that after a restart.

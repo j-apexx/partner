@@ -70,6 +70,12 @@ def _is_region(detail: str) -> bool:
 
 _TOO_LARGE = re.compile(r"Limit\s+(\d+),\s*Requested\s+(\d+)", re.IGNORECASE)
 
+#: Groq's daily caps, in its 429: "... on tokens per day (TPD): Limit 200000, Used 199912,
+#: Requested 2345. Please try again in 25m5.3s." Requests per day name a request count; tokens
+#: per day do not, so the key pool works out what that is in requests (see
+#: `KeyPool.report_failure`).
+_DAY_LIMIT = re.compile(r"per day \((TPD|RPD)\):\s*Limit\s+(\d+)", re.IGNORECASE)
+
 
 def too_large_numbers(message: str) -> tuple[int, int] | None:
     """``(limit, requested)`` tokens from a "request too large" refusal, when it says.
@@ -489,12 +495,16 @@ class AnswerError(RuntimeError):
         retry_after: float | None = None,
         #: Requests per key per day, when the provider said that is the limit hit.
         daily_limit: int | None = None,
+        #: The limit hit is a daily one (Groq's tokens or requests per day), even when it is
+        #: not given in requests.
+        day_window: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
         self.daily_limit = daily_limit
+        self.day_window = day_window
 
 
 class AnswerEngine(Protocol):
@@ -817,6 +827,7 @@ class OpenAICompatibleAnswerEngine:
             retry_after=exc.retry_after,
             detail=str(exc),
             daily_limit=exc.daily_limit,
+            day_window=exc.day_window,
         )
         if not cooled or emitted or len(tried) >= self._key_attempts:
             return None
@@ -865,6 +876,7 @@ class OpenAICompatibleAnswerEngine:
                     status=exc.status,
                     retry_after=exc.retry_after,
                     daily_limit=exc.daily_limit,
+                    day_window=exc.day_window,
                 )
             return exc
         if isinstance(exc, httpx.ReadTimeout):
@@ -917,6 +929,19 @@ class OpenAICompatibleAnswerEngine:
             if retry_after is None:
                 retry_after = google_delay
             suffix = f", retry in {retry_after:.0f}s" if retry_after is not None else ""
+            day = _DAY_LIMIT.search(response.text)
+            if day is not None:
+                # A rolling daily cap: still a rate limit (it lifts by itself, at the time the
+                # provider gives), but one the pool learns a daily figure from.
+                unit = "tokens" if day.group(1).upper() == "TPD" else "requests"
+                return AnswerError(
+                    "answer_rate_limited",
+                    f"{self._provider} says this key used up its {unit} per day{suffix}",
+                    status=status,
+                    retry_after=retry_after,
+                    daily_limit=int(day.group(2)) if unit == "requests" else None,
+                    day_window=True,
+                )
             return AnswerError(
                 "answer_rate_limited",
                 f"{self._provider} rate limited the request{suffix}",

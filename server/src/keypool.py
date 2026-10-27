@@ -379,6 +379,7 @@ class KeyPool:
         retry_after: float | None = None,
         detail: str | None = None,
         daily_limit: int | None = None,
+        day_window: bool = False,
     ) -> bool:
         """Record a failure. Returns whether it was the key's fault, and so cooled it.
 
@@ -410,6 +411,19 @@ class KeyPool:
             self._roll()
             slot = (lease.fingerprint, lease.model)
             self._used[slot] = max(self._used.get(slot, 0), daily_limit)
+        if day_window and lease.model is not None:
+            # A daily cap (Groq's tokens or requests per day). In requests, it is what this key
+            # managed today -- unless the provider said so outright. Kept to the largest seen:
+            # a count since a restart is short of the key's whole day.
+            self._roll()
+            slot = (lease.fingerprint, lease.model)
+            limit = daily_limit or self._used.get(slot, 0)
+            if limit:
+                self.learn_daily_limit(
+                    lease.model, max(limit, self._daily_limits.get(lease.model, 0))
+                )
+                # This key is at its day's end, whatever this process counted.
+                self._used[slot] = max(self._used.get(slot, 0), limit)
         # A rate limit is routine and self-healing; a rejected or exhausted key needs a human,
         # so it is the louder of the two.
         log = logger.info if fault == "rate_limited" else logger.warning

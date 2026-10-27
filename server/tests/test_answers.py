@@ -1340,3 +1340,53 @@ async def test_gemini_says_its_daily_limit_and_the_pool_learns_it():
     assert p.daily_limit("test-model") == 20
     # Quota for this model only: the key is still good for another.
     assert not p.spent("another-model") and p.spent("test-model")
+
+
+GROQ_TPD = {
+    "error": {
+        "message": "Rate limit reached for model `openai/gpt-oss-20b` in organization `org_x` "
+        "service tier `on_demand` on tokens per day (TPD): Limit 200000, Used 199912, "
+        "Requested 2345. Please try again in 25m5.3s.",
+        "type": "tokens",
+        "code": "rate_limit_exceeded",
+    }
+}
+
+
+async def test_a_groq_daily_token_cap_is_a_rate_limit_the_pool_learns_a_day_from():
+    p = KeyPool("groq", ("k1",))
+    for _ in range(40):
+        p.report_ok(p.acquire(model="test-model"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=GROQ_TPD, headers={"Retry-After": "1505"})
+
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as caught:
+        await collect(eng)
+    await eng.shutdown()
+    assert caught.value.code == "answer_rate_limited" and caught.value.day_window
+    assert "tokens per day" in str(caught.value) and caught.value.retry_after == 1505
+    # In requests, the key's day was what it managed today.
+    assert p.daily_limit("test-model") == 40
+
+
+async def test_a_groq_daily_request_cap_names_the_limit():
+    body = {
+        "error": {
+            "message": "Rate limit reached ... on requests per day (RPD): Limit 1000, "
+            "Used 1000, Requested 1. Please try again in 1m26s."
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=body)
+
+    p = KeyPool("groq", ("k1",))
+    eng = engine(handler, pool=p, retries=0)
+    with pytest.raises(AnswerError) as caught:
+        await collect(eng)
+    await eng.shutdown()
+    assert caught.value.daily_limit == 1000 and caught.value.day_window
+    assert p.daily_limit("test-model") == 1000
+    assert p.used_today(fingerprint("k1"), "test-model") == 1000

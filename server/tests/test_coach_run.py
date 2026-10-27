@@ -830,6 +830,35 @@ def test_a_prompt_that_did_not_pass_cannot_be_applied():
         assert current_set(control, prompt_set).answer_contract == BASE["answer_contract"]
 
 
+class SpentQuick(PromptAwareQuick):
+    """The coach's share of the pre-answer's day is used up."""
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        async def refused():
+            raise AnswerError("coach_share", "the coach has used its share of gpt-oss today")
+            yield ""
+
+        return refused()
+
+
+def test_replays_go_on_without_pre_answers_once_the_coachs_share_is_used():
+    client, control, prompt_set, model = make(quick_engine=SpentQuick())
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
+        assert run["status"] == "waiting", run["error"]
+        got = client.get(f"/v1/coach/runs/{run_id}/events", headers=headers).json()["events"]
+        logs = [e["payload"].get("text", "") for e in got if e["kind"] == "log"]
+        assert not any("replaying again" in t for t in logs)  # nothing waited for
+        assert sum("used its share" in t for t in logs) == 1  # said once, not per replay
+        round_ = run["state"]["rounds"][0]
+        # The answer prompt is verified as usual; the pre-answers were not compared.
+        assert round_["gates"]["answer"]["passed"]
+        assert round_["gates"]["quick"]["metrics"]["comparisons"] == 0
+        command(client, headers, run_id, type="cancel")
+
+
 def test_cancel_stops_a_run():
     client, control, prompt_set, model = make()
     with client:

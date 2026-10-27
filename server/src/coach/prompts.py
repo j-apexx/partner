@@ -349,6 +349,9 @@ answer? null when it gave no verdict."""
         return (
             f"<answer_{name}>\nPre-answer ({said}):\n{replay.get('quick', '').strip()}\n\n"
             f"Full answer:\n{full}\n</answer_{name}>"
+            if not replay.get("quick_error")
+            else f"<answer_{name}>\nPre-answer: (none -- it never arrived; its provider failed, "
+            f"so leave the pre-answers tied)\n\nFull answer:\n{full}\n</answer_{name}>"
         )
 
     user = "\n\n".join(

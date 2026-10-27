@@ -16,15 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from answers import recent_transcript
+from answers import AnswerEngine, AnswerError, build_quick_answer_engine, recent_transcript
+from coach.llm import FallbackShare
 from config import Settings
 from meeting_protocol import SOURCE_MIC
-from runtime import LlmRuntimeHolder
+from runtime import LlmRuntime, LlmRuntimeHolder
 from session import PromptContracts, Session
 from store.persistence import NullRecorder
 from store.records import AskRecord
@@ -55,6 +57,51 @@ class _CaptureRecorder(NullRecorder):
 
     def record_ask(self, record: AskRecord) -> None:
         self.record = record
+
+
+class QuickShare(FallbackShare):
+    """The pre-answer's keys as the coach's replays see them: none past the coach's share of
+    a key's day, so a run leaves live interviews the rest (see `coach_quick_share`)."""
+
+    def acquire(self, exclude: frozenset[str] = frozenset(), *, model=None, order=None):
+        lease = super().acquire(exclude, model=model, order=order)
+        if lease is None and any(fp not in exclude for fp in self.pool.fingerprints):
+            cap, limit = self.cap(), self.limit()
+            raise AnswerError(
+                "coach_share",
+                f"the coach has used its share of {self.model} today ({cap} of each key's "
+                f"{limit} requests); the rest is kept for live interviews",
+            )
+        return lease
+
+
+def coach_quick_engine(run: LlmRuntime, share: float) -> AnswerEngine | None:
+    """A pre-answer engine for replays that keeps to ``share`` of each key's day, and tries
+    every key (no candidate is waiting on a replay). None means use the live one as it is."""
+    settings = run.settings
+    provider = settings.answer_quick_provider
+    pool = run.pools.get(provider)
+    if share >= 1 or pool is None or run.quick_answer_engine is None:
+        return None
+    _, _, model = settings.answer_quick_provider_config()
+    if not model:
+        return None
+    keys = QuickShare(pool, model, share=share)
+    return build_quick_answer_engine(
+        settings.model_copy(update={"answer_quick_key_attempts": len(pool)}),
+        pools={provider: keys},  # type: ignore[dict-item]
+    )
+
+
+class _WithQuick:
+    """The runtime holder as a session sees it, with the replay's own pre-answer engine."""
+
+    def __init__(self, inner: LlmRuntimeHolder, quick: AnswerEngine) -> None:
+        self._inner = inner
+        self._quick = quick
+
+    def current(self) -> LlmRuntime:
+        return dataclasses.replace(self._inner.current(), quick_answer_engine=self._quick)
 
 
 @dataclass(slots=True)
@@ -107,6 +154,7 @@ class Replay:
             "error": self.error,
             "error_code": self.error_code,
             "quick_error": self.quick_error,
+            "quick_error_code": self.quick_error_code,
         }
 
 
@@ -118,8 +166,12 @@ async def replay_ask(
     profile: str,
     transcript: str,
     on_delta: OnDelta | None = None,
+    quick_engine: AnswerEngine | None = None,
 ) -> Replay:
-    """Ask once, at the end of ``transcript``, under ``contracts``, and wait for the answer."""
+    """Ask once, at the end of ``transcript``, under ``contracts``, and wait for the answer.
+    ``quick_engine`` replaces the live pre-answer engine (see `coach_quick_engine`)."""
+    if quick_engine is not None:
+        llm = _WithQuick(llm, quick_engine)  # type: ignore[assignment]
     recorder = _CaptureRecorder()
     session = Session(
         session_id=f"coach-{uuid.uuid4()}",
