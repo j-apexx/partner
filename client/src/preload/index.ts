@@ -13,7 +13,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 import type { HotkeyAction } from '@shared/hotkeys'
-import type { ChatMessage } from '@shared/protocol'
+import type { ChatMessage, CoachCommand } from '@shared/protocol'
 import type {
   Account,
   CaptionEvent,
@@ -22,11 +22,17 @@ import type {
   ChatSnapshot,
   ApiErrorShape,
   ClientSettings,
+  CoachRun,
+  CoachRunInput,
+  CoachRunSummary,
+  CoachStreamConfig,
   Health,
+  ImportedFile,
   Profile,
   ProfileInput,
   PromptSet,
   PromptSetInput,
+  PromptSetVersion,
   SessionConfig,
   SessionDetail,
   SessionsPage,
@@ -148,6 +154,30 @@ const bridge = {
     update: (id: string, input: Partial<PromptSetInput>) =>
       invoke<PromptSet>('ms:promptSets:update', id, input),
     remove: (id: string) => invoke<void>('ms:promptSets:delete', id),
+    /** Every saved state of a set, newest first. Empty until it is first changed. */
+    versions: (id: string) => invoke<PromptSetVersion[]>('ms:promptSets:versions', id),
+    /** Put a set back as a version had it. The restore is itself a version. */
+    restore: (id: string, versionId: string) => invoke<PromptSet>('ms:promptSets:restore', id, versionId),
+  },
+
+  /**
+   * The Interview Coach (Max only; `plan_required` else): grades an interview, replays it
+   * through a prompt set and offers a verified rewrite of the set.
+   */
+  coach: {
+    list: () => invoke<CoachRunSummary[]>('ms:coach:list'),
+    get: (id: string) => invoke<CoachRun>('ms:coach:get', id),
+    /** `run_active`, `daily_limit`, `coach_unavailable`, `bad_transcript` are the codes to expect. */
+    create: (input: CoachRunInput) => invoke<CoachRun>('ms:coach:create', input),
+    remove: (id: string) => invoke<void>('ms:coach:delete', id),
+    /** Carry on an interrupted or failed run from where it stopped. */
+    resume: (id: string) => invoke<CoachRun>('ms:coach:resume', id),
+    /** Tell a running run something; `not_running` or `bad_command` when it cannot take it. */
+    command: (id: string, command: CoachCommand) => invoke<void>('ms:coach:command', id, command),
+    /** Where the run's event socket is, and the token its hello carries. */
+    streamConfig: () => invoke<CoachStreamConfig>('ms:coach:streamConfig'),
+    /** Pick a text, Word or PDF file and read it as text; null when cancelled. */
+    importFile: (title: string) => invoke<ImportedFile | null>('ms:coach:importFile', title),
   },
 
   session: {

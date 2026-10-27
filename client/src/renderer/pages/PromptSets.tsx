@@ -9,13 +9,17 @@
  *
  * Two pieces, like profiles: the picker on the dashboard (`PromptSetPicker`), and the editor
  * that opens over it (`PromptSetEditor`). A new set starts from the server's two prompts.
+ *
+ * Every change to a set is kept as a version -- yours, and the Interview Coach's -- and the
+ * editor lists them, so any earlier one can be restored. A restore is a version too.
  */
 
 import { useEffect, useRef, useState } from 'react'
 
-import type { PromptSet, PromptSetInput } from '@shared/types'
+import type { PromptSet, PromptSetInput, PromptSetVersion } from '@shared/types'
 
 import { Banner, Button, Card, Field, inputStyles, messageOf } from '../ui'
+import { formatDate } from './SessionView'
 
 /** The same limits the server enforces (`PROMPT_SET_TAG_MAX`, `PROMPT_SET_CONTRACT_MAX`). */
 const TAG_MAX = 80
@@ -211,6 +215,7 @@ export function PromptSetEditor({
             value={quick}
             onChange={setQuick}
           />
+          {set ? <VersionHistory set={set} disabled={busy} onRestored={onSaved} /> : null}
           {error ? <Banner kind="error">{error}</Banner> : null}
         </div>
 
@@ -244,6 +249,132 @@ export function PromptSetEditor({
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+const SOURCE_TEXT: Record<PromptSetVersion['source'], string> = {
+  initial: 'Before the first change',
+  manual: 'Edited by you',
+  coach: 'Interview Coach',
+  restore: 'Restored',
+}
+
+/** The set's saved versions, newest first, each restorable. Read when first opened. */
+function VersionHistory({
+  set,
+  disabled,
+  onRestored,
+}: {
+  set: PromptSet
+  disabled: boolean
+  onRestored: (set: PromptSet) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [versions, setVersions] = useState<PromptSetVersion[] | null>(null)
+  const [viewing, setViewing] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open || versions) return
+    window.ms.promptSets.versions(set.id).then(setVersions, (cause) => {
+      setVersions([])
+      setError(messageOf(cause) || 'The server could not be reached.')
+    })
+  }, [open, versions, set.id])
+
+  const restore = async (version: PromptSetVersion) => {
+    setBusy(true)
+    setError(null)
+    try {
+      onRestored(await window.ms.promptSets.restore(set.id, version.id))
+    } catch (cause) {
+      setError(messageOf(cause))
+      setBusy(false)
+    }
+  }
+
+  // The newest version is the set as it is now: nothing to restore.
+  const current = versions?.[0]?.id
+
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen((on) => !on)}
+        className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-300 hover:text-zinc-100"
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`transition-transform ${open ? 'rotate-90' : ''}`}>
+          <path d="M6 4l4 4-4 4" />
+        </svg>
+        History
+        <span className="text-xs font-normal text-zinc-500">every saved version, restorable</span>
+      </button>
+      {open ? (
+        <div className="mt-2 rounded-lg ring-1 ring-inset ring-white/[0.06]">
+          {versions === null ? (
+            <p className="px-3 py-2 text-xs text-zinc-500">Loading…</p>
+          ) : versions.length === 0 ? (
+            <p className="px-3 py-2 text-xs text-zinc-500">No versions yet: the first change to this set starts its history.</p>
+          ) : (
+            <ul className="divide-y divide-white/[0.04]">
+              {versions.map((version) => (
+                <li key={version.id} className="px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-zinc-500">v{version.version_no}</span>
+                    <span className="text-[12.5px] text-zinc-200">{SOURCE_TEXT[version.source]}</span>
+                    <span className="text-xs text-zinc-500">{formatDate(version.created_at)}</span>
+                    {version.tag !== set.tag ? <span className="truncate text-xs text-zinc-500">· “{version.tag}”</span> : null}
+                    <span className="ml-auto flex shrink-0 items-center gap-1">
+                      <Button size="sm" variant="subtle" onClick={() => setViewing(viewing === version.id ? null : version.id)}>
+                        {viewing === version.id ? 'Hide' : 'View'}
+                      </Button>
+                      {version.id === current ? (
+                        <span className="px-2 text-[11px] text-zinc-500">Current</span>
+                      ) : confirming === version.id ? (
+                        <>
+                          <Button size="sm" variant="primary" disabled={busy || disabled} onClick={() => void restore(version)}>
+                            {busy ? 'Restoring…' : 'Restore'}
+                          </Button>
+                          <Button size="sm" variant="subtle" onClick={() => setConfirming(null)}>
+                            Keep
+                          </Button>
+                        </>
+                      ) : (
+                        <Button size="sm" disabled={disabled} onClick={() => setConfirming(version.id)}>
+                          Restore…
+                        </Button>
+                      )}
+                    </span>
+                  </div>
+                  {viewing === version.id ? (
+                    <div className="mt-2 grid gap-2 md:grid-cols-2">
+                      {[
+                        ['Answer prompt', version.answer_contract],
+                        ['Quick answer prompt', version.quick_contract],
+                      ].map(([label, text]) => (
+                        <div key={label}>
+                          <p className="mb-1 text-[11px] text-zinc-500">{label}</p>
+                          <pre className="selectable max-h-48 overflow-auto whitespace-pre-wrap rounded-md bg-black/20 p-2 font-mono text-[11px] leading-relaxed text-zinc-300">
+                            {text}
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+          {error ? (
+            <div className="px-3 pb-2">
+              <Banner kind="error">{error}</Banner>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }

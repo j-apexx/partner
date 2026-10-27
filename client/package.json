@@ -26,6 +26,7 @@
     "electron": "^44.7.0",
     "electron-builder": "^26.15.3",
     "electron-vite": "^5.0.0",
+    "mammoth": "^1.13.0",
     "postcss": "^8.4.49",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
@@ -34,16 +35,29 @@
     "remark-gfm": "^4.0.1",
     "tailwindcss": "^3.4.19",
     "typescript": "^5.9.0",
+    "unpdf": "^1.9.1",
     "vite": "^7.3.7",
     "vitest": "^5.0.3"
   },
   "build": {
     "appId": "dev.meetingsupport.client",
     "productName": "meeting-support",
-    "files": ["out/**", "!out/**/*.map"],
-    "directories": { "output": "dist" },
+    "files": [
+      "out/**",
+      "!out/**/*.map"
+    ],
+    "directories": {
+      "output": "dist"
+    },
     "win": {
-      "target": [{ "target": "portable", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "artifactName": "meeting-support-${version}-portable.${ext}"
     },
     "portable": {
@@ -51,7 +65,11 @@
       "requestExecutionLevel": "user",
       "unicode": true
     },
-    "mac": { "target": "dmg" },
-    "linux": { "target": "AppImage" }
+    "mac": {
+      "target": "dmg"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
   }
 }

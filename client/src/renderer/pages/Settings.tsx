@@ -321,7 +321,11 @@ function PasswordForm({ onUser }: { onUser: (user: Account) => void }) {
 const PLAN_INFO: readonly { plan: Plan; name: string; includes: string }[] = [
   { plan: 'free', name: 'Free', includes: 'Answers written under the server’s prompts.' },
   { plan: 'pro', name: 'Pro', includes: 'Your own prompt sets, picked before each session.' },
-  { plan: 'max', name: 'Max', includes: 'Your own prompt sets, picked before each session.' },
+  {
+    plan: 'max',
+    name: 'Max',
+    includes: 'Your own prompt sets, plus the Interview Coach: grade an interview and tune a set from it.',
+  },
 ]
 
 function PlanTab({ user, onUser }: { user: Account; onUser: (user: Account) => void }) {

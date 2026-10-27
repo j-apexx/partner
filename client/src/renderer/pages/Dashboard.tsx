@@ -23,12 +23,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { looksLikeSessionId } from '@shared/share'
-import { hasPromptSets, type Account, type ClientSettings, type Profile, type PromptSet, type SessionRow } from '@shared/types'
+import { hasCoach, hasPromptSets, type Account, type ClientSettings, type Profile, type PromptSet, type SessionRow } from '@shared/types'
 
 import { Banner, Button, Card, Field, RowDelete, Spinner, TitleBar, inputStyles, messageOf } from '../ui'
 import { ProfileEditor, ProfileList } from './Profiles'
 import { PromptSetEditor, PromptSetPicker } from './PromptSets'
 import { Settings, type SettingsTab } from './Settings'
+import { Coach } from './Coach'
 import { SessionView, formatDate } from './SessionView'
 
 /** Development affordances are offered only where there is nothing to capture; see below. */
@@ -77,6 +78,8 @@ export function Dashboard({
   // Settings, open on a tab, or closed. The tab is kept when it closes, so the gear reopens it.
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile')
+  // The Interview Coach (Max), in place of both columns like Settings.
+  const [coachOpen, setCoachOpen] = useState(false)
   // The dialog that asks for a session ID to join.
   const [joinOpen, setJoinOpen] = useState(false)
   // Prompt sets, on Pro and Max only. `null` while loading, and on Free.
@@ -91,6 +94,9 @@ export function Dashboard({
     // The plan as it is now. A failure leaves the stored account, which is fine to start with.
     void window.ms.auth.refresh().then(onUser, () => undefined)
   }, []) // Once, when the screen opens.
+
+  // Bumped when the coach closes, since an applied run rewrote one of the sets.
+  const [setsRevision, setSetsRevision] = useState(0)
 
   useEffect(() => {
     if (!paid) {
@@ -114,7 +120,7 @@ export function Dashboard({
     return () => {
       stopped = true
     }
-  }, [paid])
+  }, [paid, setsRevision])
 
   // Keep a valid selection: the set used last time if it still exists, else the server's.
   useEffect(() => {
@@ -362,7 +368,14 @@ export function Dashboard({
         </TitleBarIcon>
       </TitleBar>
 
-      {settingsOpen ? (
+      {coachOpen && !settingsOpen ? (
+        <Coach
+          onClose={() => {
+            setCoachOpen(false)
+            setSetsRevision((n) => n + 1)
+          }}
+        />
+      ) : settingsOpen ? (
         <Settings
           user={user}
           tab={settingsTab}
@@ -395,6 +408,7 @@ export function Dashboard({
           </section>
 
           <section className="col-span-2 flex min-h-0 flex-col gap-4">
+            {hasCoach(user) ? <CoachCard onOpen={() => setCoachOpen(true)} /> : null}
             {paid ? (
               <PromptSetPicker
                 sets={promptSets}
@@ -465,6 +479,26 @@ export function Dashboard({
 
       {joinOpen ? <JoinSessionDialog onClose={() => setJoinOpen(false)} /> : null}
     </div>
+  )
+}
+
+/** The way into the Interview Coach, on Max. */
+function CoachCard({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Card className="flex items-center gap-3 px-4 py-3.5">
+      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-500/15 text-accent-300">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M2.5 13.5h11M4 11V7.5M7 11V4.5M10 11V6M13 11V2.5" />
+        </svg>
+      </span>
+      <div className="min-w-0 flex-1">
+        <h2 className="text-[15px] font-semibold tracking-tight">Interview Coach</h2>
+        <p className="text-xs text-zinc-500">Grade an interview and tune your prompt set from it</p>
+      </div>
+      <Button size="sm" onClick={onOpen}>
+        Open
+      </Button>
+    </Card>
   )
 }
 

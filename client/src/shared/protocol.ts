@@ -332,3 +332,80 @@ export function parseServerMessage<T extends { type: string } = ServerMessage>(r
   }
   return null
 }
+
+// ---------------------------------------------------------------- the Interview Coach
+//
+// `WS /v1/coach/stream`: one run's events, the stored ones first (from `after_seq`), then live.
+// Mirrors `CoachHello` ... `CoachServerMessage` in `protocol/meeting_protocol/messages.py`.
+
+export interface CoachHello {
+  type: 'hello'
+  token: string
+  run_id: string
+  /** The last stored event this client has; the server sends the ones after it. 0 for all. */
+  after_seq?: number
+}
+
+export interface CoachReady {
+  type: 'ready'
+  run_id: string
+  /** A task is working on the run now. False for a finished or interrupted one. */
+  active: boolean
+  status: string
+}
+
+/**
+ * One thing a run did. `seq` orders the stored ones and is null for live-only events (streaming
+ * answer text, progress), which are never replayed.
+ */
+export interface CoachEventFrame {
+  type: 'event'
+  seq: number | null
+  kind: string
+  payload: Record<string, unknown>
+  at: string
+}
+
+/** A command the run could not take, and why. The socket stays open. */
+export interface CoachProblem {
+  type: 'problem'
+  command?: string
+  message: string
+}
+
+/** What the user can tell a run, over the socket. */
+export type CoachCommand =
+  | {
+      type: 'confirm_exchanges'
+      /** The questions as edited; absent to confirm them as they are. */
+      exchanges?: {
+        question_turns: number[]
+        answer_turns: number[]
+        reaction_turn: number | null
+        kind?: string
+        topic?: string
+        question?: string
+      }[]
+    }
+  | { type: 'review_done' }
+  | { type: 'override'; idx: number; overall?: number; note?: string }
+  | { type: 'note'; text: string }
+  | { type: 'pause' }
+  | { type: 'resume' }
+  | { type: 'cancel' }
+  | {
+      type: 'approve'
+      round?: number
+      answer_contract?: string
+      quick_contract?: string
+      /** Apply over edits made to the set since the run started. */
+      force?: boolean
+    }
+  | { type: 'reject' }
+
+export type CoachServerMessage =
+  | CoachReady
+  | CoachEventFrame
+  | CoachProblem
+  /** The hello was refused; the socket closes with 1008 after it. */
+  | { type: 'error'; code: string; message?: string }

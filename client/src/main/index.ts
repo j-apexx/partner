@@ -11,15 +11,21 @@ import { randomUUID } from 'node:crypto'
 
 import { BrowserWindow, app, clipboard, desktopCapturer, dialog, globalShortcut, ipcMain, session } from 'electron'
 
+import type { CoachCommand } from '@shared/protocol'
 import type {
   Account,
   CaptionEvent,
   ClientSettings,
+  CoachRun,
+  CoachRunInput,
+  CoachRunSummary,
+  CoachStreamConfig,
   Health,
   Profile,
   ProfileInput,
   PromptSet,
   PromptSetInput,
+  PromptSetVersion,
   RoomInfo,
   SessionDetail,
   SessionConfig,
@@ -36,6 +42,7 @@ import * as store from './store'
 import * as captions from './captions'
 import * as chat from './chat'
 import { captureScreen } from './screenshot'
+import { pickAndRead } from './importFile'
 import {
   broadcast,
   captionsWindow,
@@ -322,6 +329,51 @@ function register(): void {
   handle('ms:promptSets:delete', (id: string) =>
     api<void>(`/v1/prompt-sets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   )
+
+  handle(
+    'ms:promptSets:versions',
+    async (id: string) =>
+      (await api<{ versions: PromptSetVersion[] }>(`/v1/prompt-sets/${encodeURIComponent(id)}/versions`))
+        .versions,
+  )
+
+  handle('ms:promptSets:restore', (id: string, versionId: string) =>
+    api<PromptSet>(
+      `/v1/prompt-sets/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}/restore`,
+      { method: 'POST' },
+    ),
+  )
+
+  // ---------------------------------------------------------------- the Interview Coach (Max)
+
+  handle('ms:coach:list', async () => (await api<{ runs: CoachRunSummary[] }>('/v1/coach/runs')).runs)
+
+  handle('ms:coach:get', (id: string) => api<CoachRun>(`/v1/coach/runs/${encodeURIComponent(id)}`))
+
+  handle('ms:coach:create', (input: CoachRunInput) =>
+    api<CoachRun>('/v1/coach/runs', { method: 'POST', body: input }),
+  )
+
+  handle('ms:coach:delete', (id: string) =>
+    api<void>(`/v1/coach/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  )
+
+  handle('ms:coach:resume', (id: string) =>
+    api<CoachRun>(`/v1/coach/runs/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  )
+
+  handle('ms:coach:command', (id: string, command: CoachCommand) =>
+    api<void>(`/v1/coach/runs/${encodeURIComponent(id)}/commands`, { method: 'POST', body: command }),
+  )
+
+  // The renderer opens the run's socket itself, like the session's: the URL and token come from
+  // here, where the origin and the stored sign-in are.
+  handle('ms:coach:streamConfig', (): CoachStreamConfig => ({
+    url: streamUrlFor(getOrigin(), '/v1/coach/stream'),
+    token: store.session()?.token ?? null,
+  }))
+
+  handle('ms:coach:importFile', (title: string) => pickAndRead(String(title || 'Import a file')))
 
   handle('ms:session:start', (options: StartSessionOptions) => {
     if (typeof options?.systemPrompt !== 'string' || !options.systemPrompt.trim()) {

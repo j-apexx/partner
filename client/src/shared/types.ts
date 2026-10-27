@@ -248,3 +248,269 @@ export interface ChatContext {
 export interface ChatSnapshot extends ChatContext {
   messages: ChatMessage[]
 }
+
+// ---------------------------------------------------------------- the Interview Coach (Max)
+
+/** Whether a plan includes the Interview Coach: Max only. */
+export function hasCoach(account: Account): boolean {
+  return account.plan === 'max'
+}
+
+/** One saved state of a prompt set (`GET /v1/prompt-sets/:id/versions`), newest first. */
+export interface PromptSetVersion {
+  id: string
+  prompt_set_id: string
+  version_no: number
+  tag: string
+  answer_contract: string
+  quick_contract: string
+  /** `initial`: the set as it was before its first change. */
+  source: 'initial' | 'manual' | 'coach' | 'restore'
+  /** The coach run that wrote it, for `coach`. */
+  coach_run_id: string | null
+  created_at: string
+}
+
+export type CoachStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted'
+
+/** Where a run is. `exchanges`, `review` and `approve` are the checkpoints it waits at. */
+export type CoachPhase =
+  | 'intake'
+  | 'exchanges'
+  | 'overview'
+  | 'grading'
+  | 'review'
+  | 'replay'
+  | 'scoring'
+  | 'improve'
+  | 'approve'
+  | 'done'
+
+/** The rubric, each 1-10. */
+export interface CoachScores {
+  directness: number
+  depth: number
+  specificity: number
+  structure: number
+  seniority: number
+}
+
+/** A quote the grader picked, placed in the run's transcript (`start`/`end` are offsets). */
+export interface CoachHighlight {
+  quote: string
+  kind: 'strength' | 'weakness' | 'missed'
+  comment: string
+  start: number
+  end: number
+}
+
+export type ReactionSignal = 'positive' | 'neutral' | 'probing' | 'sceptical' | 'moved_on' | 'none'
+
+/** How the candidate's own answer did, read partly from the interviewer's next turn. */
+export interface CoachHumanGrade {
+  scores: CoachScores
+  overall: number
+  reaction: {
+    signal: ReactionSignal
+    evidence: string
+    reading: string
+    span?: [number, number] | null
+  }
+  highlights: CoachHighlight[]
+  summary: string
+  better: string
+}
+
+/** How the session's own answer to the same question did. */
+export interface CoachSessionGrade {
+  scores: CoachScores
+  overall: number
+  versus_candidate: 'session' | 'candidate' | 'tie'
+  versus_reason: string
+  invented_facts: string[]
+  verdict_right: boolean | null
+  failure_tags: string[]
+  senior_answer: string
+  notes: string
+}
+
+/** What a replayed ask produced: the pre-answer, then the answer proper. */
+export interface CoachReplay {
+  quick: string
+  primary: string
+  /** True for COMPLETE, false for MORE, null for no verdict. */
+  verdict: boolean | null
+  quick_only: boolean
+  end_reason: string
+  quick_model: string | null
+  primary_model: string | null
+  first_text_ms: number | null
+  total_ms: number
+  error: string | null
+  error_code?: string | null
+}
+
+/** One question of the interview, its answer and the reaction to it, with what the coach found. */
+export interface CoachExchange {
+  idx: number
+  question_turns: number[]
+  answer_turns: number[]
+  reaction_turn: number | null
+  kind: string
+  topic: string
+  question: string
+  /** `holdout` questions are never shown to the rewriter; they check it did not overfit. */
+  split: 'train' | 'holdout'
+  question_span: [number, number]
+  answer_span: [number, number]
+  reaction_span: [number, number] | null
+  human?: CoachHumanGrade
+  session?: CoachSessionGrade
+  replays?: { baseline?: CoachReplay[] }
+  override?: { overall?: number; note?: string }
+}
+
+export interface CoachOverview {
+  role: string
+  interview_type: string
+  interviewer_style: string
+  topics: string[]
+  went_well: string[]
+  went_badly: string[]
+  outcome_signals: string
+  summary: string
+  overall: number
+}
+
+export interface CoachGate {
+  passed: boolean
+  reasons: string[]
+  metrics: {
+    questions?: number
+    comparisons?: number
+    decided?: number
+    wins?: number
+    win_rate?: number
+    mean_gain?: number
+    worst_question?: string | null
+    worst_gain?: number | null
+    holdout_gain?: number | null
+    regression_gain?: number | null
+    [key: string]: unknown
+  }
+}
+
+/** One blind comparison of a rewrite's answer with the current prompts' answer. */
+export interface CoachJudgment {
+  winner: 'candidate' | 'baseline' | 'tie'
+  candidate_score: number
+  baseline_score: number
+  reason: string
+  candidate_first: boolean
+  error?: string
+}
+
+/** One rewrite of the prompt set, and how it did when verified. */
+export interface CoachRound {
+  n: number
+  /** `user`: the user's edit of round `based_on`, verified again before it could be applied. */
+  source: 'coach' | 'user'
+  based_on?: number
+  answer_contract: string
+  quick_contract: string
+  changelog: { change: string; why: string; addresses: number[] }[]
+  profile_suggestions: { suggestion: string; why: string }[]
+  lint?: string[]
+  status: 'verifying' | 'verified' | 'failed' | 'lint_failed'
+  gate: CoachGate | null
+  /** Per question key (`q1`...): the blind comparisons. Absent from the `round` event. */
+  judgments?: Record<string, CoachJudgment[]>
+}
+
+export interface CoachSummary {
+  questions: number
+  candidate_mean: number | null
+  session_mean: number | null
+  rounds: number
+  passed: boolean
+  best_round: number | null
+  mean_gain: number | null
+  win_rate: number | null
+  decision: 'applied' | 'rejected' | null
+}
+
+/** Everything a run has worked out so far. Filled in phase by phase. */
+export interface CoachState {
+  exchanges?: CoachExchange[]
+  exchanges_confirmed?: boolean
+  overview?: CoachOverview
+  review_done?: boolean
+  regression?: { key: string; question: string; from_run: string }[]
+  rounds?: CoachRound[]
+  improve_done?: boolean
+  decision?: 'applied' | 'rejected'
+  applied_round?: number
+  notes?: { text: string; at: string }[]
+  summary?: CoachSummary
+}
+
+/** A row of `GET /v1/coach/runs`. */
+export interface CoachRunSummary {
+  id: string
+  prompt_set_id: string | null
+  prompt_set_tag: string
+  status: CoachStatus
+  phase: CoachPhase
+  profile_title: string
+  summary: CoachSummary | null
+  error: string | null
+  applied_version_id: string | null
+  created_at: string
+  updated_at: string
+  finished_at: string | null
+}
+
+/** `GET /v1/coach/runs/:id`: the run, with its transcript and everything worked out so far. */
+export interface CoachRun extends Omit<CoachRunSummary, 'summary'> {
+  profile_content: string
+  /** Canonical: one "They: ..." or "You: ..." line per turn. Every span is an offset into it. */
+  transcript: string
+  /** The prompt set as it was when the run started: what every rewrite is compared with. */
+  baseline: { answer_contract: string; quick_contract: string }
+  options: { auto_run?: boolean }
+  state: CoachState
+  usage: { calls?: number; sent_chars?: number; received_chars?: number; failures?: number }
+  /** A task is working on it now. */
+  active: boolean
+}
+
+export interface CoachRunInput {
+  prompt_set_id: string
+  /** Every turn labelled "They:" or "You:"; see `shared/coach.ts` for mapping other names. */
+  transcript: string
+  /** One of the account's profiles, or `profile` given inline. */
+  profile_id?: string
+  profile?: { title: string; content: string }
+  /** Run straight through, without stopping at the checkpoints. */
+  auto_run?: boolean
+}
+
+/** What the coach view needs to open its socket. */
+export interface CoachStreamConfig {
+  url: string
+  token: string | null
+}
+
+/** A file the user picked, as text. */
+export interface ImportedFile {
+  name: string
+  text: string
+}
