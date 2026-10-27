@@ -10,8 +10,11 @@ The phases, in order (``phase`` on the run):
 ``review``     Checkpoint: the user can override a grade or add a note.
 ``replay``     Replay each question through the live answer stages under the prompt set.
 ``scoring``    Grade each replayed answer against the rubric and the real one.
-``improve``    Rewrite the set's contracts and verify each rewrite, up to ``coach_max_rounds``.
-``approve``    Checkpoint: the user applies the best verified rewrite, edits it, or rejects it.
+``replayed``   Checkpoint: the user picks the questions the first round learns from.
+``improve``    One round: rewrite the set's contracts and verify the rewrite.
+``rounds``     Checkpoint: the user starts another round (with its own questions), edits a
+               round, approves one round's prompts, or finishes without changing anything.
+``approve``    Applying the approved round's prompts.
 ``done``
 =============  ============================================================================
 
@@ -207,8 +210,7 @@ class Runner:
             async with self._work():
                 await self._replay_baseline()
                 await self._grade_session()
-                await self._improve()
-            await self._approve()
+            await self._improve()
         except RunStopped:
             final = "cancelled"
         except asyncio.CancelledError:
@@ -420,118 +422,148 @@ class Runner:
         await self._each(todo, one)
 
     async def _improve(self) -> None:
-        if self.state.get("improve_done"):
-            return
-        await self._phase("improve")
-        rounds: list[dict] = self.state.setdefault("rounds", [])
-        await self._regression_items()
-        settings = self.registry.llm.current().settings
-        for round_ in rounds:
-            if round_.get("status") in ("verified", "failed") and _has_failed_judgments(round_):
-                # Gated, by an older version, on the judgments that got through. Judge the rest
-                # and gate it again.
-                await self.log(f"Finishing round {round_['n']}'s comparisons that failed before.")
-                round_["status"] = "verifying"
-                round_.pop("gate", None)
-                await self._verify(round_)
-        while True:
-            # Done once something passed and nothing that was tried is still failing: a prompt
-            # that passed is settled, and later rounds rewrite only the other one.
-            passed = self._passed_parts()
-            if passed and not (self._tried_parts() - passed):
-                break
-            if len([r for r in rounds if r.get("source") == "coach"]) >= settings.coach_max_rounds:
-                break
-            current = rounds[-1] if rounds else None
-            if current is None or current.get("status") in ("verified", "failed", "lint_failed"):
-                current = await self._rewrite(len(rounds) + 1)
-                rounds.append(current)
-                await self._save()
-                await self.emit("round", {"round": self._round_shape(current)})
-            if current["status"] == "lint_failed":
-                continue
-            await self._verify(current)
-        passed = self._passed_parts()
-        for part in PARTS:
-            if part in self._untested_parts():
-                await self.log(
-                    f"The {PART_LABEL[part]} rewrite could not be tested, as the replays got no "
-                    "pre-answers, so it stays as it is. Run the coach again once the keys have "
-                    "requests to spare."
-                )
-        if not passed and (self._tried_parts() or not self._untested_parts()):
-            await self.log(
-                "No rewrite beat your current prompts on the replays, so nothing will be changed. "
-                "Your answers' grades and the session's are still worth reading."
-            )
-        elif passed:
-            for part in PARTS:
-                if part not in passed and part in self._tried_parts():
-                    await self.log(
-                        f"No rewrite of the {PART_LABEL[part]} beat yours, so it stays as it is."
-                    )
-        self.state["improve_done"] = True
-        await self._save()
+        """Rewrite & verify, one round at a time, each started by the user.
 
-    async def _approve(self) -> None:
-        """Wait for the user to apply or keep each prompt that passed, one at a time or both."""
-        applied: dict = self.state.setdefault("applied_parts", {})
-        declined: list = self.state.setdefault("declined_parts", [])
-        while not self.state.get("decision"):
-            open_parts = self._open_parts()
-            if not open_parts:
-                if applied or declined:
-                    self.state["decision"] = "applied" if applied else "rejected"
-                    await self._save()
-                    await self.emit("decided", {"decision": self.state["decision"]})
-                return
-            reply = await self._wait("approve", {"approve", "reject"})
-            part = reply.get("part")
-            if part not in (None, "both", *PARTS):
-                await self.emit("problem", {"message": f"unknown prompt {part!r}"})
-                continue
-            parts = [part] if part in PARTS else open_parts
-            if reply["type"] == "reject":
-                parts = [p for p in parts if p in open_parts]
-                declined.extend(parts)
-                await self._save()
-                await self.emit("declined", {"parts": parts})
-                await self.log(
-                    "Kept your current " + " and ".join(PART_LABEL[p] for p in parts) + "."
-                )
-                continue
-            chosen = self._round(reply.get("round")) or self._best_round_for(parts[0])
-            if chosen is None:
-                await self.emit("problem", {"message": "no rewrite of that prompt passed"})
-                continue
-            edits = {
-                p: reply[CONTRACT[p]]
-                for p in parts
-                if isinstance(reply.get(CONTRACT[p]), str)
-                and reply[CONTRACT[p]].strip() != chosen[CONTRACT[p]].strip()
-            }
-            if edits:
-                async with self._work():
-                    chosen = await self._verify_edit(chosen, edits, parts)
-            gates = self._gates(chosen)
-            ok = [p for p in parts if (gates.get(p) or {}).get("passed")]
-            if not ok:
-                reasons = [r for p in parts for r in (gates.get(p) or {}).get("reasons", [])]
-                if edits:
+        A round learns from the questions the user picked for it (`new_round`); the rest are
+        held out, the check that the rewrite did not just fit the ones it was written from.
+        After each round the run waits: for another round, an edit of a round (verified as a
+        round of its own), the approval of one round's prompts (`approve`: applied, and the run
+        is done), or the end without changes (`reject`).
+        """
+        if self.state.get("decision"):
+            return
+        rounds: list[dict] = self.state.setdefault("rounds", [])
+        async with self._work():
+            await self._regression_items()
+            for round_ in rounds:
+                unfinished = round_.get("status") == "verifying"
+                if round_.get("status") in ("verified", "failed") and _has_failed_judgments(round_):
+                    # Gated, by an older version, on the judgments that got through. Judge the
+                    # rest and gate it again.
                     await self.log(
-                        "Your edit did not pass verification, so it was not applied: "
-                        + "; ".join(reasons or ["it was refused before testing"])
+                        f"Finishing round {round_['n']}'s comparisons that failed before."
                     )
-                else:
+                    round_["status"] = "verifying"
+                    round_.pop("gate", None)
+                    unfinished = True
+                if unfinished:
+                    await self._phase("improve")
+                    await self._verify(round_)
+                    await self._round_done(round_)
+        while not self.state.get("decision"):
+            if not rounds and self.row.options.get("auto_run"):
+                reply: dict = {"type": "new_round"}
+            elif not rounds:
+                reply = await self._wait("replayed", {"new_round", "reject"})
+            else:
+                reply = await self._wait("rounds", {"new_round", "edit_round", "approve", "reject"})
+            kind = reply["type"]
+            if kind == "new_round":
+                selected = self._selection(reply.get("selected"))
+                if not selected:
                     await self.emit(
-                        "problem", {"message": "that rewrite did not pass verification"}
+                        "problem", {"message": "choose at least one question for the round"}
                     )
-                continue
-            await self._apply(chosen, ok, force=bool(reply.get("force")))
+                    continue
+                async with self._work():
+                    await self._phase("improve")
+                    round_ = await self._rewrite(len(rounds) + 1, selected)
+                    rounds.append(round_)
+                    await self._save()
+                    await self.emit("round", {"round": self._round_shape(round_)})
+                    if round_["status"] != "lint_failed":
+                        await self._verify(round_)
+                    await self._round_done(round_)
+            elif kind == "edit_round":
+                await self._edit_round(reply)
+            elif kind == "reject":
+                self.state["decision"] = "rejected"
+                await self._save()
+                await self.emit("decided", {"decision": "rejected"})
+                await self.log("Finished without changes: your prompts are as they were.")
+            else:
+                await self._approve(reply)
+
+    async def _round_done(self, round_: dict) -> None:
+        await self.log(
+            f"Round {round_['n']} is done. Approve it, edit it, or start a new round with the "
+            "questions it should learn from."
+        )
+
+    def _selection(self, value: Any) -> list[int]:
+        """The questions (by number) a round learns from: every one when the command does not
+        say, as for a run that goes straight through."""
+        count = len(self.state.get("exchanges", []))
+        if value is None:
+            return list(range(count))
+        if not isinstance(value, list):
+            return []
+        return sorted(
+            {v for v in value if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < count}
+        )
+
+    async def _edit_round(self, reply: dict) -> None:
+        """The user's edit of a round, verified as a round of its own before it can be
+        approved."""
+        chosen = self._round(reply.get("round"))
+        if chosen is None or chosen.get("status") not in ("verified", "failed", "lint_failed"):
+            await self.emit("problem", {"message": "only a finished round can be edited"})
+            return
+        edits = {
+            p: reply[CONTRACT[p]]
+            for p in PARTS
+            if isinstance(reply.get(CONTRACT[p]), str)
+            and reply[CONTRACT[p]].strip() != chosen[CONTRACT[p]].strip()
+        }
+        if not edits:
+            await self.emit("problem", {"message": "nothing was edited"})
+            return
+        async with self._work():
+            await self._phase("improve")
+            round_ = await self._verify_edit(chosen, edits)
+            await self._round_done(round_)
+
+    async def _approve(self, reply: dict) -> None:
+        """Apply one finished round's prompts, and so finish the run. A round with a prompt
+        that did not pass is applied only when the user said to apply it anyway."""
+        round_ = self._round(reply.get("round"))
+        if round_ is None or round_.get("status") not in ("verified", "failed"):
+            await self.emit("problem", {"message": "only a finished, tested round can be approved"})
+            return
+        parts = [p for p in PARTS if self._changed(round_, p)]
+        if not parts:
+            await self.emit(
+                "problem", {"message": f"round {round_['n']} left both prompts as they are"}
+            )
+            return
+        gates = self._gates(round_)
+        unverified = [p for p in parts if not (gates.get(p) or {}).get("passed")]
+        if unverified and not reply.get("unverified"):
+            what = " and ".join(PART_LABEL[p] for p in unverified)
+            await self.emit(
+                "problem",
+                {
+                    "message": f"round {round_['n']}'s {what} did not pass verification; "
+                    "approve it anyway to apply it"
+                },
+            )
+            return
+        await self._phase("approve")
+        if not await self._apply(round_, parts, force=bool(reply.get("force"))):
+            return
+        if unverified:
+            await self.log(
+                "Applied although the "
+                + " and ".join(PART_LABEL[p] for p in unverified)
+                + " did not pass verification, as you asked."
+            )
+        self.state["decision"] = "applied"
+        await self._save()
+        await self.emit("decided", {"decision": "applied"})
 
     # ------------------------------------------------------------------ rewrite and verify
 
-    async def _rewrite(self, n: int) -> dict:
+    async def _rewrite(self, n: int, selected: list[int]) -> dict:
         await self._pause_point()
         await self.log(f"Rewriting your prompts (round {n}).")
         base_answer, base_quick = (
@@ -544,7 +576,8 @@ class Runner:
         # verification says whether that one improved, and the user can take each from its own
         # round.
         settled = self._passed_parts()
-        feedback = self._feedback(previous) if previous else None
+        train = {self._key(e) for e in self.state["exchanges"] if e["idx"] in selected}
+        feedback = self._feedback(previous, train) if previous else None
         if settled:
             names = {"quick": "quick_contract", "answer": "answer_contract"}
             feedback = "\n".join(
@@ -559,7 +592,7 @@ class Runner:
             answer_contract=base_answer,
             quick_contract=base_quick,
             brief=settings.answer_brief,
-            findings=self._findings(),
+            findings=self._findings(selected),
             notes=[n["text"] for n in self.state.get("notes", [])],
             feedback=feedback,
             keep_verdict=_has_verdict(base_quick),
@@ -573,12 +606,18 @@ class Runner:
             "quick_contract": reply.quick_contract.strip(),
             "changelog": [c.model_dump() for c in reply.changelog],
             "profile_suggestions": [p.model_dump() for p in reply.profile_suggestions],
+            "selected": selected,
             "replays": {},
             "judgments": {},
             "gate": None,
         }
         for part in settled:
-            round_[CONTRACT[part]] = self._baseline_contract(part)
+            # The version that passed, so approving this round does not lose it. It is
+            # replayed with the rest, and so verified again.
+            best = self._best_round_for(part)
+            round_[CONTRACT[part]] = (
+                best[CONTRACT[part]] if best is not None else self._baseline_contract(part)
+            )
         problems = self._lint(round_)
         round_["lint"] = problems
         round_["status"] = "lint_failed" if problems else "verifying"
@@ -587,7 +626,7 @@ class Runner:
         return round_
 
     async def _verify(self, round_: dict) -> None:
-        items = self._items()
+        items = self._items(round_)
         await self.log(
             f"Verifying round {round_['n']}: replaying {len(items)} questions under the old and "
             "the new prompts, and comparing the answers blind."
@@ -686,9 +725,9 @@ class Runner:
                     f"Round {round_['n']}: {name} did not pass: " + "; ".join(gate["reasons"])
                 )
 
-    async def _verify_edit(self, chosen: dict, edits: dict[str, str], parts: list[str]) -> dict:
-        """A round of the user's edit, verified before it can be applied. A prompt that is not
-        being approved goes back to the current one, so only what is approved is replayed."""
+    async def _verify_edit(self, chosen: dict, edits: dict[str, str]) -> dict:
+        """A round of the user's edit of ``chosen``, verified before it can be approved: the
+        edited prompts, and the round's others as they were. It holds out what ``chosen`` did."""
         rounds = self.state["rounds"]
         round_ = {
             "n": len(rounds) + 1,
@@ -700,15 +739,10 @@ class Runner:
             "judgments": {},
             "gate": None,
         }
+        if "selected" in chosen:
+            round_["selected"] = list(chosen["selected"])
         for part in PARTS:
-            text = (
-                edits[part]
-                if part in edits
-                else chosen[CONTRACT[part]]
-                if part in parts
-                else self._baseline_contract(part)
-            )
-            round_[CONTRACT[part]] = text.strip()
+            round_[CONTRACT[part]] = edits.get(part, chosen[CONTRACT[part]]).strip()
         round_["lint"] = self._lint(round_, edited=True)
         rounds.append(round_)
         await self.emit("round", {"round": self._round_shape(round_)})
@@ -721,7 +755,7 @@ class Runner:
             await self._save()
             return round_
         round_["status"] = "verifying"
-        await self._phase("approve")
+        await self._save()
         await self._verify(round_)
         return round_
 
@@ -783,11 +817,21 @@ class Runner:
 
     # ------------------------------------------------------------------ verification pieces
 
-    def _items(self) -> list[dict]:
+    def _items(self, round_: dict | None = None) -> list[dict]:
+        """The questions to verify ``round_`` on. Those it learned from are its train split
+        and the rest are held out; a round from before questions were picked per round uses
+        the run's split."""
+        selected = (round_ or {}).get("selected")
+
+        def split(e: dict) -> str:
+            if selected is None:
+                return e.get("split", "train")
+            return "train" if e["idx"] in selected else "holdout"
+
         items = [
             {
                 "key": self._key(e),
-                "split": e.get("split", "train"),
+                "split": split(e),
                 "profile": self.row.profile_content,
                 "context": self._context(e),
                 "question": text_of(self.transcript, e["question_turns"]),
@@ -1027,10 +1071,12 @@ class Runner:
 
     # ------------------------------------------------------------------ text for the rewriter
 
-    def _findings(self) -> str:
+    def _findings(self, selected: list[int]) -> str:
+        """What the rewriter is shown: the questions picked for the round, and nothing of the
+        ones held out."""
         blocks: list[str] = []
         for e in self.state["exchanges"]:
-            if e.get("split") != "train" or "session" not in e:
+            if e["idx"] not in selected or "session" not in e:
                 continue
             session, human = e["session"], e.get("human") or {}
             replay = e["replays"]["baseline"][0]
@@ -1061,7 +1107,9 @@ class Runner:
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks) or "(no findings)"
 
-    def _feedback(self, previous: dict) -> str:
+    def _feedback(self, previous: dict, train: set[str]) -> str:
+        """Why ``previous`` did not pass, told about the questions in ``train`` only: the ones
+        the new round learns from."""
         if previous.get("status") == "lint_failed":
             return "It was refused before testing: " + "; ".join(previous.get("lint", []))
         gates = self._gates(previous)
@@ -1072,7 +1120,6 @@ class Runner:
             for p, g in gates.items()
             if g and not g.get("passed")
         ] or ["Why it failed: " + "; ".join((previous.get("gate") or {}).get("reasons", []))]
-        train = {self._key(e) for e in self.state["exchanges"] if e.get("split") == "train"}
         for key, pairs in previous.get("judgments", {}).items():
             # Only the questions the rewriter was shown: telling it why it lost held-out
             # questions would be showing it the held-out questions.
@@ -1402,15 +1449,13 @@ class Runner:
     # ------------------------------------------------------------------ helpers
 
     def _set_exchanges(self, exchanges: list[dict]) -> None:
-        holdout = len(exchanges) >= 6
+        # No split here: each round holds out the questions the user did not pick for it.
         for i, exchange in enumerate(exchanges):
             exchange["idx"] = i
             exchange.setdefault("kind", "other")
             exchange.setdefault("topic", "")
             if not exchange.get("question"):
                 exchange["question"] = text_of(self.transcript, exchange["question_turns"])[:200]
-            # Every third question, spread over the interview, is never shown to the rewriter.
-            exchange["split"] = "holdout" if holdout and i % 3 == 2 else "train"
             q0, q1 = self.transcript.span(exchange["question_turns"])
             a0, a1 = self.transcript.span(exchange["answer_turns"])
             exchange["question_span"] = [q0, q1]
@@ -1524,12 +1569,6 @@ class Runner:
             if g and g.get("untested")
         }
         return untested - self._tried_parts()
-
-    def _open_parts(self) -> list[str]:
-        """Prompts with a rewrite that passed, not yet applied or kept as they are."""
-        done = set(self.state.get("applied_parts", {})) | set(self.state.get("declined_parts", []))
-        passed = self._passed_parts()
-        return [p for p in PARTS if p in passed and p not in done]
 
     def _best_round_for(self, part: str) -> dict | None:
         passed = [

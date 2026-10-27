@@ -1,8 +1,9 @@
 /**
- * The rewrites of the prompt set, and the evidence for each. The two prompts -- the pre-answer's
- * and the answer's -- are verified separately against the current ones, on the same replays
- * judged blind, and each is applied (or kept as it is) on its own: a pre-answer prompt that won
- * can go in while the answer prompt stays. One you edit is verified again first.
+ * Rewrite & verify, one round at a time. Each round learns from the questions you pick for it
+ * (the rest are held out, to check it did not just fit those), rewrites both prompts, and is
+ * verified against your current ones on fresh replays judged blind. After a round the run waits:
+ * start a new round, edit a round (verified as a round of its own), approve one round to apply
+ * its prompts and finish, or finish without changes.
  */
 
 import { useEffect, useMemo, useState } from 'react'
@@ -11,7 +12,6 @@ import {
   CONTRACT,
   PARTS,
   PART_LABEL,
-  bestRound,
   bestRoundFor,
   changedPart,
   diffLines,
@@ -21,63 +21,96 @@ import {
   roundGates,
 } from '@shared/coach'
 import type { CoachCommand } from '@shared/protocol'
-import type { CoachGate, CoachPart, CoachRound, CoachRun } from '@shared/types'
+import type { CoachExchange, CoachGate, CoachPart, CoachRound, CoachRun } from '@shared/types'
 
 import { Banner, Button, Card, inputStyles } from '../../ui'
-import { Label, percent, signed } from './parts'
+import { Label, Score, percent, signed } from './parts'
+import { KIND_TEXT } from './QuestionsTab'
+
+type Send = (command: CoachCommand) => Promise<string | null>
 
 export function ChangesTab({
   run,
-  waiting,
+  waitingAt,
   working,
   conflict,
   send,
 }: {
   run: CoachRun
-  /** The run is waiting at the approve checkpoint. */
-  waiting: boolean
+  /** The checkpoint the run is waiting at, if any. */
+  waitingAt: string | null
   /** A task is working on the run now. */
   working: boolean
   conflict: string | null
-  send: (command: CoachCommand) => Promise<string | null>
+  send: Send
 }) {
   const rounds = run.state.rounds ?? []
-  const best = bestRound(rounds)
+  const exchanges = run.state.exchanges ?? []
+  const last = rounds[rounds.length - 1] ?? null
   const [chosen, setChosen] = useState<number | null>(null)
-  const round = rounds.find((r) => r.n === chosen) ?? best ?? rounds[rounds.length - 1] ?? null
+  // The question picker for a new round, in place of a round's detail.
+  const [picking, setPicking] = useState(false)
+  const round = rounds.find((r) => r.n === chosen) ?? last
+  // A round can be started, edited or approved only while the run waits after one.
+  const betweenRounds = waitingAt === 'rounds'
 
-  // Follow the newest round while the run is producing them, until one is picked.
+  // Follow the newest round as the run produces it.
+  const count = rounds.length
   useEffect(() => {
-    if (chosen !== null && !rounds.some((r) => r.n === chosen)) setChosen(null)
-  }, [rounds, chosen])
+    setChosen(null)
+    setPicking(false)
+  }, [count])
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const act = async (command: CoachCommand) => {
+    setBusy(true)
+    setError(null)
+    const problem = await send(command)
+    setBusy(false)
+    if (problem) setError(problem)
+    return problem
+  }
 
   const decision = run.state.decision
   const applied = run.state.applied_parts ?? {}
-  const declined = run.state.declined_parts ?? []
-  // Prompts with a rewrite that passed, still to apply or keep.
-  const open = PARTS.filter(
-    (part) => !decision && bestRoundFor(rounds, run.baseline, part) && applied[part] === undefined && !declined.includes(part),
-  )
-  // Prompts some round rewrote but none could test: no verdict on them either way.
-  const gatesFor = (part: CoachPart) =>
-    rounds.map((r) => roundGates(r, run.baseline)[part]).filter((g): g is CoachGate => Boolean(g))
-  const rewritten = PARTS.filter((part) => gatesFor(part).length)
-  const untested = rewritten.filter((part) => gatesFor(part).every((g) => g.untested))
-  if (!rounds.length) {
-    return (
-      <p className="text-sm text-zinc-500">
-        {run.state.improve_done
-          ? 'No rewrite was produced.'
-          : working && run.phase === 'improve'
-            ? 'Writing the first rewrite of your prompts…'
-            : 'The rewrite comes once the session’s answers are graded.'}
-      </p>
-    )
-  }
-
   const appliedText = PARTS.filter((part) => applied[part] !== undefined)
     .map((part) => `the ${PART_LABEL[part].toLowerCase()} from round ${applied[part]}`)
     .join(' and ')
+
+  if (!rounds.length) {
+    if (waitingAt === 'replayed') {
+      return (
+        <div className="space-y-3">
+          <Banner kind="warning">
+            The replays are graded. Pick the questions the first rewrite learns from; the ones you leave out are held out, to
+            check the rewrite works on questions it was not written from.
+          </Banner>
+          <QuestionPicker
+            exchanges={exchanges}
+            action="Start Rewrite & verify"
+            busy={busy}
+            onRun={(selected) => void act({ type: 'new_round', selected })}
+          />
+          {error ? <Banner kind="error">{error}</Banner> : null}
+          <div className="flex justify-end">
+            <Button variant="subtle" size="sm" disabled={busy} onClick={() => void act({ type: 'reject' })}>
+              Finish without rewriting
+            </Button>
+          </div>
+        </div>
+      )
+    }
+    return (
+      <p className="text-sm text-zinc-500">
+        {decision === 'rejected'
+          ? 'Finished without rewriting your prompts.'
+          : working && run.phase === 'improve'
+            ? 'Writing the first rewrite of your prompts…'
+            : 'The rewrite comes once the session’s answers are graded and you have picked the questions it learns from.'}
+      </p>
+    )
+  }
 
   return (
     <div className="space-y-3">
@@ -87,34 +120,26 @@ export function ChangesTab({
           history.
         </Banner>
       ) : decision === 'rejected' ? (
-        <Banner kind="info">You kept your current prompts. Your prompt set is unchanged.</Banner>
-      ) : run.state.improve_done && !best?.gate?.passed ? (
+        <Banner kind="info">You finished without changes. Your prompt set is unchanged.</Banner>
+      ) : betweenRounds ? (
         <Banner kind="warning">
-          {untested.length === rewritten.length
-            ? 'The rewrites could not be tested, so nothing will change. '
-            : 'No rewrite beat your current prompts on the replays, so nothing will change. '}
-          {untested.includes('quick')
-            ? 'The pre-answer rewrite was never tested: the replays got no pre-answers (usually its keys are out of requests for the day). Run the coach again once they have some to spare. '
-            : ''}
-          The rounds and why they did not pass are below.
-        </Banner>
-      ) : null}
-      {waiting && open.length ? (
-        <Banner kind="warning">
-          {open.length === 2
-            ? 'Both prompts passed. Apply each one, or keep your current one, separately.'
-            : `The ${PART_LABEL[open[0]!].toLowerCase()} passed and is waiting for you: apply it or keep your current one.`}
+          Round {last?.n} is done. Approve a round to apply its prompts and finish, or start a new round.
         </Banner>
       ) : null}
 
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {rounds.map((r) => (
           <button
             key={r.n}
             type="button"
-            onClick={() => setChosen(r.n)}
+            onClick={() => {
+              setChosen(r.n)
+              setPicking(false)
+            }}
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
-              round?.n === r.n ? 'bg-white/[0.08] text-zinc-100 ring-white/[0.12]' : 'text-zinc-400 ring-white/[0.06] hover:text-zinc-200'
+              !picking && round?.n === r.n
+                ? 'bg-white/[0.08] text-zinc-100 ring-white/[0.12]'
+                : 'text-zinc-400 ring-white/[0.06] hover:text-zinc-200'
             }`}
           >
             Round {r.n}
@@ -122,20 +147,138 @@ export function ChangesTab({
             <RoundMark run={run} round={r} />
           </button>
         ))}
+        {!decision ? (
+          <button
+            type="button"
+            disabled={!betweenRounds || busy}
+            title={betweenRounds ? 'Rewrite & verify once more' : 'Once the last round is done'}
+            onClick={() => setPicking(true)}
+            className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+              picking ? 'bg-accent-500/15 text-accent-200 ring-accent-500/30' : 'text-accent-300 ring-accent-500/25 hover:bg-accent-500/10'
+            }`}
+          >
+            + New round
+          </button>
+        ) : null}
       </div>
 
-      {round ? (
+      {picking && betweenRounds ? (
+        <>
+          <QuestionPicker
+            exchanges={exchanges}
+            action={`Run round ${rounds.length + 1}`}
+            busy={busy}
+            onRun={(selected) => void act({ type: 'new_round', selected })}
+            onCancel={() => setPicking(false)}
+          />
+          {error ? <Banner kind="error">{error}</Banner> : null}
+        </>
+      ) : round ? (
         <RoundDetail
           key={round.n}
           run={run}
           round={round}
-          open={waiting ? open : []}
+          canAct={betweenRounds && !decision}
           conflict={conflict}
           send={send}
           onPick={setChosen}
         />
       ) : null}
+
+      {betweenRounds && !decision && !picking ? (
+        <div className="flex justify-end border-t border-white/[0.06] pt-3">
+          <Button variant="subtle" size="sm" disabled={busy} onClick={() => void act({ type: 'reject' })}>
+            Finish without changes
+          </Button>
+        </div>
+      ) : null}
     </div>
+  )
+}
+
+/** Which questions a round learns from. Every one is picked to begin with. */
+function QuestionPicker({
+  exchanges,
+  action,
+  busy,
+  onRun,
+  onCancel,
+}: {
+  exchanges: CoachExchange[]
+  action: string
+  busy: boolean
+  onRun: (selected: number[]) => void
+  onCancel?: () => void
+}) {
+  const [picked, setPicked] = useState<Set<number>>(() => new Set(exchanges.map((e) => e.idx)))
+  const toggle = (idx: number) =>
+    setPicked((now) => {
+      const next = new Set(now)
+      if (next.has(idx)) next.delete(idx)
+      else next.add(idx)
+      return next
+    })
+  const all = picked.size === exchanges.length
+  const heldOut = exchanges.length - picked.size
+
+  return (
+    <Card className="px-4 py-3">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <Label>Questions this round learns from</Label>
+        <Button
+          size="sm"
+          variant="subtle"
+          onClick={() => setPicked(all ? new Set() : new Set(exchanges.map((e) => e.idx)))}
+        >
+          {all ? 'Clear all' : 'Pick all'}
+        </Button>
+      </div>
+      <ul className="space-y-1">
+        {exchanges.map((e) => (
+          <li key={e.idx}>
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 hover:bg-white/[0.03]">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-accent-500"
+                checked={picked.has(e.idx)}
+                onChange={() => toggle(e.idx)}
+              />
+              <span className="mt-px rounded bg-white/[0.06] px-1.5 font-mono text-[11px] text-zinc-400">Q{e.idx + 1}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12.5px] text-zinc-200">{e.question}</span>
+                <span className="block text-[11px] text-zinc-500">
+                  {KIND_TEXT[e.kind] ?? e.kind}
+                  {e.topic ? ` · ${e.topic}` : ''}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1.5">
+                <Score value={e.override?.overall ?? e.human?.overall} label="you" />
+                <Score value={e.session?.overall} label="session" />
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <span className="mr-auto text-xs text-zinc-500">
+          {picked.size} of {exchanges.length} picked
+          {heldOut ? ` · ${heldOut} held out to check the rewrite` : ' · none held out, so there is no held-out check'}
+        </span>
+        {onCancel ? (
+          <Button size="sm" variant="subtle" disabled={busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={busy || picked.size === 0}
+          onClick={() => onRun([...picked].sort((a, b) => a - b))}
+        >
+          {busy ? 'Starting…' : action}
+        </Button>
+      </div>
+    </Card>
   )
 }
 
@@ -155,60 +298,74 @@ function RoundMark({ run, round }: { run: CoachRun; round: CoachRound }) {
 function RoundDetail({
   run,
   round,
-  open,
+  canAct,
   conflict,
   send,
   onPick,
 }: {
   run: CoachRun
   round: CoachRound
-  /** Prompts the user can still apply or keep, while the run waits for them. */
-  open: CoachPart[]
+  /** The run is waiting between rounds, so this round can be edited or approved. */
+  canAct: boolean
   conflict: string | null
-  send: (command: CoachCommand) => Promise<string | null>
+  send: Send
   onPick: (round: number) => void
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // What the last apply was, to repeat it over a conflict.
-  const [last, setLast] = useState<{ part: CoachPart; text?: string } | null>(null)
+  // Approving a round with a prompt that did not pass asks first.
+  const [confirming, setConfirming] = useState(false)
+  // Set once an approve was sent, to repeat it over a conflict.
+  const [approved, setApproved] = useState<{ unverified: boolean } | null>(null)
 
-  const apply = async (part: CoachPart, text?: string, force = false) => {
+  const finished = round.status === 'verified' || round.status === 'failed'
+  const gates = roundGates(round, run.baseline)
+  const changed = PARTS.filter((part) => changedPart(round, run.baseline, part))
+  const notPassed = changed.filter((part) => !gates[part]?.passed)
+  const exchanges = run.state.exchanges ?? []
+
+  const perform = async (command: CoachCommand) => {
     setBusy(true)
     setError(null)
-    setLast({ part, text })
-    const problem = await send({
-      type: 'approve',
-      round: round.n,
-      part,
-      ...(text !== undefined ? { [CONTRACT[part]]: text } : {}),
-      ...(force ? { force: true } : {}),
-    })
+    const problem = await send(command)
     setBusy(false)
     if (problem) setError(problem)
     return problem
   }
-
-  const keep = async (part?: CoachPart) => {
-    setBusy(true)
-    setError(null)
-    const problem = await send(part ? { type: 'reject', part } : { type: 'reject' })
-    setBusy(false)
-    if (problem) setError(problem)
+  const approve = async (unverified: boolean, force = false) => {
+    setApproved({ unverified })
+    setConfirming(false)
+    await perform({
+      type: 'approve',
+      round: round.n,
+      ...(unverified ? { unverified: true } : {}),
+      ...(force ? { force: true } : {}),
+    })
   }
 
   return (
     <div className="space-y-3">
+      {round.selected ? (
+        <p className="text-xs text-zinc-500">
+          Learned from {round.selected.map((i) => `Q${i + 1}`).join(', ') || 'no question'}
+          {round.selected.length < exchanges.length
+            ? ` · held out ${exchanges
+                .filter((e) => !round.selected!.includes(e.idx))
+                .map((e) => `Q${e.idx + 1}`)
+                .join(', ')}`
+            : ' · nothing held out'}
+        </p>
+      ) : null}
+
       {PARTS.map((part) => (
         <PartCard
           key={part}
           run={run}
           round={round}
           part={part}
-          canDecide={open.includes(part)}
+          canEdit={canAct && round.status !== 'verifying'}
           busy={busy}
-          onApply={(text) => apply(part, text)}
-          onKeep={() => void keep(part)}
+          onVerifyEdit={(text) => perform({ type: 'edit_round', round: round.n, [CONTRACT[part]]: text })}
           onPick={onPick}
         />
       ))}
@@ -250,45 +407,65 @@ function RoundDetail({
       {round.lint?.length && round.status === 'lint_failed' ? (
         <Banner kind="warning">Refused before testing: {round.lint.join('; ')}.</Banner>
       ) : null}
-      {conflict && open.length && last ? (
+      {conflict && canAct && approved ? (
         <Banner kind="warning">
           Your prompt set was edited after this run started; applying replaces those edits.
-          <Button size="sm" className="ml-2" disabled={busy} onClick={() => void apply(last.part, last.text, true)}>
+          <Button size="sm" className="ml-2" disabled={busy} onClick={() => void approve(approved.unverified, true)}>
             Apply anyway
           </Button>
         </Banner>
       ) : null}
       {error ? <Banner kind="error">{error}</Banner> : null}
 
-      {open.length === 2 ? (
-        <div className="flex items-center justify-end">
-          <Button variant="subtle" disabled={busy} onClick={() => void keep()}>
-            Keep both current prompts
-          </Button>
-        </div>
+      {canAct && finished && changed.length ? (
+        confirming ? (
+          <Banner kind="warning">
+            Round {round.n}’s {notPassed.map((part) => PART_LABEL[part].toLowerCase()).join(' and ')}{' '}
+            did not pass verification. Apply this round anyway?
+            <span className="ml-2 inline-flex gap-1.5">
+              <Button size="sm" variant="primary" disabled={busy} onClick={() => void approve(true)}>
+                Apply anyway
+              </Button>
+              <Button size="sm" variant="subtle" disabled={busy} onClick={() => setConfirming(false)}>
+                Back
+              </Button>
+            </span>
+          </Banner>
+        ) : (
+          <div className="flex items-center justify-end gap-2">
+            <span className="mr-auto text-xs text-zinc-500">
+              Applies this round’s {changed.map((part) => PART_LABEL[part].toLowerCase()).join(' and ')} and finishes the run.
+            </span>
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => (notPassed.length ? setConfirming(true) : void approve(false))}
+            >
+              {busy ? 'Working…' : `Approve round ${round.n}`}
+            </Button>
+          </div>
+        )
       ) : null}
     </div>
   )
 }
 
-/** One prompt in one round: how its rewrite did, what changed, and what to do with it. */
+/** One prompt in one round: how its rewrite did, and what changed. */
 function PartCard({
   run,
   round,
   part,
-  canDecide,
+  canEdit,
   busy,
-  onApply,
-  onKeep,
+  onVerifyEdit,
   onPick,
 }: {
   run: CoachRun
   round: CoachRound
   part: CoachPart
-  canDecide: boolean
+  canEdit: boolean
   busy: boolean
-  onApply: (text?: string) => Promise<string | null>
-  onKeep: () => void
+  onVerifyEdit: (text: string) => Promise<string | null>
   onPick: (round: number) => void
 }) {
   const label = PART_LABEL[part]
@@ -299,7 +476,6 @@ function PartCard({
   const edited = text.trim() !== proposed.trim()
   const changed = changedPart(round, run.baseline, part)
   const gate = roundGates(round, run.baseline)[part]
-  const passed = Boolean(gate?.passed)
   const appliedFrom = run.state.applied_parts?.[part]
   const kept = run.state.declined_parts?.includes(part)
   const elsewhere = bestRoundFor(run.state.rounds, run.baseline, part)
@@ -338,18 +514,32 @@ function PartCard({
           <div className="mt-3">
             <div className="mb-1 flex items-center justify-between gap-2">
               <span className="text-[12px] font-medium text-zinc-300">Against what you have now</span>
-              {canDecide ? (
+              {canEdit ? (
                 <Button size="sm" variant="subtle" onClick={() => setEditing((on) => !on)}>
-                  {editing ? 'Show the changes' : 'Edit before applying'}
+                  {editing ? 'Show the changes' : 'Edit'}
                 </Button>
               ) : null}
             </div>
             {editing ? (
               <>
                 <ContractEditor value={text} onChange={setText} />
-                {edited ? (
-                  <p className="mt-1 text-xs text-amber-300">Your edit will be replayed and judged again before it can be applied.</p>
-                ) : null}
+                <div className="mt-2 flex items-center justify-end gap-2">
+                  <span className="mr-auto text-xs text-zinc-500">
+                    Your edit is replayed and judged as a new round, which you can then approve.
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy || !edited}
+                    onClick={() =>
+                      void onVerifyEdit(text).then((problem) => {
+                        if (!problem) setEditing(false)
+                      })
+                    }
+                  >
+                    Verify my edit
+                  </Button>
+                </div>
               </>
             ) : (
               <Diff before={before} after={text} />
@@ -357,36 +547,6 @@ function PartCard({
           </div>
         </>
       )}
-
-      {canDecide && changed ? (
-        <div className="mt-3 flex items-center justify-end gap-2">
-          {!passed && !edited && elsewhere && elsewhere.n !== round.n ? (
-            <span className="mr-auto text-xs text-zinc-500">
-              This version did not pass; round {elsewhere.n}’s did.
-            </span>
-          ) : null}
-          <Button variant="subtle" disabled={busy} onClick={onKeep}>
-            Keep mine
-          </Button>
-          <Button
-            variant="primary"
-            disabled={busy || (!passed && !edited)}
-            onClick={() =>
-              void onApply(edited ? text : undefined).then((problem) => {
-                if (!problem && edited) setEditing(false)
-              })
-            }
-          >
-            {busy ? 'Working…' : edited ? 'Verify and apply' : `Apply this ${label.toLowerCase()}`}
-          </Button>
-        </div>
-      ) : canDecide && elsewhere ? (
-        <div className="mt-3 flex justify-end">
-          <Button variant="subtle" disabled={busy} onClick={onKeep}>
-            Keep mine
-          </Button>
-        </div>
-      ) : null}
     </Card>
   )
 }

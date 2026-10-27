@@ -290,7 +290,11 @@ export type CoachPhase =
   | 'review'
   | 'replay'
   | 'scoring'
+  /** Waiting for the user to pick the questions the first round learns from. */
+  | 'replayed'
   | 'improve'
+  /** Waiting after a round: another round, an edit, approve one, or finish without. */
+  | 'rounds'
   | 'approve'
   | 'done'
 
@@ -452,6 +456,9 @@ export interface CoachRound {
   profile_suggestions: { suggestion: string; why: string }[]
   lint?: string[]
   status: 'verifying' | 'verified' | 'failed' | 'lint_failed'
+  /** The questions (by number) the round learned from; the rest were held out. Absent from
+   * runs from before questions were picked per round. */
+  selected?: number[]
   /** Passed when either prompt did; each prompt's own verification is in `gates`. */
   gate: CoachGate | null
   /** Per prompt: null for one this round left as it was. Absent from runs before the split. */
@@ -482,13 +489,12 @@ export interface CoachState {
   review_done?: boolean
   regression?: { key: string; question: string; from_run: string }[]
   rounds?: CoachRound[]
-  improve_done?: boolean
-  /** Set once every prompt that passed has been applied or kept. */
+  /** Set when the run is done: a round's prompts applied, or finished without changes. */
   decision?: 'applied' | 'rejected'
   applied_round?: number
   /** Per prompt: the round it was applied from. */
   applied_parts?: Partial<Record<CoachPart, number>>
-  /** Prompts the user chose to keep as they are. */
+  /** Runs from before rounds were approved whole: prompts the user chose to keep. */
   declined_parts?: CoachPart[]
   notes?: { text: string; at: string }[]
   summary?: CoachSummary

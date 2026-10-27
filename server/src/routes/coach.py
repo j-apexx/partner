@@ -64,7 +64,8 @@ class CreateBody(BaseModel):
     profile: InlineProfile | None = None
     #: One of the account's finished sessions: the interview this run is about.
     session_id: uuid.UUID | None = None
-    #: Run straight through without stopping at the two checkpoints.
+    #: Skip the question and grade checkpoints, and start the first round on every question.
+    #: The run still stops after that round, for the user to approve it or go again.
     auto_run: bool = False
 
 

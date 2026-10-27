@@ -398,23 +398,30 @@ The run then goes through these phases (`coach/runner.py`):
    (`coach/replay.py`): the same stages, models and keys as a live ask. The session's answer is
    graded the same way, and also checked for facts the profile does not support. A replay the
    provider failed is retried, then left out; it is never graded as a bad answer.
-5. **Rewrite & verify,** in rounds (`coach_max_rounds`). The coach rewrites both contracts from
-   patterns across the questions, never from one interview's facts. Facts the profile lacked
-   become *profile suggestions*, which are never applied for you. Each rewrite is replayed
-   against the current set, twice per question, and judged blind with the order swapped. It
-   is offered only if `coach/gate.py` passes it:
+   *Checkpoint:* the user picks the questions the first round learns from (`new_round` with
+   `selected`, the question numbers; all of them when left out).
+5. **Rewrite & verify,** one round at a time. The coach rewrites both contracts from patterns
+   across the picked questions, never from one interview's facts; the questions not picked are
+   held out, never shown to the rewriter. Facts the profile lacked become *profile
+   suggestions*, which are never applied for you. Each rewrite is replayed against the current
+   set, twice per question, and judged blind with the order swapped. A prompt passes if
+   `coach/gate.py` passes it:
    - it wins at least 60% of decided comparisons;
    - the mean score is up by at least 0.5;
    - no question drops by more than 1.5;
-   - the held-out questions (a third, from 6 up) do not get worse;
+   - the held-out questions (those not picked for the round, if any) do not get worse;
    - the quick verdict line still parses;
    - no markdown creeps in.
 
    The newest exchanges from this set's earlier runs are re-verified too, so a run cannot undo
-   an earlier gain. A failed round's reasons go into the next one.
-6. **Approve.** The best verified round is shown as a diff. *Checkpoint:* `approve` (optionally
-   with edited text, which is verified again first) or `reject`. Applying updates the set in
-   place and writes a `prompt_set_versions` row, so the old text is one Restore away.
+   an earlier gain. *Checkpoint* after each round: `new_round` (with its own `selected`; the
+   last round's reasons go into it, and a prompt that passed in an earlier round is carried
+   into it as it passed), `edit_round` (the user's text, verified as a round of its own),
+   `approve`, or `reject` (finish without changes).
+6. **Approve.** `approve` with a `round` applies the prompts that round changed and finishes the
+   run. A round with a prompt that did not pass is applied only with `unverified: true`.
+   Applying updates the set in place and writes a `prompt_set_versions` row, so the old text
+   is one Restore away.
 
 At any time the user can send `note` (steering for the next coach call), `pause`, `resume` and
 `cancel`. Commands go over `POST /runs/{id}/commands`. `WS /v1/coach/stream` only sends events:
@@ -437,7 +444,6 @@ the dashboard's Settings page under "Interview Coach":
 | `coach_model` | empty | empty means `COACH_DEFAULT_MODELS` for the provider; on Gemini that is a Flash model, because Pro models have no free-tier quota |
 | `coach_reasoning_effort` | `high` | sent as `reasoning_effort` |
 | `coach_timeout_s` | `240` | one coach request, whole |
-| `coach_max_rounds` | `3` | rewrite-and-verify rounds before "no verified improvement" |
 | `coach_daily_runs` | `5` | per account per 24 hours; 0 is no limit |
 | `coach_max_concurrent` | `2` | runs working at once, server-wide; they share the event loop with live sessions |
 | `coach_concurrency` | `3` | questions one run replays or grades at once |

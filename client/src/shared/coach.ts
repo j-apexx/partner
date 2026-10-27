@@ -558,7 +558,8 @@ function sameTurns(a: number[], b: number[]): boolean {
 export const CHECKPOINT_TEXT: Record<string, string> = {
   exchanges: 'Waiting for you: check the questions the coach found.',
   review: 'Waiting for you: review the grades, then carry on.',
-  approve: 'Waiting for you: a verified rewrite is ready to apply or reject.',
+  replayed: 'Waiting for you: the replays are graded. Pick the questions the first rewrite learns from.',
+  rounds: 'Waiting for you: the round is done. Approve a round, or start a new one.',
 }
 
 export function signalText(signal: string): string {
@@ -579,8 +580,8 @@ export const STEPS: readonly { title: string; phases: readonly string[] }[] = [
   { title: 'Questions', phases: ['intake', 'exchanges'] },
   { title: 'Overview', phases: ['overview'] },
   { title: 'Grading', phases: ['grading', 'review'] },
-  { title: 'Replay', phases: ['replay', 'scoring'] },
-  { title: 'Rewrite & verify', phases: ['improve'] },
+  { title: 'Replay', phases: ['replay', 'scoring', 'replayed'] },
+  { title: 'Rewrite & verify', phases: ['improve', 'rounds'] },
   { title: 'Approve', phases: ['approve', 'done'] },
 ]
 

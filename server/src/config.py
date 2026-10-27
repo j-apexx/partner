@@ -511,8 +511,6 @@ class LlmSettings(BaseModel):
     #: Patience for one of the coach's own requests, whole. A graded exchange or a rewritten
     #: prompt pair is a long answer from a thinking model.
     coach_timeout_s: float = 240.0
-    #: Rewrite-and-verify rounds before a run settles for "no verified improvement".
-    coach_max_rounds: int = Field(default=3, ge=1, le=6)
     #: Runs one account may start per 24 hours. 0 means no limit.
     coach_daily_runs: int = Field(default=5, ge=0)
     #: Runs that may work at once, server-wide; the rest queue. They share the event loop

@@ -15,7 +15,7 @@ import type { CoachExchange, CoachReplay } from '@shared/types'
 import { Banner, Button, Card, Spinner, inputStyles } from '../../ui'
 import { HIGHLIGHT_LABELS, HIGHLIGHT_STYLES, Label, Score } from './parts'
 
-const KIND_TEXT: Record<string, string> = {
+export const KIND_TEXT: Record<string, string> = {
   technical: 'Technical',
   system_design: 'System design',
   behavioral: 'Behavioural',

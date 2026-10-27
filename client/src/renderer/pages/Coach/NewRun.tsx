@@ -404,8 +404,8 @@ export function NewRun({
             <span>
               <span className="block text-[13px] font-medium text-zinc-200">Run straight through</span>
               <span className="block text-xs text-zinc-500">
-                Skip checking the questions and reviewing the grades. It still waits for you before changing your prompt
-                set.
+                Skip checking the questions and reviewing the grades, and start the first rewrite on every question. It
+                still waits for you after that round, and before changing your prompt set.
               </span>
             </span>
           </label>

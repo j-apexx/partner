@@ -45,12 +45,12 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
     if (phase === 'improve') setTab('changes')
   }, [phase])
 
-  // Go where the run needs you: the changes when a rewrite is ready to approve.
+  // Go where the run needs you: the prompt changes to pick a round's questions, or after one.
   const lastWait = useRef<string | null | undefined>(undefined)
   useEffect(() => {
     if (waitingAt === lastWait.current) return
     lastWait.current = waitingAt
-    if (waitingAt === 'approve') setTab('changes')
+    if (waitingAt === 'replayed' || waitingAt === 'rounds') setTab('changes')
     if (waitingAt === 'exchanges' || waitingAt === 'review') setTab('questions')
   }, [waitingAt])
 
@@ -175,11 +175,11 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
             </Button>
           </Banner>
         ) : null}
-        {waitingAt === 'approve' && tab !== 'changes' ? (
+        {(waitingAt === 'replayed' || waitingAt === 'rounds') && tab !== 'changes' ? (
           <Banner kind="warning">
-            {CHECKPOINT_TEXT.approve}
+            {CHECKPOINT_TEXT[waitingAt]}
             <Button size="sm" className="ml-2" onClick={() => setTab('changes')}>
-              Review the changes
+              {waitingAt === 'replayed' ? 'Pick the questions' : 'See the rounds'}
             </Button>
           </Banner>
         ) : null}
@@ -229,7 +229,7 @@ export function RunView({ runId, onBack }: { runId: string; onBack: () => void }
                 />
               )
             ) : tab === 'changes' ? (
-              <ChangesTab run={run} waiting={waitingAt === 'approve'} working={working} conflict={view.conflict} send={send} />
+              <ChangesTab run={run} waitingAt={waitingAt ?? null} working={working} conflict={view.conflict} send={send} />
             ) : (
               <ActivityTab view={view} working={working} send={send} />
             )}

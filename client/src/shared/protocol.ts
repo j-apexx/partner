@@ -393,18 +393,22 @@ export type CoachCommand =
   | { type: 'pause' }
   | { type: 'resume' }
   | { type: 'cancel' }
+  /** Rewrite & verify one round, learning from these questions (by number); the rest are held
+   * out. Absent means every question. */
+  | { type: 'new_round'; selected?: number[] }
+  /** Verify the user's edit of a finished round, as a round of its own. */
+  | { type: 'edit_round'; round: number; answer_contract?: string; quick_contract?: string }
   | {
       type: 'approve'
-      round?: number
-      /** Which prompt to apply; absent applies every prompt of the round that passed. */
-      part?: 'quick' | 'answer'
-      answer_contract?: string
-      quick_contract?: string
+      /** Apply this round's changed prompts, and finish the run. */
+      round: number
+      /** Apply it although a prompt in it did not pass verification. */
+      unverified?: boolean
       /** Apply over edits made to the set since the run started. */
       force?: boolean
     }
-  /** Keep the current prompt (`part`), or every prompt still to decide. */
-  | { type: 'reject'; part?: 'quick' | 'answer' }
+  /** Finish the run without changing the prompt set. */
+  | { type: 'reject' }
 
 export type CoachServerMessage =
   | CoachReady
