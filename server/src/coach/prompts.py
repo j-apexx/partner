@@ -30,6 +30,7 @@ from __future__ import annotations
 from coach.gate import describe, register
 from coach.transcript import Transcript, text_of
 from coach.verdict import explain, verdict_by_rule
+from store.models import PROMPT_SET_CONTRACT_MAX
 
 RUBRIC = """\
 Score on six dimensions, each 1-10, then an overall 1-10 (your judgement, not an average):
@@ -324,6 +325,7 @@ def rewrite(
     feedback: str | None,
     keep_verdict: bool,
     keep_never_ask: bool = False,
+    max_chars: int = PROMPT_SET_CONTRACT_MAX,
 ) -> tuple[str, str]:
     verdict_rule = (
         "- The pre-answer prompt asks the model to start with a verdict line, COMPLETE or MORE, "
@@ -366,17 +368,33 @@ Rules:
 - Add no facts about the candidate, the company or this interview. Facts the answers lacked
   belong in the candidate's notes: put them in profile_suggestions instead.
 - Keep what already works. A finding that is not a pattern is not a reason to change anything.
-  Prefer a few precise edits over a rewrite.
+  Prefer a few precise edits over a rewrite. Keep each contract's layout too -- its paragraphs
+  and line breaks, as given -- so the candidate can still read and edit it; one that comes
+  back as a single block is refused before testing.
 - Do not repeat or paraphrase the brief; the contracts are added after it. Never quote it.
 {verdict_rule}- Answers are spoken aloud: no markdown, lists, headings or tables in what
   the contracts ask for.
 - Answers are read aloud by a person to a person, and have to sound recalled rather than read.
-  Verification measures every replayed answer -- words, numbers per hundred words, product
-  names per hundred words, decimal percentages, version numbers, sentences over thirty words --
-  and a rewrite that raises any of them fails, however well its answers score. Never ask for
-  more figures, more names or more detail as such; ask for rounded figures, the few names the
-  story needs, plain mechanisms and short sentences.
-- Each contract stays under 6000 characters.
+  Verification measures every replayed answer -- words, numbers and product names per hundred
+  words, decimal percentages, version numbers, sentences over thirty words -- and the findings
+  say what the answers measure now and the limit a rewrite's are held to. Those are limits,
+  not targets: a rewrite past one fails, and one that measures lower gains nothing by it. The
+  comparisons are won on substance, on the rubric, and a rewrite that went vague to measure
+  lower -- "the cloud platform" for the service the interviewer named, "a monitoring tool" for
+  the one in the candidate's notes -- or choppy to keep its sentences short lost to the prompt
+  it replaced. So never put a number on names or on sentence length ("at most one product
+  name", "sentences under fifteen words"): a rewrite that adds such a cap is refused before
+  testing. The components the interviewer named and the tools the candidate's story turns on
+  belong in the answer by name. What sounds recited is the stack list nobody asked about,
+  exact figures, decimals and version numbers: ask for rounded figures, the names the question
+  needs and no others, plain mechanisms, and sentences a person can say in a breath.
+- What wins a blind comparison, in the judges' reasons: answering the follow-up actually
+  asked, not the topic in general; building on what the interviewer said earlier -- their
+  stack, their situation, the context they took time to explain; every part of the question
+  covered at the length it deserves, since an answer that stops short is called too brief;
+  and speech rather than text -- no bullet lists, a flow rather than clipped single-clause
+  sentences, and a pre-answer and full answer that tell one story.
+- Each contract stays under {max_chars} characters.
 
 In the changelog, say what you changed, why, and which exchange numbers it addresses."""
     parts = [

@@ -420,13 +420,19 @@ The run then goes through these phases (`coach/runner.py`):
    out).
 5. **Rewrite & verify,** one round at a time. The rewriter is shown the patterns across the
    picked questions first -- which problems recur and in which kinds of question, how the
-   interviewer reacted, what the replays measured against the gate's ceilings -- then each
-   exchange with its pre-answer and full answer apart, since each has its own prompt. It
-   rewrites both contracts from those patterns, never from one interview's facts; the
-   questions not picked are held out, never shown to the rewriter. Facts the profile lacked
-   become *profile suggestions*, which are never applied for you. A rewrite that drops the
-   pre-answer's verdict line, or either prompt's rule never to ask the interviewer anything, is
-   refused before it is replayed. Each rewrite is replayed against the current set, twice per
+   interviewer reacted, what the replays measured and the limit the gate holds a rewrite's
+   answers to (the limit, not the ceiling, and said to be a limit rather than a target: told
+   "at most 4" product names with answers at 6, a rewriter capped names to one a response, and
+   the vaguer answers that made lost every round) -- then each exchange with its pre-answer
+   and full answer apart, since each has its own prompt. It rewrites both contracts from those
+   patterns, never from one interview's facts; the questions not picked are held out, never
+   shown to the rewriter. Facts the profile lacked become *profile suggestions*, which are
+   never applied for you. A rewrite that drops the pre-answer's verdict line, or either
+   prompt's rule never to ask the interviewer anything, is refused before it is replayed. So
+   is one that puts a number on product names or on the words in a sentence ("at most one
+   brand or tool name", "sentences under 15 words") that the set did not already have, and one
+   that comes back as a single block without its paragraphs: each happened in a real run, cost
+   an hour of replays, and lost. Each rewrite is replayed against the current set, twice per
    question, and judged blind with the order swapped; the judge is shown each answer's
    measured counts and how this interviewer reacted to the candidate's own answer, as evidence
    of what they probe and doubt. A prompt passes if `coach/gate.py` passes it:
@@ -441,15 +447,17 @@ The run then goes through these phases (`coach/runner.py`):
      question scores at most 3 and loses the pre-answer comparison to one that went on;
    - no markdown creeps in;
    - the answers have not drifted towards recital: no longer, no more numbers, decimals,
-     version numbers or product names, and no more over-long sentences than before, and never
-     many. The judge is a model and models like the register of documentation; this is what
-     stops a rewrite winning by sounding more like one.
+     version numbers or product names, and no more over-long sentences than before, within
+     a slack for replay noise (a whole name per hundred words for product names, the noisiest
+     count), and never many. The judge is a model and models like the register of
+     documentation; this is what stops a rewrite winning by sounding more like one.
 
    The newest exchanges from this set's earlier runs are re-verified too, so a run cannot undo
    an earlier gain. *Checkpoint* after each round: `new_round` (with its own `selected`; the
-   last round's reasons go into it, and a prompt that passed in an earlier round is carried
-   into it as it passed), `edit_round` (the user's text, verified as a round of its own),
-   `approve`, or `reject` (finish without changes).
+   last round's reasons go into it -- what its answers measured against the old ones' too,
+   and that measuring lower is not what wins when it lost -- and a prompt that passed in an
+   earlier round is carried into it as it passed), `edit_round` (the user's text, verified as
+   a round of its own), `approve`, or `reject` (finish without changes).
 6. **Approve.** `approve` with a `round` applies the prompts that round changed and finishes the
    run. A round with a prompt that did not pass is applied only with `unverified: true`.
    Applying updates the set in place and writes a `prompt_set_versions` row, so the old text

@@ -1151,6 +1151,27 @@ class Runner:
                 )
         if edited:
             return problems
+        for part, name, text in (
+            ("quick", "pre-answer prompt", quick),
+            ("answer", "answer prompt", answer),
+        ):
+            # The two ways the coach's own rewrites went wrong in the runs that never passed,
+            # each caught before an hour of replays: a number on names or sentence length,
+            # whose vaguer and choppier answers lost every comparison it was meant to win; and
+            # a contract returned as one block, unreadable and uneditable.
+            base = self._baseline_contract(part)
+            if _lost_layout(base, text):
+                problems.append(
+                    f"the {name} came back as one block: its paragraphs and line breaks are gone"
+                )
+            caps = _numeric_caps(text) - _numeric_caps(base)
+            if caps:
+                problems.append(
+                    f'the {name} puts a number on product names or sentence length ("'
+                    + sorted(caps)[0]
+                    + '"), which made answers vague and choppy, and they lost; say which names '
+                    "the story needs instead"
+                )
         brief = self.registry.llm.current().settings.answer_brief
         for name, text in (("answer prompt", answer), ("pre-answer prompt", quick)):
             if brief and _shared_run(text, brief) >= 120:
@@ -1302,13 +1323,14 @@ class Runner:
         quick = [(r.get("quick") or "").strip() for r in replays if (r.get("quick") or "").strip()]
         if full:
             lines.append(
-                "- Measured on the session's full answers, against what verification allows: "
+                "- What the session's full answers measure, with the limit verification holds "
+                "a rewrite's answers to (a limit, not a target: measuring lower wins nothing): "
                 + _register_summary(full, ANSWER_BUDGET)
                 + "."
             )
         if quick:
             lines.append(
-                "- Measured on the pre-answers: " + _register_summary(quick, QUICK_BUDGET) + "."
+                "- The pre-answers, the same way: " + _register_summary(quick, QUICK_BUDGET) + "."
             )
         return "\n".join(lines)
 
@@ -1325,6 +1347,10 @@ class Runner:
             for p, g in gates.items()
             if g and not g.get("passed")
         ] or ["Why it failed: " + "; ".join((previous.get("gate") or {}).get("reasons", []))]
+        for p, g in gates.items():
+            measured = _register_feedback(g, _budget(p))
+            if measured:
+                lines.append(f"What the {PART_LABEL[p]}'s answers measured: {measured}")
         for key, pairs in previous.get("judgments", {}).items():
             # Only the questions the rewriter was shown: telling it why it lost held-out
             # questions would be showing it the held-out questions.
@@ -1335,13 +1361,14 @@ class Runner:
                     judged = pair.get(p)
                     if isinstance(judged, dict) and judged.get("winner") == "baseline":
                         lines.append(f"- {key}: the old {PART_LABEL[p]} won. {judged['reason']}")
+        # Whole, not clipped: the rewriter can only keep what worked in it if it sees it all.
         lines.append(
             "Your previous answer contract was:\n"
-            + _clip(previous.get("answer_contract", ""), 3000)
+            + _clip(previous.get("answer_contract", ""), PROMPT_SET_CONTRACT_MAX)
         )
         lines.append(
             "Your previous pre-answer contract was:\n"
-            + _clip(previous.get("quick_contract", ""), 2000)
+            + _clip(previous.get("quick_contract", ""), PROMPT_SET_CONTRACT_MAX)
         )
         return "\n".join(lines)
 
@@ -1954,11 +1981,96 @@ def _registers(replays: list[dict], stage: str) -> list[dict]:
 
 
 def _register_summary(texts: list[str], budget: Budget) -> str:
+    """Each measure's mean over ``texts``, with the most a rewrite's answers may measure
+    before the gate fails them: the ceiling, or what they measure now plus the slack when that
+    is already past it (`gate.decide`). The limit, not the ceiling: told "at most 4" with
+    answers at 6, the rewriter capped product names to one a response, and the vaguer answers
+    that made lost three rounds out of three."""
     regs = [register(t) for t in texts]
-    return ", ".join(
-        f"{rule.label} {_fmt(mean(rule.value(r) for r in regs))} (at most {_fmt(rule.ceiling)})"
-        for rule in budget.rules
-    )
+    parts = []
+    for rule in budget.rules:
+        now = mean(rule.value(r) for r in regs)
+        limit = max(now + rule.slack, rule.ceiling)
+        parts.append(f"{rule.label} {_fmt(now)} (limit {_fmt(limit)})")
+    return ", ".join(parts)
+
+
+def _register_feedback(gate: dict | None, budget: Budget) -> str | None:
+    """How a failed round's answers measured against the baseline's, for the next rewrite. A
+    rewrite that cut names and sentence length and still lost is told that measuring lower is
+    not what wins; one that went past a limit has that in the gate's reasons already."""
+    if not gate or gate.get("passed") or gate.get("untested"):
+        return None
+    metrics = (gate.get("metrics") or {}).get("register") or {}
+    parts, down = [], False
+    for rule in budget.rules:
+        m = metrics.get(rule.key) or {}
+        base, cand = m.get("baseline"), m.get("candidate")
+        if base is None or cand is None or round(base, 2) == round(cand, 2):
+            continue
+        parts.append(
+            f"{rule.label} {_fmt(cand)}, {'up' if cand > base else 'down'} from {_fmt(base)}"
+        )
+        down = down or cand < base
+    if not parts:
+        return None
+    text = "; ".join(parts) + "."
+    lost = any(r.startswith(("won ", "no comparison", "mean score gain")) for r in gate["reasons"])
+    if down and lost:
+        text += (
+            " It measured lower and still lost: the comparisons are won on substance, and "
+            "answers that go vague or choppy to measure lower lose them."
+        )
+    return text
+
+
+_NUMBER_WORD = (
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|"
+    r"twenty-five|thirty|forty)"
+)
+_CAP_WORDS = (
+    r"(?:at most|no more than|not more than|(?:a )?maximum of|up to|only|limited? to|"
+    r"capped? (?:at|to)|under|below|fewer than|less than|no longer than|over|longer than|"
+    r"above|more than|exceeding)"
+)
+_NAME_WORDS = r"(?:brand|product|tool|vendor|proper|technology|technologies)"
+#: A rule that puts a number on product names or on the words in a sentence: "at most one
+#: brand or tool name per response", "sentences strictly under 20 words". The rewrites of the
+#: three rounds that never passed each added one, and the answers it made were vaguer and
+#: choppier than the ones they replaced, which is what the judge compares.
+_NUMERIC_CAPS = (
+    re.compile(
+        rf"\b{_CAP_WORDS}\s+{_NUMBER_WORD}(?:\s+or\s+{_NUMBER_WORD})?\s+(?:[\w-]+\s+){{0,3}}?"
+        rf"{_NAME_WORDS}(?:\s+or\s+[\w-]+)?\s+names?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_NAME_WORDS}\s+names?\s+(?:[\w-]+\s+){{0,2}}?(?:to|at)\s+(?:{_CAP_WORDS}\s+)?"
+        rf"{_NUMBER_WORD}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\bsentences?\s+(?:[\w-]+\s+){{0,3}}?{_CAP_WORDS}\s+{_NUMBER_WORD}\s+words\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_CAP_WORDS}\s+{_NUMBER_WORD}\s+words\s+(?:per|a|each|in a|in any|to a)\s+sentence\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _numeric_caps(contract: str) -> set[str]:
+    """The numeric caps in ``contract`` (see `_NUMERIC_CAPS`), as written and lowercased, so a
+    rewrite is held only to the ones it adds: a cap the set already had is the user's."""
+    return {m.group(0).lower() for pattern in _NUMERIC_CAPS for m in pattern.finditer(contract)}
+
+
+def _lost_layout(before: str, after: str) -> bool:
+    """Whether ``after`` has lost the paragraphs of ``before``: a contract that came back as
+    one block (round 2 of run 94d60f45 returned 8,600 characters on one line)."""
+    breaks = before.count("\n")
+    return breaks >= 4 and after.count("\n") < breaks / 4
 
 
 def _fmt(value: float) -> str:

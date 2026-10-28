@@ -146,13 +146,18 @@ class Budget:
     rules: tuple[Rule, ...]
 
 
+#: The product-name slack is the widest because that count is the noisiest: two replays of the
+#: same question under the same prompts differ by about three names per hundred words, and over
+#: a verification of thirty questions the two sets' means differ by about half a name by chance
+#: alone (measured on run 94d60f45's baseline replays). Half a name of slack failed a neutral
+#: rewrite one time in six; a whole name is about two standard errors.
 ANSWER_BUDGET = Budget(
     (
         Rule("words", "words per answer", ceiling=300, slack=30),
         Rule("numbers_per_100", "numbers per 100 words", ceiling=4.0, slack=0.5),
         Rule("decimals", "decimal percentages per answer", ceiling=0.25, slack=0.25),
         Rule("versions", "version numbers per answer", ceiling=0.25, slack=0.25),
-        Rule("names_per_100", "product names per 100 words", ceiling=4.0, slack=0.5),
+        Rule("names_per_100", "product names per 100 words", ceiling=4.0, slack=1.0),
         Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
     )
 )
@@ -162,7 +167,7 @@ QUICK_BUDGET = Budget(
         Rule("numbers_per_100", "numbers per 100 words", ceiling=1.0, slack=0.5),
         Rule("decimals", "decimal percentages per pre-answer", ceiling=0.0, slack=0.0),
         Rule("versions", "version numbers per pre-answer", ceiling=0.0, slack=0.0),
-        Rule("names_per_100", "product names per 100 words", ceiling=3.0, slack=0.5),
+        Rule("names_per_100", "product names per 100 words", ceiling=3.0, slack=1.0),
         Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
     )
 )

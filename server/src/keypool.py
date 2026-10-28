@@ -209,6 +209,15 @@ PER_MODEL_LIMITS = frozenset({"gemini", "groq"})
 #: The day a provider's daily quota counts in. Google resets free-tier daily limits at
 #: midnight Pacific; the others say less, and this is as good a day as any for them.
 QUOTA_DAY_ZONE = ZoneInfo("America/Los_Angeles")
+#: The fewest requests a key must have made this quota day for that count to be learned as the
+#: model's requests per key per day when a daily cap stops it (`report_failure`, ``day_window``).
+#: The provider's day is not this pool's: Groq's window runs from when a key first hit it, so a
+#: key that was nearly spent when this pool's day turned at midnight Pacific hits the cap again
+#: after a request or two, and a cap learned from that leaves a background job keeping to half
+#: of it with one request a day (coach run 94d60f45: the day turned at 07:00 UTC, its replays
+#: started at 07:14, and the pool learned one request a day). A whole day on a free tier is
+#: dozens of requests.
+MIN_COUNTED_DAY = 10
 
 
 def quota_day(wall: float) -> str:
@@ -423,7 +432,10 @@ class KeyPool:
             # the key still cools, as for any limit.
             self._roll()
             slot = (lease.fingerprint, lease.model)
-            limit = daily_limit or (self._used.get(slot, 0) if self._whole_day else 0)
+            counted = self._used.get(slot, 0) if self._whole_day else 0
+            # A handful of requests is not a day's worth either: the key reached the provider's
+            # cap on what it did before this pool's day turned (see `MIN_COUNTED_DAY`).
+            limit = daily_limit or (counted if counted >= MIN_COUNTED_DAY else 0)
             if limit:
                 self.learn_daily_limit(
                     lease.model, max(limit, self._daily_limits.get(lease.model, 0))

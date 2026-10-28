@@ -1202,11 +1202,14 @@ def test_the_rewriter_sees_patterns_and_the_judge_sees_the_interviewer():
         run = wait_for(client, headers, run_id, at("rounds"))
         shown = model.rewrite_prompts[0]
         # The patterns across the picked questions come first: the problems, how the
-        # interviewer reacted, and what the replays measured against the gate's ceilings.
+        # interviewer reacted, and what the replays measured, with the limit the gate holds a
+        # rewrite to -- the ceiling here, since these answers are under it -- as a limit, not
+        # a target.
         assert "Patterns across the 3 questions" in shown
         assert "generic (3 of 3: exchanges 1, 2, 3)" in shown
         assert "probing on exchanges 1, 2, 3" in shown
-        assert "Measured on the session's full answers" in shown and "(at most 300)" in shown
+        assert "What the session's full answers measure" in shown and "(limit 300)" in shown
+        assert "a limit, not a target" in shown
         # Each prompt's output is shown apart, with its verdict and its measured counts.
         assert "Pre-answer (verdict MORE, judged right; " in shown
         assert "Full answer (" in shown and "A plain answer." in shown
@@ -1250,6 +1253,119 @@ def test_a_rewrite_that_drops_the_never_ask_rule_is_refused_before_testing():
             "the answer prompt no longer tells the model never to ask the interviewer anything",
         ]
         assert not round_["replays"]
+        command(client, headers, run_id, type="cancel")
+
+
+class CappedRewrite(ScriptedModel):
+    """Rewrites the way the coach's model did in the runs that never passed: the contracts
+    it is given back, whatever they are."""
+
+    def __init__(self, answer_contract: str, quick_contract: str) -> None:
+        super().__init__()
+        self.answer_contract, self.quick_contract = answer_contract, quick_contract
+
+    async def json(self, schema, *, system, user, label, on_text=None):
+        if schema is Rewrite:
+            self.calls.append("Rewrite")
+            self.rewrite_prompts.append(user)
+            return Rewrite(
+                answer_contract=self.answer_contract,
+                quick_contract=self.quick_contract,
+                changelog=[],
+                profile_suggestions=[],
+            )
+        return await super().json(schema, system=system, user=user, label=label, on_text=on_text)
+
+
+LAYERED = (
+    "Answer well.\n\nLead with the answer.\n\nThen one example from my notes.\n\n"
+    "Then stop.\n\nNo more than one or two product names in any one sentence."
+)
+
+
+def test_a_rewrite_that_caps_names_or_flattens_the_prompt_is_refused_before_testing():
+    # Round 1 of run cd0d5249 added "at most one brand or tool name per response", round 1 of
+    # 94d60f45 "at most two ... names" and "sentences strictly under 20 words", and its round
+    # 2 came back with every line break gone. Each cost an hour of replays and lost. The cap
+    # the set already had is the user's and is not held against the rewrite.
+    model = CappedRewrite(
+        answer_contract=LAYERED.replace("\n\n", " ")
+        + " Mention at most two specific brand or tool names across the entire response.",
+        quick_contract="Say COMPLETE or MORE first. Keep sentences strictly under 15 words each.",
+    )
+    client, control, _, _ = make(model=model)
+    account = control.accounts[VIEWER].account
+    layered = asyncio.run(
+        control.create_prompt_set(
+            account.id,
+            tag="Layered",
+            answer_contract=LAYERED,
+            quick_contract=BASE["quick_contract"],
+        )
+    )
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, layered, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("rounds"))
+        [round_] = run["state"]["rounds"]
+        assert round_["status"] == "lint_failed"
+        assert round_["lint"] == [
+            'the pre-answer prompt puts a number on product names or sentence length ("sentences '
+            'strictly under 15 words"), which made answers vague and choppy, and they lost; say '
+            "which names the story needs instead",
+            "the answer prompt came back as one block: its paragraphs and line breaks are gone",
+            'the answer prompt puts a number on product names or sentence length ("at most two '
+            'specific brand or tool names"), which made answers vague and choppy, and they lost; '
+            "say which names the story needs instead",
+        ]
+        assert not round_["replays"]
+        # The next round's rewriter is told why.
+        command(client, headers, run_id, type="new_round")
+        run = wait_for(
+            client, headers, run_id, lambda r: len(r["state"]["rounds"]) == 2 and at("rounds")(r)
+        )
+        shown = model.rewrite_prompts[1]
+        assert "refused before testing" in shown and "puts a number on product names" in shown
+        command(client, headers, run_id, type="cancel")
+
+
+def test_numeric_caps_are_found_as_the_rewrites_wrote_them():
+    from coach.runner import _lost_layout, _numeric_caps
+
+    assert _numeric_caps(
+        "To sound natural, keep product and tool names to an absolute minimum -- mention at "
+        "most one brand or tool name per response. Keep sentences strictly under 20 words each."
+    ) == {"at most one brand or tool name", "sentences strictly under 20 words"}
+    assert _numeric_caps("Limit product names to two. Use under 15 words per sentence.") == {
+        "product names to two",
+        "under 15 words per sentence",
+    }
+    # The few names the story needs, and a breath, are not numbers.
+    assert not _numeric_caps(
+        "Only the tools the story needs, by name. Each sentence short enough to say in a breath."
+    )
+    assert _lost_layout(LAYERED, LAYERED.replace("\n\n", " "))
+    assert not _lost_layout(LAYERED, LAYERED.replace("Then stop.\n\n", ""))
+    assert not _lost_layout("One line.", "Still one line, reworded.")
+
+
+def test_the_next_round_is_told_what_the_failed_rewrites_answers_measured():
+    model = ScriptedModel(rewrite_wins=False)
+    client, control, prompt_set, _ = make(model=model)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("rounds"))
+        assert not run["state"]["rounds"][0]["gate"]["passed"]
+        command(client, headers, run_id, type="new_round")
+        run = wait_for(
+            client, headers, run_id, lambda r: len(r["state"]["rounds"]) == 2 and at("rounds")(r)
+        )
+        shown = model.rewrite_prompts[1]
+        # "A tuned, direct answer." against "A plain answer.": a word longer, and lost.
+        assert "What the answer prompt's answers measured: words per answer 4, up from 3" in shown
+        # The previous contracts are shown whole.
+        assert TUNED["answer_contract"] in shown and TUNED["quick_contract"] in shown
         command(client, headers, run_id, type="cancel")
 
 

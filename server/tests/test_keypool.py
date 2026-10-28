@@ -11,6 +11,7 @@ from email.utils import format_datetime
 
 from keypool import (
     MAX_COOLDOWN_S,
+    MIN_COUNTED_DAY,
     KeyPool,
     Lease,
     fingerprint,
@@ -319,11 +320,30 @@ def test_a_days_cap_is_learned_from_the_count_only_once_the_pool_has_counted_a_w
     p.report_failure(Lease("k1", fp1, model="m"), "answer_rate_limited", day_window=True)
     assert p.daily_limit("m") is None
     wall[0] += 120  # 00:01 Pacific: from here the pool counts every request of the day.
-    for _ in range(5):
+    for _ in range(12):
         p.report_ok(Lease("k2", fp2, model="m"))
     p.report_failure(Lease("k2", fp2, model="m"), "answer_rate_limited", day_window=True)
-    assert p.daily_limit("m") == 5
-    assert p.used_today(fp2, "m") == 5
+    assert p.daily_limit("m") == 12
+    assert p.used_today(fp2, "m") == 12
+
+
+def test_a_handful_of_requests_is_not_a_days_cap_either():
+    # Groq's day is not the pool's: a key nearly spent when the pool's day turned hits the cap
+    # again after a request or two. Run 94d60f45 learned "1 request a day" that way and its
+    # pre-answers stopped at one per key, every round.
+    wall = [1793084340.0]
+    p = KeyPool("groq", ("k1", "k2"), wall=lambda: wall[0])
+    fp1, fp2 = fingerprint("k1"), fingerprint("k2")
+    wall[0] += 120  # the day turns; the pool now counts whole days
+    p.report_ok(Lease("k1", fp1, model="m"))
+    p.report_failure(Lease("k1", fp1, model="m"), "answer_rate_limited", day_window=True)
+    assert p.daily_limit("m") is None
+    # The key still cools, and is spent for what it counted.
+    assert p.acquire(model="m").fingerprint == fp2
+    for _ in range(MIN_COUNTED_DAY):
+        p.report_ok(Lease("k2", fp2, model="m"))
+    p.report_failure(Lease("k2", fp2, model="m"), "answer_rate_limited", day_window=True)
+    assert p.daily_limit("m") == MIN_COUNTED_DAY
 
 
 def test_a_replacement_pool_knows_whether_the_old_one_counted_a_whole_day():
@@ -334,10 +354,10 @@ def test_a_replacement_pool_knows_whether_the_old_one_counted_a_whole_day():
     new = KeyPool("groq", ("k1", "k2"), wall=lambda: wall[0])
     new.adopt(old)
     fp = fingerprint("k1")
-    for _ in range(4):
+    for _ in range(12):
         new.report_ok(Lease("k1", fp, model="m"))
     new.report_failure(Lease("k1", fp, model="m"), "answer_rate_limited", day_window=True)
-    assert new.daily_limit("m") == 4
+    assert new.daily_limit("m") == 12
 
 
 def test_the_providers_daily_limit_is_learned_and_marks_the_key_used_up():
