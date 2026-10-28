@@ -1,7 +1,7 @@
 [project]
 name = "client-cli"
 version = "0.1.0"
-description = "Meeting-support CLI: live transcription of your mic and the meeting audio"
+description = "Partner CLI: live transcription of your mic and the meeting audio"
 readme = "README.md"
 authors = [
     { name = "sillar", email = "sillarcode@gmail.com" }

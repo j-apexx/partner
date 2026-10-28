@@ -1,4 +1,4 @@
-"""Entry point for the meeting-support CLI client.
+"""Entry point for the Partner CLI client.
 
     uv run python client_cli/src/main.py
 

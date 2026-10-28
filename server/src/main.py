@@ -1,4 +1,4 @@
-"""Entry point for the meeting-support server.
+"""Entry point for the Partner server.
 
     uv run python server/src/main.py --port 8000
 
@@ -31,7 +31,7 @@ def main() -> None:
     settings = Settings()
     parser = argparse.ArgumentParser(
         prog="server",
-        description="Meeting-support server: local live transcription over WebSockets.",
+        description="Partner server: local live transcription over WebSockets.",
     )
     parser.add_argument("--host", default=settings.host)
     parser.add_argument("--port", type=int, default=settings.port)

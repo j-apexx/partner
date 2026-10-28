@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Admin dashboard for the meeting-support server: accounts, sessions, answer settings",
+  "description": "Admin dashboard for the Partner server: accounts, sessions, answer settings",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

@@ -150,7 +150,7 @@ def create_app(
             with contextlib.suppress(Exception):
                 await app.state.persistence.shutdown()
 
-    app = FastAPI(title="meeting-support", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Partner", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.ready = asyncio.Event()
     # Every session holds this handle; a Whisper change from the dashboard swaps the model

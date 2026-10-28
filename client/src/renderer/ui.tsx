@@ -211,7 +211,7 @@ export function TitleBar({
     >
       <div className="flex items-center gap-2">
         <Logo size={18} />
-        <span className="text-[13px] font-semibold tracking-tight text-zinc-200">meeting-support</span>
+        <span className="text-[13px] font-semibold tracking-tight text-zinc-200">Partner</span>
       </div>
       <div className="flex h-full items-center" style={noDrag}>
         {children ? <div className="mr-2 flex items-center gap-1.5">{children}</div> : null}

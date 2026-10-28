@@ -100,7 +100,7 @@ function artifact() {
 
 async function main() {
   const { version } = JSON.parse(readFileSync(join(client, 'package.json'), 'utf8'))
-  say(`meeting-support client ${version} -> one portable .exe (x64)`)
+  say(`Partner client ${version} -> one portable .exe (x64)`)
   notePlatform()
 
   if (values['skip-build']) {

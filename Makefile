@@ -1,4 +1,4 @@
-# meeting-support -- the READMEs' commands as targets. Start with `make run-server`.
+# Partner -- the READMEs' commands as targets. Start with `make run-server`.
 #
 # Every target passes `--env-file $(ENV_FILE)` when it exists: the server reads `.env` from the
 # working directory, and these run from the repo root, so `server/.env` would otherwise be ignored.
@@ -34,7 +34,7 @@ require_node = @node -e 'const [a,b]=process.versions.node.split(".").map(Number
         build package-client redis createdb migrate backup adduser first-admin fetch-models test test-integration test-wire lint format clean
 
 help: ## Show this help
-	@echo "meeting-support"
+	@echo "Partner"
 	@echo
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 	@echo

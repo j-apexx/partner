@@ -46,7 +46,7 @@ else, change `SERVER_URL` in `src/shared/server.ts` and rebuild.
 ## Shipping it: one portable .exe
 
 ```bash
-npm run package:portable       # -> dist/meeting-support-<version>-portable.exe, ~95 MB
+npm run package:portable       # -> dist/Partner-<version>-portable.exe, ~95 MB
 ```
 
 `scripts/build-portable.mjs`: typecheck, bundle, then electron-builder's `portable` target —

@@ -192,7 +192,7 @@ export function openMain(): BrowserWindow {
     minWidth: 720,
     minHeight: 560,
     frame: false,
-    title: 'meeting-support',
+    title: 'Partner',
   })
   externalLinksOutside(main)
   applyCaptureState(main)
@@ -225,7 +225,7 @@ export function openSession(): BrowserWindow {
     y: area.y + OVERLAY_MARGIN,
     frame: false,
     // Dragged by its header, which is a `-webkit-app-region: drag` strip in the renderer.
-    title: 'meeting-support session',
+    title: 'Partner session',
   })
   externalLinksOutside(session)
   applyCaptureState(session)
@@ -323,7 +323,7 @@ export function toggleCaptions(): void {
     x: area.x + Math.round((area.width - width) / 2),
     y: area.y + area.height - CAPTIONS_HEIGHT - OVERLAY_MARGIN,
     frame: false,
-    title: 'meeting-support caption',
+    title: 'Partner caption',
   })
   externalLinksOutside(captions)
   applyCaptureState(captions)
@@ -367,7 +367,7 @@ export function toggleChat(): void {
     x,
     y,
     frame: false,
-    title: 'meeting-support chat',
+    title: 'Partner chat',
   })
   externalLinksOutside(chat)
   // Before it is shown, so a window hidden from sharing is never in a share, not even for a frame.

@@ -1,4 +1,4 @@
-"""Binary audio frame encoding for the meeting-support WebSocket protocol."""
+"""Binary audio frame encoding for the Partner WebSocket protocol."""
 
 from __future__ import annotations
 

@@ -21,7 +21,7 @@ export default function Layout() {
     <div className="flex min-h-full flex-col">
       <header className="sticky top-0 z-10 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-6 py-3">
-          <span className="font-semibold tracking-tight">meeting-support</span>
+          <span className="font-semibold tracking-tight">Partner</span>
           <nav className="flex items-center gap-1">
             {NAV.map((item) => (
               <NavLink

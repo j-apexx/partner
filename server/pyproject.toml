@@ -1,7 +1,7 @@
 [project]
 name = "server"
 version = "0.1.0"
-description = "Meeting-support server: local live transcription over WebSockets"
+description = "Partner server: local live transcription over WebSockets"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = [

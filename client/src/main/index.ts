@@ -7,6 +7,7 @@
  */
 
 import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 import { BrowserWindow, app, clipboard, desktopCapturer, dialog, globalShortcut, ipcMain, session } from 'electron'
@@ -59,6 +60,10 @@ import {
   toMain,
   toSession,
 } from './windows'
+
+// The app was called meeting-support, and a packaged build keeps its settings and sign-in in a
+// folder named after the app: kept there, so renaming it does not sign everyone out.
+if (app.isPackaged) app.setPath('userData', join(app.getPath('appData'), 'meeting-support'))
 
 /**
  * What `startSession` minted, or what `joinSession` joined, or null between sessions. A guest's

@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Desktop client for the meeting-support server: sign in, start a session, read the answers",
+  "description": "Desktop client for the Partner server: sign in, start a session, read the answers",
   "main": "out/main/index.js",
   "engines": {
     "node": ">=20.19"
@@ -41,7 +41,7 @@
   },
   "build": {
     "appId": "dev.meetingsupport.client",
-    "productName": "meeting-support",
+    "productName": "Partner",
     "icon": "resources/icon.png",
     "files": [
       "out/**",
@@ -60,10 +60,10 @@
           ]
         }
       ],
-      "artifactName": "meeting-support-${version}-portable.${ext}"
+      "artifactName": "Partner-${version}-portable.${ext}"
     },
     "portable": {
-      "artifactName": "meeting-support-${version}-portable.${ext}",
+      "artifactName": "Partner-${version}-portable.${ext}",
       "requestExecutionLevel": "user",
       "unicode": true
     },

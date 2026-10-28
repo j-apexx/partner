@@ -1,4 +1,4 @@
-"""Wire protocol shared by the meeting-support server and its clients."""
+"""Wire protocol shared by the Partner server and its clients."""
 
 from meeting_protocol.frames import (
     BYTES_PER_SAMPLE,

@@ -1,4 +1,4 @@
-# meeting-support
+# Partner
 
 A meeting assistant that runs on your own machines. It transcribes **both sides** of a meeting
 live — your microphone and the audio coming out of your speakers — and can suggest what to say

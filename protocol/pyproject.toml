@@ -1,7 +1,7 @@
 [project]
 name = "meeting-protocol"
 version = "0.1.0"
-description = "Wire protocol shared by the meeting-support server and clients"
+description = "Wire protocol shared by the Partner server and clients"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = []
