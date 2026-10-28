@@ -404,7 +404,14 @@ The run then goes through these phases (`coach/runner.py`):
    (`coach/replay.py`): the same stages, models and keys as a live ask. The session's answer is
    graded the same way, checked for facts the profile does not support, and measured -- words,
    numbers and names per hundred words, decimal percentages, version numbers, sentences too
-   long for a breath -- with the counts shown to the grader. A replay the provider failed is
+   long for a breath -- with the counts shown to the grader. Whether the pre-answer was right
+   to end the answer (a COMPLETE verdict) is decided from the kind of question, not by the
+   grader (`coach/verdict.py`): the pre-answer's rules reserve COMPLETE for small talk and a
+   single fact about the candidate, so a COMPLETE on a technical, design, behavioural or
+   experience question -- "tell me about yourself" above all -- is a wrong verdict and a too
+   short answer whatever the grader makes of those sentences, and they are graded as the whole
+   answer. A grader's model likes a polished two-sentence pitch, and left to itself called one
+   better than the candidate's real minute on their career. A replay the provider failed is
    retried, then left out; it is never graded as a bad answer. The run's log says when the
    coach's model is of the same family as the answers' (both default to Gemini), since a model
    leans towards its own family's answers. *Checkpoint:* the user picks the questions the first
@@ -427,7 +434,10 @@ The run then goes through these phases (`coach/runner.py`):
    - no question drops by more than 1.5;
    - the held-out questions (those not picked for the round, if any) do not get worse, within
      0.25 of judge noise;
-   - the quick verdict line still parses;
+   - the quick verdict line still parses, and is right about as often as before. Where the
+     kind of question decides it (`coach/verdict.py`), the rule overrules the judge: a
+     pre-answer that ended the answer on a technical, design, behavioural or experience
+     question scores at most 3 and loses the pre-answer comparison to one that went on;
    - no markdown creeps in;
    - the answers have not drifted towards recital: no longer, no more numbers, decimals,
      version numbers or product names, and no more over-long sentences than before, and never

@@ -26,7 +26,7 @@ from conftest import (
 )
 from fastapi.testclient import TestClient
 
-from answers import VERDICT_MORE, AnswerError
+from answers import VERDICT_COMPLETE, VERDICT_MORE, AnswerError
 from app import create_app
 from coach.llm import CoachModelError, Usage
 from coach.schemas import (
@@ -91,6 +91,22 @@ class PromptAwareQuick(FakeAnswerEngine):
         return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
 
 
+class EndsTheAnswer(FakeAnswerEngine):
+    """A pre-answer that claims to be the whole answer under the old contract -- a polished
+    two-sentence pitch -- and goes on under a TUNED one."""
+
+    def __init__(self) -> None:
+        super().__init__([f"{VERDICT_COMPLETE}\nI'm a backend engineer, eight years on payments."])
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        self.pieces = (
+            [f"{VERDICT_MORE}\nA tuned bridge."]
+            if "TUNED" in system_prompt
+            else [f"{VERDICT_COMPLETE}\nI'm a backend engineer, eight years on payments."]
+        )
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
 class FlakyEngine(PromptAwareEngine):
     """Rate-limits the first ``fails`` answers to the ledger question, as a busy provider does."""
 
@@ -121,6 +137,8 @@ class ScriptedModel:
         self.rewrite_prompts: list[str] = []
         #: What the judge was shown, per comparison.
         self.judge_prompts: list[str] = []
+        #: What the session grader was shown, per question.
+        self.grade_prompts: list[str] = []
         #: Whether the rewrite's full answers win, and its pre-answers.
         self.rewrite_wins = rewrite_wins
         self.quick_wins = rewrite_wins if quick_wins is None else quick_wins
@@ -185,6 +203,7 @@ class ScriptedModel:
                 better="Give a number.",
             )
         if schema is SessionGrade:
+            self.grade_prompts.append(user)
             return SessionGrade(
                 scores=scores,
                 overall=5,
@@ -1198,4 +1217,79 @@ def test_a_rewrite_that_drops_the_never_ask_rule_is_refused_before_testing():
             "the answer prompt no longer tells the model never to ask the interviewer anything",
         ]
         assert not round_["replays"]
+        command(client, headers, run_id, type="cancel")
+
+
+def test_a_pre_answer_that_ends_an_experience_answer_is_wrong_whatever_the_grader_says():
+    # The scripted grader calls every verdict right and the scripted judge prefers the old
+    # pre-answer (quick_wins=False): the polished pitch a model likes. The questions are all
+    # "experience", which the pre-answer's rules reserve for MORE, so the rule decides.
+    model = ScriptedModel(quick_wins=False)
+    client, control, prompt_set, _ = make(model=model, quick_engine=EndsTheAnswer())
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, at("rounds"))
+        for exchange in run["state"]["exchanges"]:
+            [replay] = exchange["replays"]["baseline"]
+            assert replay["verdict"] is True and replay["quick_only"]
+            # Graded as the whole answer: the grader's verdict_right is overruled and the
+            # answer tagged, whatever else it said.
+            assert exchange["session"]["verdict_right"] is False
+            assert exchange["session"]["failure_tags"] == ["generic", "wrong_verdict", "too_short"]
+        shown = model.grade_prompts[0]
+        assert '<question kind="experience">' in shown
+        assert "By the pre-answer's own rules a COMPLETE here is wrong" in shown
+        # The rewriter is told the pattern in those words.
+        assert (
+            "wrong by its own rules: experience questions are always MORE"
+            in (model.rewrite_prompts[0])
+        )
+        # In verification the old pre-answer loses every comparison, scored as poor, although
+        # the judge preferred it; the new one, which went on, is right by rule.
+        [round_] = run["state"]["rounds"]
+        for pairs in round_["judgments"].values():
+            for pair in pairs:
+                assert pair["quick"]["winner"] == "candidate"
+                assert pair["quick"]["baseline_score"] == 3
+                assert pair["quick"]["candidate_score"] == 5
+                assert "claimed to be the whole answer" in pair["quick"]["reason"]
+                assert pair["baseline_verdict_right"] is False
+                assert pair["candidate_verdict_right"] is True
+                # The old prompts' pre-answer ended the answer, so there was no full answer
+                # to compare: that is the pre-answer prompt's fault, not the answer prompt's.
+                assert pair["answer"] is None
+        assert "<verdict_rule>" in model.judge_prompts[0]
+        gates = round_["gates"]
+        assert gates["quick"]["passed"]
+        assert gates["quick"]["metrics"]["verdict_right_rate"] == {
+            "baseline": 0.0,
+            "candidate": 1.0,
+        }
+        assert gates["answer"]["reasons"][0] == "no comparison had a winner"
+        command(client, headers, run_id, type="cancel")
+
+
+def test_a_grade_that_took_a_wrong_complete_for_right_is_graded_again_on_resume():
+    # A run graded before the rule existed stored the grader's own verdict. Resumed, it grades
+    # those answers again rather than carrying the mistake into the rewrite.
+    model = ScriptedModel()
+    client, control, prompt_set, _ = make(model=model, quick_engine=EndsTheAnswer())
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        wait_for(client, headers, run_id, at("rounds"))
+        graded = model.calls.count("SessionGrade")
+        client.portal.call(client.app.state.coach.shutdown)
+        row = next(r for r in control.coach_runs.values() if str(r.id) == run_id)
+        stale = row.state["exchanges"][0]["session"]
+        stale["verdict_right"] = True
+        stale["failure_tags"] = ["generic"]
+
+        assert client.post(f"/v1/coach/runs/{run_id}/resume", headers=headers).status_code == 200
+        run = wait_for(client, headers, run_id, at("rounds"))
+        assert model.calls.count("SessionGrade") == graded + 1
+        assert run["state"]["exchanges"][0]["session"]["verdict_right"] is False
+        assert "wrong_verdict" in run["state"]["exchanges"][0]["session"]["failure_tags"]
+        assert any("Grading 1 answer again" in line for line in logs(client, headers, run_id))
         command(client, headers, run_id, type="cancel")

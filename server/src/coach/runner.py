@@ -69,6 +69,7 @@ from coach.transcript import (
     text_of,
     validate_exchanges,
 )
+from coach.verdict import verdict_by_rule
 from session import PromptContracts
 from store.control import CoachEventRow, CoachRunRow
 from store.models import PROMPT_SET_CONTRACT_MAX
@@ -85,6 +86,10 @@ MAX_EXCHANGES = 24
 REGRESSION_QUESTIONS = 10
 #: Replays per question per prompt set in a verification.
 SAMPLES = 2
+#: The most a pre-answer can score in a comparison when it ended the answer against its own
+#: rules (see `coach/verdict.py`): "poor" on the rubric, because the candidate would have been
+#: left with two sentences and nothing behind them, however well those two sentences read.
+WRONG_VERDICT_SCORE = 3.0
 #: How often a long model reply reports progress, in characters.
 PROGRESS_EVERY = 600
 #: Seconds to wait before each retry of a replay the provider failed (a rate limit, a timeout,
@@ -408,15 +413,21 @@ class Runner:
 
     async def _grade_session(self) -> None:
         # A question whose replay failed is left for a resume: there is nothing to grade.
-        todo = [
-            e
-            for e in self.state["exchanges"]
-            if "session" not in e and e.get("replays", {}).get("baseline")
-        ]
-        if not todo:
+        replayed = [e for e in self.state["exchanges"] if e.get("replays", {}).get("baseline")]
+        todo = [e for e in replayed if "session" not in e]
+        # A grade from before the verdict was decided by rule, which called a COMPLETE right
+        # where the rules say it was wrong: graded again, with the rule.
+        stale = [e for e in replayed if "session" in e and _grade_contradicts_rule(e)]
+        if not todo and not stale:
             return
         await self._phase("scoring")
         await self.log("Grading what the session would have said.")
+        if stale:
+            await self.log(
+                f"Grading {len(stale)} answer{'s' if len(stale) != 1 else ''} again: the "
+                "pre-answer ended the answer there, which its rules do not allow for that kind "
+                "of question, and the earlier grade took it for right."
+            )
         await self._family_notice()
 
         async def one(exchange: dict) -> None:
@@ -428,11 +439,11 @@ class Runner:
             reply = await self._ask(
                 SessionGrade, system, user, f"grading the session's answer {exchange['idx'] + 1}"
             )
-            exchange["session"] = reply.model_dump()
+            exchange["session"] = _apply_verdict_rule(exchange, replay, reply.model_dump())
             await self._save()
             await self.emit("session_grade", {"idx": exchange["idx"], "grade": exchange["session"]})
 
-        await self._each(todo, one)
+        await self._each(todo + stale, one)
 
     async def _family_notice(self) -> None:
         """Say when the coach is judging its own model family's answers. A model prefers its
@@ -871,6 +882,9 @@ class Runner:
                 "profile": self.row.profile_content,
                 "context": self._context(e),
                 "question": text_of(self.transcript, e["question_turns"]),
+                # What kind of question it is decides whether a pre-answer may end the answer
+                # on it (see `coach/verdict.py`).
+                "kind": e.get("kind") or "other",
                 # How this interviewer took the candidate's real answer: shown to the judge
                 # as evidence of what they probe and doubt.
                 "reaction": _reaction_of(e, self.transcript),
@@ -907,6 +921,7 @@ class Runner:
                         "profile": run.profile_content,
                         "context": transcript.render(max(exchange["question_turns"])),
                         "question": text_of(transcript, exchange["question_turns"]),
+                        "kind": exchange.get("kind") or "other",
                         "from_run": str(run.id),
                         "reaction": _reaction_of(exchange, transcript),
                     }
@@ -952,6 +967,13 @@ class Runner:
         Which side the candidate is on alternates between pairs."""
         a, b = (candidate, baseline) if candidate_first else (baseline, candidate)
         outcomes = {"quick": _quick_outcome(a, b), "answer": _answer_outcome(a, b)}
+        # What the pre-answer's own rules say about each side's verdict, where they say
+        # anything: an item from before kinds were carried leaves it to the judge.
+        kind = item.get("kind")
+        ruled = {
+            "A": verdict_by_rule(kind, a.get("verdict")),
+            "B": verdict_by_rule(kind, b.get("verdict")),
+        }
         judgment: PairJudgment | None = None
         if "judge" in outcomes.values():
             system, user = prompts.judge(
@@ -961,6 +983,7 @@ class Runner:
                 a=a,
                 b=b,
                 reaction=item.get("reaction"),
+                kind=kind,
             )
             # A failure is not recorded: it propagates, the pair is left undone, and a resume
             # judges it. A gate decided on the judgments that happened to get through is not a
@@ -993,18 +1016,24 @@ class Runner:
             }
 
         j = judgment
-        quick = part(
-            outcomes["quick"],
-            j and j.quick_winner,
-            j and j.quick_a,
-            j and j.quick_b,
-            j.quick_reason if j else "",
+        quick_winner, quick_a, quick_b, quick_reason = (
+            (j.quick_winner, j.quick_a, j.quick_b, j.quick_reason) if j else (None, None, None, "")
         )
+        if j and outcomes["quick"] == "judge":
+            quick_winner, quick_a, quick_b, quick_reason = _overrule_wrong_verdicts(
+                ruled, quick_winner, quick_a, quick_b, quick_reason
+            )
+        quick = part(outcomes["quick"], quick_winner, quick_a, quick_b, quick_reason)
         answer = part(
             outcomes["answer"], j and j.winner, j and j.a, j and j.b, j.reason if j else ""
         )
         right_a = j.a_verdict_right if j and outcomes["quick"] == "judge" else None
         right_b = j.b_verdict_right if j and outcomes["quick"] == "judge" else None
+        if outcomes["quick"] is not None:
+            # The rule's decision stands whatever the judge said, and even when one side had
+            # no pre-answer to compare: the other's verdict is still right or wrong.
+            right_a = ruled["A"] if ruled["A"] is not None else right_a
+            right_b = ruled["B"] if ruled["B"] is not None else right_b
         cand_right, base_right = (right_a, right_b) if candidate_first else (right_b, right_a)
         return {
             "quick": quick,
@@ -1140,7 +1169,12 @@ class Runner:
                 "COMPLETE" if verdict is True else "MORE" if verdict is False else "no verdict"
             )
             right = session.get("verdict_right")
-            if right is not None:
+            if verdict_by_rule(e.get("kind"), verdict) is False:
+                verdict_text += (
+                    f", wrong by its own rules: {e.get('kind', 'this kind of')} questions are "
+                    "always MORE, so this was the whole answer"
+                )
+            elif right is not None:
                 verdict_text += ", judged right" if right else ", judged wrong"
             quick = (replay.get("quick") or "").strip()
             primary = (replay.get("primary") or "").strip()
@@ -1797,6 +1831,53 @@ def _overall(gates: dict) -> dict:
         "metrics": dict(best["metrics"]),
         "parts": {p: g["passed"] for p, g in tested.items()},
     }
+
+
+def _apply_verdict_rule(exchange: dict, replay: dict, grade: dict) -> dict:
+    """The session grade with the verdict decided by rule where the rules decide it (see
+    `coach/verdict.py`): a COMPLETE on a question they reserve for MORE is wrong, and the
+    answer -- those few sentences -- too short, whatever the grader made of them."""
+    right = verdict_by_rule(exchange.get("kind"), replay.get("verdict"))
+    if right is None:
+        return grade
+    grade["verdict_right"] = right
+    if right is False:
+        tags = list(grade.get("failure_tags") or [])
+        for tag in ("wrong_verdict", "too_short"):
+            if tag not in tags:
+                tags.append(tag)
+        grade["failure_tags"] = tags
+    return grade
+
+
+def _grade_contradicts_rule(exchange: dict) -> bool:
+    """A stored grade that took a COMPLETE for right where the rules say it was wrong."""
+    replay = (exchange.get("replays") or {}).get("baseline") or [{}]
+    ruled = verdict_by_rule(exchange.get("kind"), replay[0].get("verdict"))
+    return ruled is False and exchange["session"].get("verdict_right") is not False
+
+
+def _overrule_wrong_verdicts(
+    ruled: dict, winner, score_a, score_b, reason: str
+) -> tuple[Any, Any, Any, str]:
+    """The judge's call on the pre-answers, overruled where a side ended the answer against
+    its own rules: that side scores at most `WRONG_VERDICT_SCORE`, and loses to a side that
+    went on. Both wrong, and the judge's winner stands between two poor openings."""
+    wrong = {side for side, right in ruled.items() if right is False}
+    if not wrong:
+        return winner, score_a, score_b, reason
+    if "A" in wrong and score_a is not None:
+        score_a = min(float(score_a), WRONG_VERDICT_SCORE)
+    if "B" in wrong and score_b is not None:
+        score_b = min(float(score_b), WRONG_VERDICT_SCORE)
+    if len(wrong) == 1:
+        loser = next(iter(wrong))
+        winner = "B" if loser == "A" else "A"
+        reason = (
+            f"{loser} claimed to be the whole answer on a question its rules reserve for MORE, "
+            "leaving the candidate with those sentences and nothing behind them. " + reason
+        ).strip()
+    return winner, score_a, score_b, reason
 
 
 def _quick_outcome(a: dict, b: dict) -> str | None:

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from coach.gate import describe, register
 from coach.transcript import Transcript, text_of
+from coach.verdict import explain, verdict_by_rule
 
 RUBRIC = """\
 Score on six dimensions, each 1-10, then an overall 1-10 (your judgement, not an average):
@@ -41,8 +42,12 @@ Score on six dimensions, each 1-10, then an overall 1-10 (your judgement, not an
 - specificity: concrete evidence true to the candidate's own history -- a real example, the
   system it happened on, one or two rounded numbers that matter. More numbers is not more
   specific.
-- structure: easy to follow when heard rather than read; the right length for the question; no
-  rambling; nothing a person cannot say out loud (lists, headings, tables).
+- structure: easy to follow when heard rather than read; the right length for the question: a
+  question about the candidate's background or experience earns a minute or two drawn from
+  their history, a how-would-you or how-does-it-work question half a minute to a minute, a
+  single fact a sentence. Stopping after two or three sentences on a question that deserved a
+  minute is as much a fault as rambling; a polished pitch is not an answer to "tell me about
+  yourself". Nothing a person cannot say out loud (lists, headings, tables).
 - seniority: what marks a senior professional -- trade-offs and judgement, ownership, impact,
   knowing what the interviewer is really after; with an unclear question, answering the likely
   reading and checking it at the end rather than stalling on it.
@@ -114,7 +119,12 @@ Rules:
   questions for me?".
 - Before answering, check every candidate turn with substance: it should be in an exchange
   unless it answers nothing the interviewer said.
-- A turn belongs to at most one exchange. Use the turn numbers exactly as given."""
+- A turn belongs to at most one exchange. Use the turn numbers exactly as given.
+- kind: technical for how something works or is done; system_design for designing a system;
+  behavioral for how the candidate handled a situation; experience for their background,
+  career, past roles and projects ("tell me about yourself" is one); logistics for a single
+  fact about them or the process (contractor or employee, where based, notice, availability,
+  scheduling); other for small talk and "any questions for us?"."""
     user = f"<transcript>\n{numbered(transcript)}\n</transcript>"
     return system, user
 
@@ -205,9 +215,20 @@ Also:
   to the candidate's answer is context, not a verdict on the assistant's.
 - invented_facts: every claim about the candidate's own history -- employers, projects, numbers,
   tools they used -- that the profile does not support. Claims about how technology works are
-  not facts about the candidate.
+  not facts about the candidate. A denial is a claim too: "I have not used X" when the profile
+  does not say so. The profile is what the candidate wrote down, not everything they have done,
+  and what they really said in this interview about their own history is evidence of it; an
+  answer that denies experience the candidate themselves claimed is wrong, not honest.
 - verdict_right: if the pre-answer claimed to be the whole answer, was it right? If it said
-  more was needed, was it right? null when it gave no verdict.
+  more was needed, was it right? null when it gave no verdict. The pre-answer's rules allow
+  COMPLETE only for small talk, for a single fact about the candidate (where they are based,
+  their notice, contractor or employee, availability) and for an interviewer who has asked
+  nothing yet. Anything about how something works, how they would build, fix or decide
+  something, or their experience beyond a single fact is a MORE, with "tell me about yourself"
+  the clearest case. A COMPLETE on one of those is wrong_verdict and too_short: what the
+  candidate would have said is those few sentences and nothing more, so grade them as the whole
+  answer to the question, never as a good opening. The verdict_check below says what the rules
+  decide for this question; where they decide it, follow them.
 - failure_tags: every pattern that applies. Among them: over_precise for figures a person
   would not carry in their head (decimals, exact counts, version numbers); sounds_scripted for
   an answer that reads like a prepared statement or documentation rather than recall;
@@ -228,14 +249,16 @@ measured, not estimated: use them rather than an impression of length and detail
         if verdict is False
         else "it gave no verdict"
     )
+    kind = exchange.get("kind") or "other"
     lines = [
         _profile_block(profile),
         "<conversation_so_far>\n"
         + _tail(transcript.render(max(exchange["question_turns"])))
         + "\n</conversation_so_far>",
-        f"<question>\n{question}\n</question>",
+        f'<question kind="{kind}">\n{question}\n</question>',
         f'<assistant_pre_answer verdict="{verdict_text}">\n{replay.get("quick", "").strip()}'
         f"\n{_measured(replay.get('quick', ''))}\n</assistant_pre_answer>",
+        f"<verdict_check>\n{explain(kind, verdict)}\n</verdict_check>",
         "<assistant_full_answer>\n"
         + (
             "(none -- the pre-answer ended the answer)"
@@ -387,6 +410,7 @@ def judge(
     a: dict,
     b: dict,
     reaction: dict | None = None,
+    kind: str | None = None,
 ) -> tuple[str, str]:
     system = f"""{_ROLE}
 
@@ -407,10 +431,13 @@ adopted separately, so judge them separately:
 
 Judge only what is said: ignore which is first, and do not prefer the longer one for being
 longer, nor the one with more figures and names for having them -- a person says these aloud to
-a person, and the one that sounds recalled beats the one that sounds read. Each answer carries
-measured counts (words, numbers, names); use them rather than an impression. An answer that
-invents facts about the candidate's history (anything the profile does not support) is worse
-than a plainer true one. Say "tie" only when you genuinely cannot separate them.
+a person, and the one that sounds recalled beats the one that sounds read. Nor the shorter one
+for being shorter: a question about the candidate's background or experience earns a minute or
+two from their history, and an answer that stops after a few sentences on it leaves them with
+nothing to say. Each answer carries measured counts (words, numbers, names); use them rather
+than an impression. An answer that invents facts about the candidate's history (anything the
+profile does not support) is worse than a plainer true one. Say "tie" only when you genuinely
+cannot separate them.
 
 You may be shown how this interviewer reacted to what the candidate really said at this point.
 That is evidence of what this interviewer probes and doubts: an answer that would draw the same
@@ -418,7 +445,13 @@ scepticism or the same correction is worse, and one that would have satisfied th
 better. It is not a verdict on either answer.
 
 a_verdict_right / b_verdict_right: was each pre-answer right about whether it was the whole
-answer? null when it gave no verdict."""
+answer? null when it gave no verdict. The pre-answer's rules allow COMPLETE only for small
+talk, a single fact about the candidate, and an interviewer who has asked nothing yet; a
+question about how something works, how they would build, fix or decide something, or their
+experience beyond a single fact is a MORE however short an answer it could take. A pre-answer
+that wrongly claims to be the whole answer is the worst opening there is -- the candidate is
+left with two sentences and nothing behind them -- and loses to one that goes on, however
+polished it reads. The verdict_rule below says what the rules decide for this question."""
 
     def block(name: str, replay: dict) -> str:
         verdict = replay.get("verdict")
@@ -447,10 +480,30 @@ answer? null when it gave no verdict."""
     parts = [
         _profile_block(profile),
         f"<conversation_so_far>\n{_tail(context)}\n</conversation_so_far>",
-        f"<question>\n{question}\n</question>",
+        f'<question kind="{kind or "other"}">\n{question}\n</question>',
+        f"<verdict_rule>\n{_verdict_rule(kind, a, b)}\n</verdict_rule>",
     ]
     reacted = _reaction_block(reaction)
     if reacted:
         parts.append(reacted)
     parts += [block("A", a), block("B", b)]
     return system, "\n\n".join(parts)
+
+
+def _verdict_rule(kind: str | None, a: dict, b: dict) -> str:
+    """What the pre-answer's rules decide about each side's verdict, for the judge."""
+    lines = []
+    for name, replay in (("A", a), ("B", b)):
+        verdict = replay.get("verdict")
+        right = verdict_by_rule(kind, verdict)
+        if right is False:
+            lines.append(
+                f"{name} claimed to be the whole answer, which the rules do not allow on this "
+                "kind of question: its verdict was wrong, and the candidate would have been left "
+                "with those sentences alone."
+            )
+        elif right is True:
+            lines.append(f"{name} said more was needed, which is right on this kind of question.")
+    if lines:
+        return "\n".join(lines)
+    return explain(kind, a.get("verdict") if a.get("verdict") is not None else b.get("verdict"))

@@ -254,7 +254,7 @@ function ExchangeCard({
   const human = e.human
   const session = e.session
   const stored: CoachReplay | undefined = e.replays?.baseline?.[0]
-  const replay = stored ?? (live ? { quick: live.quick, primary: live.primary, error: live.error } : undefined)
+  const replay = stored ?? (live ? { quick: live.quick, primary: live.primary, error: live.error, quick_only: false } : undefined)
   const streaming = Boolean(live && !live.done && !stored)
   const yourScore = e.override?.overall ?? human?.overall
 
@@ -348,6 +348,12 @@ function ExchangeCard({
                 <div className="rounded-md bg-white/[0.03] px-2.5 py-2 text-zinc-200">
                   {replay.quick ? <p className="text-zinc-400">{stripVerdict(replay.quick)}</p> : null}
                   {replay.primary ? <p className="mt-1.5 whitespace-pre-wrap">{replay.primary}</p> : null}
+                  {replay.quick_only ? (
+                    <p className="mt-1.5 text-[11px] text-zinc-500">
+                      The pre-answer said this was the whole answer, so no full answer was written: this is all you would have
+                      had to say.
+                    </p>
+                  ) : null}
                   {streaming ? <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-400 align-middle" /> : null}
                 </div>
               )}
