@@ -17,6 +17,9 @@ import { fileURLToPath } from 'node:url'
 
 import { BrowserWindow, screen, shell } from 'electron'
 
+// `?asset` makes electron-vite copy the file into the build and hand back its path on disk.
+import icon from '../../resources/icon.png?asset'
+
 /**
  * This file's own directory, `out/main/` in a build.
  *
@@ -83,6 +86,9 @@ function common() {
   return {
     show: false,
     backgroundColor: '#09090b',
+    // The taskbar and window icon on Windows and Linux. A packaged build also has it baked into
+    // the executable (`build.icon` in package.json); macOS takes the Dock icon from there alone.
+    icon,
     webPreferences: {
       // `.mjs`, which is what electron-vite emits for an ESM preload and what Electron
       // requires the extension to be before it will load one as a module.

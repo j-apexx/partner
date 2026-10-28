@@ -5,6 +5,8 @@
 
 import { useEffect, useState, type ButtonHTMLAttributes, type CSSProperties, type ReactNode } from 'react'
 
+import logo from './assets/logo.png'
+
 /** The OS, as `process.platform` names it, for showing hotkeys the way its keyboard labels them. */
 export const platform = /Mac/.test(navigator.userAgent)
   ? 'darwin'
@@ -182,18 +184,9 @@ export function Dot({ tone }: { tone: 'ok' | 'busy' | 'off' }) {
   )
 }
 
-/** The app mark: a rounded square with a waveform. */
+/** The app mark. Same picture as the window and taskbar icon (`resources/icon.png`). */
 export function Logo({ size = 20 }: { size?: number }) {
-  return (
-    <span
-      className="inline-flex items-center justify-center rounded-md bg-gradient-to-br from-accent-400 to-accent-600 text-white"
-      style={{ width: size, height: size }}
-    >
-      <svg viewBox="0 0 16 16" width={size * 0.6} height={size * 0.6} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-        <path d="M3 7v2M6 4.5v7M9 6v4M12 3.5v9" />
-      </svg>
-    </span>
-  )
+  return <img src={logo} alt="" width={size} height={size} draggable={false} className="shrink-0 select-none" />
 }
 
 /**

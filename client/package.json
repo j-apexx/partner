@@ -42,8 +42,10 @@
   "build": {
     "appId": "dev.meetingsupport.client",
     "productName": "meeting-support",
+    "icon": "resources/icon.png",
     "files": [
       "out/**",
+      "resources/**",
       "!out/**/*.map"
     ],
     "directories": {
