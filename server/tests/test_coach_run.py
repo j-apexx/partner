@@ -1329,6 +1329,17 @@ def test_a_rewrite_that_caps_names_or_flattens_the_prompt_is_refused_before_test
         command(client, headers, run_id, type="cancel")
 
 
+def test_a_rewrite_with_escaped_quotes_is_unescaped_unless_the_set_had_them():
+    from coach.runner import _unescape_quotes
+
+    base = 'My message ends with "What should I say?", which means the above.'
+    escaped = base.replace('"', '\\"')
+    assert _unescape_quotes(escaped, base) == base
+    assert _unescape_quotes(base, base) == base
+    # A set whose own text has them is left as written.
+    assert _unescape_quotes(escaped, escaped) == escaped
+
+
 def test_numeric_caps_are_found_as_the_rewrites_wrote_them():
     from coach.runner import _lost_layout, _numeric_caps
 

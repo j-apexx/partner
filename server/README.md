@@ -432,13 +432,15 @@ The run then goes through these phases (`coach/runner.py`):
    is one that puts a number on product names or on the words in a sentence ("at most one
    brand or tool name", "sentences under 15 words") that the set did not already have, and one
    that comes back as a single block without its paragraphs: each happened in a real run, cost
-   an hour of replays, and lost. Each rewrite is replayed against the current set, twice per
+   an hour of replays, and lost. One that comes back with its quotation marks escaped, JSON
+   inside JSON, is unescaped first. Each rewrite is replayed against the current set, twice per
    question, and judged blind with the order swapped; the judge is shown each answer's
    measured counts and how this interviewer reacted to the candidate's own answer, as evidence
    of what they probe and doubt. A prompt passes if `coach/gate.py` passes it:
    - it wins at least 60% of decided comparisons;
    - the mean score is up by at least 0.5;
-   - no question drops by more than 1.5;
+   - no question drops by more than 1.5 in every one of its comparisons: two judge scores of the
+     same answer differ by close to a point, so one bad pair out of two is noise, not a drop;
    - the held-out questions (those not picked for the round, if any) do not get worse, within
      0.25 of judge noise;
    - the quick verdict line still parses, and is right about as often as before. Where the
@@ -446,6 +448,8 @@ The run then goes through these phases (`coach/runner.py`):
      pre-answer that ended the answer on a technical, design, behavioural or experience
      question scores at most 3 and loses the pre-answer comparison to one that went on;
    - no markdown creeps in;
+   - no more answers end with a question back to the interviewer than before (the rule's text
+     survives a rewrite word for word while the answers drift into asking);
    - the answers have not drifted towards recital: no longer, no more numbers, decimals,
      version numbers or product names, and no more over-long sentences than before, within
      a slack for replay noise (a whole name per hundred words for product names, the noisiest
@@ -455,8 +459,9 @@ The run then goes through these phases (`coach/runner.py`):
    The newest exchanges from this set's earlier runs are re-verified too, so a run cannot undo
    an earlier gain. *Checkpoint* after each round: `new_round` (with its own `selected`; the
    last round's reasons go into it -- what its answers measured against the old ones' too,
-   and that measuring lower is not what wins when it lost -- and a prompt that passed in an
-   earlier round is carried into it as it passed), `edit_round` (the user's text, verified as
+   and that measuring lower is not what wins when it lost -- along with every earlier round's
+   change and result, so the rewriter does not put the same sentence in and out round after
+   round, and a prompt that passed in an earlier round is carried into it as it passed), `edit_round` (the user's text, verified as
    a round of its own), `approve`, or `reject` (finish without changes).
 6. **Approve.** `approve` with a `round` applies the prompts that round changed and finishes the
    run. A round with a prompt that did not pass is applied only with `unverified: true`.

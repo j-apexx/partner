@@ -653,11 +653,20 @@ class Runner:
         )
         # Not streamed: the rewriter is shown the server's brief, which users do not see.
         reply = await self._ask(Rewrite, system, user, f"rewriting (round {n})", stream=False)
+        answer, quick = (
+            _unescape_quotes(reply.answer_contract, base_answer),
+            _unescape_quotes(reply.quick_contract, base_quick),
+        )
+        if (answer, quick) != (reply.answer_contract, reply.quick_contract):
+            await self.log(
+                "The rewrite came back with its quotation marks escaped, as JSON inside JSON; "
+                "they were unescaped before testing."
+            )
         round_ = {
             "n": n,
             "source": "coach",
-            "answer_contract": reply.answer_contract.strip(),
-            "quick_contract": reply.quick_contract.strip(),
+            "answer_contract": answer.strip(),
+            "quick_contract": quick.strip(),
             "changelog": [c.model_dump() for c in reply.changelog],
             "profile_suggestions": [p.model_dump() for p in reply.profile_suggestions],
             "selected": selected,
@@ -1351,6 +1360,9 @@ class Runner:
             measured = _register_feedback(g, _budget(p))
             if measured:
                 lines.append(f"What the {PART_LABEL[p]}'s answers measured: {measured}")
+        history = self._history()
+        if history:
+            lines.append(history)
         for key, pairs in previous.get("judgments", {}).items():
             # Only the questions the rewriter was shown: telling it why it lost held-out
             # questions would be showing it the held-out questions.
@@ -1369,6 +1381,52 @@ class Runner:
         lines.append(
             "Your previous pre-answer contract was:\n"
             + _clip(previous.get("quick_contract", ""), PROMPT_SET_CONTRACT_MAX)
+        )
+        return "\n".join(lines)
+
+    def _history(self) -> str | None:
+        """Every earlier round in one place -- what it changed and how it did -- so the
+        rewriter can see the run as a whole. Shown only the round before it, a rewriter added
+        a restriction, saw it lose, took it out, saw that lose too, and put it back: six rounds
+        of one sentence in and out (run 67bb2b10), each measuring within judge noise."""
+        rounds = self.state.get("rounds", [])
+        if len(rounds) < 2:
+            return None
+        lines = ["Every round so far, oldest first:"]
+        for round_ in rounds:
+            changed = "; ".join(
+                _clip(c.get("change", "").strip().rstrip("."), 200)
+                for c in round_.get("changelog", [])
+            )
+            if round_.get("source") != "coach":
+                changed = "the candidate's own edit"
+            if round_.get("status") == "lint_failed":
+                outcome = "refused before testing: " + "; ".join(round_.get("lint", []))
+            else:
+                outcomes = []
+                for part, gate in self._gates(round_).items():
+                    if not gate:
+                        continue
+                    if gate.get("untested"):
+                        outcomes.append(f"{PART_LABEL[part]} untested")
+                        continue
+                    m = gate.get("metrics") or {}
+                    outcomes.append(
+                        f"{PART_LABEL[part]} won {m.get('wins', 0)} of {m.get('decided', 0)} "
+                        f"({m.get('win_rate', 0):.0%}), mean {m.get('mean_gain', 0):+.2f}, "
+                        + ("passed" if gate.get("passed") else "failed")
+                    )
+                outcome = "; ".join(outcomes) or "not verified"
+            lines.append(
+                f"- Round {round_['n']}: {changed or 'no change listed'}. Result: {outcome}."
+            )
+        lines.append(
+            "Two judge scores of the same answer differ by close to a point, so an edit that "
+            "adds or removes one sentence measures as noise: a 50% win rate and a gain near zero "
+            "mean the answers did not change in any way the judge could see. Passing takes a "
+            "change in how the answers are given that shows on most questions. An edit an "
+            "earlier round tried and lost with is not worth trying again, and neither is "
+            "undoing it; go after what the judges' reasons above say decided the comparisons."
         )
         return "\n".join(lines)
 
@@ -2064,6 +2122,16 @@ def _numeric_caps(contract: str) -> set[str]:
     """The numeric caps in ``contract`` (see `_NUMERIC_CAPS`), as written and lowercased, so a
     rewrite is held only to the ones it adds: a cap the set already had is the user's."""
     return {m.group(0).lower() for pattern in _NUMERIC_CAPS for m in pattern.finditer(contract)}
+
+
+def _unescape_quotes(contract: str, baseline: str) -> str:
+    """A contract the rewriter returned with its quotation marks escaped (``\\"``), as happens
+    when a model writes JSON inside the JSON it was asked for: round 6 of run 67bb2b10 had 32
+    of them, so `"What should I say?"` no longer matched, and an hour of replays tested a
+    prompt nobody wrote. Left alone when the baseline itself had them."""
+    if '\\"' in contract and '\\"' not in baseline:
+        return contract.replace('\\"', '"')
+    return contract
 
 
 def _lost_layout(before: str, after: str) -> bool:

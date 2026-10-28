@@ -212,3 +212,40 @@ def test_a_small_held_out_drop_is_judge_noise_not_a_regression():
     assert decide(results).passed
     results[1] = q("h1", [7, 7], [6.5, 6.5], ["tie", "tie"], split="holdout")
     assert any("held-out" in reason for reason in decide(results).reasons)
+
+
+def test_a_drop_in_one_pair_only_is_judge_noise():
+    # The same baseline answer scores a point apart from one judgment to the next, so one pair
+    # out of two finding a question two points worse is not the rewrite's doing.
+    results = [
+        q("q1", [6, 6], [8, 8], ["candidate", "candidate"]),
+        q("q2", [6, 6], [8, 8], ["candidate", "candidate"]),
+        q("q3", [8, 8], [5, 8], ["baseline", "tie"]),
+    ]
+    result = decide(results)
+    assert not any("q3 dropped" in reason for reason in result.reasons), result.reasons
+    assert result.metrics["worst_question"] == "q3" and result.metrics["worst_gain"] == 0.0
+    # Both pairs agreeing on the drop is a drop.
+    results[2] = q("q3", [8, 8], [5, 6], ["baseline", "baseline"])
+    result = decide(results)
+    assert any("q3 dropped -2.00 in all 2 of its comparisons" in r for r in result.reasons)
+    # With a single pair, that pair decides.
+    results[2] = q("q3", [8], [5], ["baseline"])
+    assert any("q3 dropped -3.00;" in r for r in decide(results).reasons)
+
+
+def test_answers_that_start_asking_the_interviewer_fail():
+    plain = "I would start with the cache, because it is the cheapest win."
+    asking = plain + "\nHave you run into cache invalidation problems on your side?"
+    assert register(asking)["asks_back"] == 1 and register(plain)["asks_back"] == 0
+    assert "ends with a question back" in describe(register(asking))
+    # One answer in ten asking is within what the contract allows for a cut-off question.
+    few = [asking] + [plain] * 19
+    assert decide([with_register([plain] * 20, few)]).passed
+    # One in five is the prompt drifting.
+    many = [asking] * 4 + [plain] * 16
+    result = decide([with_register([plain] * 20, many)])
+    assert any("ending with a question back" in r for r in result.reasons), result.reasons
+    # A pre-answer may never ask.
+    quick = with_register([plain] * 20, [asking] * 2 + [plain] * 18)
+    assert any("pre-answers ending" in r for r in decide([quick], QUICK_BUDGET).reasons)

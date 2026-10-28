@@ -12,13 +12,15 @@ was also scored on the rubric. The rules, all of which must hold:
 
 - the candidate wins at least :data:`MIN_WIN_RATE` of the comparisons that had a winner;
 - its mean rubric score is up by at least :data:`MIN_MEAN_GAIN`;
-- no single question drops by more than :data:`MAX_QUESTION_DROP`;
+- no single question drops by more than :data:`MAX_QUESTION_DROP` in every one of its
+  comparisons -- one bad pair out of two is judge noise, not a drop;
 - on the held-out questions (never shown to the rewriter) and on the regression questions (from
   this set's earlier runs) it does not get worse on average, within :data:`MAX_SPLIT_DROP` of
   judge noise -- the guard against a rewrite that only fits the interview it was written from;
 - the pre-answer's verdict line still parses about as often as before, and is right about as
   often as before;
 - the answers have not started coming back as markdown;
+- the answers have not started ending with a question back to the interviewer;
 - the answers have not drifted towards recital: no longer, no more numbers, decimals, version
   numbers or product names per answer, and no more sentences too long to say in a breath, than
   before -- and never many (:data:`ANSWER_BUDGET`, :data:`QUICK_BUDGET`).
@@ -40,6 +42,11 @@ from typing import Literal
 
 MIN_WIN_RATE = 0.6
 MIN_MEAN_GAIN = 0.5
+#: A question has dropped by this much only when every one of its comparisons says so. Two
+#: judge scores of the *same* answer differ by about 0.8 on average (measured on run 67bb2b10:
+#: 12 judgments of each baseline answer), so the worse of two pairs is under -1.5 on one
+#: question in seventeen two times in five for a rewrite that changed nothing; the milder of
+#: the two is a drop both replays agree on.
 MAX_QUESTION_DROP = 1.5
 #: How much the held-out and regression questions may drop on average before it counts as
 #: getting worse. Two judge scores per question on a 1-10 scale are noisy by about this much, so
@@ -76,9 +83,11 @@ _NOT_NAMES = frozenset({"i", "i'm", "i'd", "i've", "i'll", "ok", "okay", "yes", 
 
 def register(text: str) -> dict:
     """Counts of what makes an answer read as recited rather than said: its length, its
-    numbers, decimal percentages, version numbers, product names, and over-long sentences."""
+    numbers, decimal percentages, version numbers, product names, over-long sentences, and
+    whether it ends by asking the interviewer something."""
     words = text.split()
     sentences = [s for s in _SENTENCE_END.split(text.strip()) if s.strip()]
+    last_line = text.strip().rsplit("\n", 1)[-1].strip()
     names: set[str] = set()
     for sentence in sentences:
         for i, token in enumerate(_WORD.findall(sentence)):
@@ -96,6 +105,10 @@ def register(text: str) -> dict:
         "names": len(names),
         "sentences": len(sentences),
         "long_sentences": sum(1 for s in sentences if len(s.split()) > LONG_SENTENCE_WORDS),
+        # A question back hands the floor to the interviewer: the prompts forbid it, the
+        # answer's one exception aside, and a rewrite can drift into it with the rule's text
+        # kept word for word.
+        "asks_back": 1 if last_line.endswith("?") else 0,
     }
 
 
@@ -113,6 +126,8 @@ def describe(reg: dict) -> str:
         parts.append(f"{reg['versions']} version numbers")
     if reg["long_sentences"]:
         parts.append(f"{reg['long_sentences']} sentences over {LONG_SENTENCE_WORDS} words")
+    if reg.get("asks_back"):
+        parts.append("ends with a question back to the interviewer")
     return ", ".join(parts)
 
 
@@ -134,7 +149,7 @@ class Rule:
             return reg["names"] / reg["words"] * 100 if reg["words"] else 0.0
         if self.key == "long_sentence_rate":
             return reg["long_sentences"] / reg["sentences"] if reg["sentences"] else 0.0
-        return float(reg[self.key])
+        return float(reg.get(self.key, 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +174,10 @@ ANSWER_BUDGET = Budget(
         Rule("versions", "version numbers per answer", ceiling=0.25, slack=0.25),
         Rule("names_per_100", "product names per 100 words", ceiling=4.0, slack=1.0),
         Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
+        # The contract allows one clarifying question after a full answer to a cut-off
+        # question, so a few are legitimate; one answer in six asking the interviewer about
+        # their environment (run 67bb2b10, round 3) is the prompt drifting.
+        Rule("asks_back", "share of answers ending with a question back", 0.1, 0.1),
     )
 )
 QUICK_BUDGET = Budget(
@@ -169,6 +188,8 @@ QUICK_BUDGET = Budget(
         Rule("versions", "version numbers per pre-answer", ceiling=0.0, slack=0.0),
         Rule("names_per_100", "product names per 100 words", ceiling=3.0, slack=1.0),
         Rule("long_sentence_rate", "share of sentences too long to say in a breath", 0.2, 0.1),
+        # One in thirty is a replay's slip; two is the prompt.
+        Rule("asks_back", "share of pre-answers ending with a question back", 0.0, 0.05),
     )
 )
 
@@ -203,6 +224,16 @@ class QuestionResult:
             return 0.0
         return mean(self.candidate_scores) - mean(self.baseline_scores)
 
+    @property
+    def agreed_gain(self) -> float:
+        """The gain every comparison of this question agrees on: the best pair's. A drop is
+        only as deep as the mildest pair says, so one pair's bad replay or harsh judgment does
+        not fail the question on its own; with a single pair it is that pair's gain."""
+        pairs = list(zip(self.candidate_scores, self.baseline_scores, strict=False))
+        if not pairs:
+            return 0.0
+        return max(cand - base for cand, base in pairs)
+
 
 @dataclass(slots=True)
 class GateResult:
@@ -236,7 +267,7 @@ def decide(results: list[QuestionResult], budget: Budget = ANSWER_BUDGET) -> Gat
     win_rate = wins / len(decided) if decided else 0.0
     gains = [r.gain for r in results if r.baseline_scores and r.candidate_scores]
     mean_gain = mean(gains) if gains else 0.0
-    worst = min(results, key=lambda r: r.gain, default=None)
+    worst = min(results, key=lambda r: r.agreed_gain, default=None)
 
     def split_gain(split: str) -> float | None:
         values = [r.gain for r in results if r.split == split]
@@ -263,9 +294,12 @@ def decide(results: list[QuestionResult], budget: Budget = ANSWER_BUDGET) -> Gat
         )
     if mean_gain < MIN_MEAN_GAIN:
         reasons.append(f"mean score gain {mean_gain:+.2f}; needs +{MIN_MEAN_GAIN:.1f}")
-    if worst is not None and worst.gain < -MAX_QUESTION_DROP:
+    if worst is not None and worst.agreed_gain < -MAX_QUESTION_DROP:
+        pairs = len(worst.winners)
         reasons.append(
-            f"question {worst.key} dropped {worst.gain:+.2f}; at most -{MAX_QUESTION_DROP:.1f}"
+            f"question {worst.key} dropped {worst.agreed_gain:+.2f}"
+            + (f" in all {pairs} of its comparisons" if pairs > 1 else "")
+            + f"; at most -{MAX_QUESTION_DROP:.1f}"
         )
     if holdout_gain is not None and holdout_gain < -MAX_SPLIT_DROP:
         reasons.append(f"held-out questions got worse ({holdout_gain:+.2f})")
@@ -315,7 +349,7 @@ def decide(results: list[QuestionResult], budget: Budget = ANSWER_BUDGET) -> Gat
             "win_rate": round(win_rate, 3),
             "mean_gain": round(mean_gain, 3),
             "worst_question": worst.key if worst is not None else None,
-            "worst_gain": round(worst.gain, 3) if worst is not None else None,
+            "worst_gain": round(worst.agreed_gain, 3) if worst is not None else None,
             "holdout_gain": None if holdout_gain is None else round(holdout_gain, 3),
             "regression_gain": None if regression_gain is None else round(regression_gain, 3),
             "verdict_parse_rate": {"baseline": base_parse, "candidate": cand_parse},
