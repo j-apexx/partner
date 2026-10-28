@@ -401,8 +401,9 @@ The run then goes through these phases (`coach/runner.py`):
    transcript. *Checkpoint:* the user can override a grade or add a note (`override`), then
    carries on (`review_done`).
 4. **Replay.** Each question is replayed through a real headless `Session` under the set
-   (`coach/replay.py`): the same stages, models and keys as a live ask. The session's answer is
-   graded the same way, checked for facts the profile does not support, and measured -- words,
+   (`coach/replay.py`): the same stages, models and keys as a live ask. Questions go one at a
+   time, in the interview's order: a question is replayed and its answer graded before the
+   next one starts. The session's answer is graded the same way, checked for facts the profile does not support, and measured -- words,
    numbers and names per hundred words, decimal percentages, version numbers, sentences too
    long for a breath -- with the counts shown to the grader. Whether the pre-answer was right
    to end the answer (a COMPLETE verdict) is decided from the kind of question, not by the

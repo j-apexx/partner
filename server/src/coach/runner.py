@@ -8,8 +8,9 @@ The phases, in order (``phase`` on the run):
 ``overview``   One read of the whole interview.
 ``grading``    Grade each of the candidate's real answers; the reaction is evidence.
 ``review``     Checkpoint: the user can override a grade or add a note.
-``replay``     Replay each question through the live answer stages under the prompt set.
-``scoring``    Grade each replayed answer against the rubric and the real one.
+``replay``     Replay a question through the live answer stages under the prompt set.
+``scoring``    Grade that replayed answer against the rubric and the real one; then the next
+               question is replayed. One question at a time, in the interview's order.
 ``replayed``   Checkpoint: the user picks the questions the first round learns from.
 ``improve``    One round: rewrite the set's contracts and verify the rewrite.
 ``rounds``     Checkpoint: the user starts another round (with its own questions), edits a
@@ -225,8 +226,7 @@ class Runner:
                 await self._grade_candidate()
             await self._review()
             async with self._work():
-                await self._replay_baseline()
-                await self._grade_session()
+                await self._replay_and_grade()
             await self._improve()
         except RunStopped:
             final = "cancelled"
@@ -385,43 +385,36 @@ class Runner:
         self.state["review_done"] = True
         await self._save()
 
-    async def _replay_baseline(self) -> None:
-        todo = [e for e in self.state["exchanges"] if not e.get("replays", {}).get("baseline")]
+    async def _replay_and_grade(self) -> None:
+        """Replay each question under the set and grade what came back, one question at a
+        time and in the interview's order: a question is replayed, then graded, before the next
+        one starts, the way a live session answers one ask after another.
+
+        A question whose replay failed is left for a resume, ungraded: there is nothing to
+        grade. A grade from before the verdict was decided by rule, which called a COMPLETE
+        right where the rules say it was wrong, is graded again, with the rule.
+        """
+        exchanges = self.state["exchanges"]
+
+        def replayed(e: dict) -> bool:
+            return bool(e.get("replays", {}).get("baseline"))
+
+        stale = [
+            e for e in exchanges if replayed(e) and "session" in e and _grade_contradicts_rule(e)
+        ]
+        todo = [e for e in exchanges if not replayed(e) or "session" not in e or e in stale]
         if not todo:
             return
-        await self._phase("replay")
-        await self.log(
-            f"Replaying {len(todo)} questions through your prompt set '{self.row.prompt_set_tag}', "
-            "the way a live session would answer them."
-        )
-        contracts = self._baseline_contracts()
-
-        async def one(exchange: dict) -> None:
-            await self._pause_point()
-            replay = await self._replay(
-                key=self._key(exchange),
-                variant="baseline",
-                sample=0,
-                contracts=contracts,
-                profile=self.row.profile_content,
-                context=self._context(exchange),
+        unreplayed = sum(1 for e in todo if not replayed(e))
+        await self._phase("replay" if unreplayed else "scoring")
+        if unreplayed:
+            await self.log(
+                f"Replaying {unreplayed} question{'s' if unreplayed != 1 else ''} through your "
+                f"prompt set '{self.row.prompt_set_tag}' one at a time, the way a live session "
+                "would answer them, and grading each answer as it comes back."
             )
-            exchange.setdefault("replays", {})["baseline"] = [replay]
-            await self._save()
-
-        await self._each(todo, one)
-
-    async def _grade_session(self) -> None:
-        # A question whose replay failed is left for a resume: there is nothing to grade.
-        replayed = [e for e in self.state["exchanges"] if e.get("replays", {}).get("baseline")]
-        todo = [e for e in replayed if "session" not in e]
-        # A grade from before the verdict was decided by rule, which called a COMPLETE right
-        # where the rules say it was wrong: graded again, with the rule.
-        stale = [e for e in replayed if "session" in e and _grade_contradicts_rule(e)]
-        if not todo and not stale:
-            return
-        await self._phase("scoring")
-        await self.log("Grading what the session would have said.")
+        else:
+            await self.log("Grading what the session would have said.")
         if stale:
             await self.log(
                 f"Grading {len(stale)} answer{'s' if len(stale) != 1 else ''} again: the "
@@ -429,9 +422,26 @@ class Runner:
                 "of question, and the earlier grade took it for right."
             )
         await self._family_notice()
+        contracts = self._baseline_contracts()
 
         async def one(exchange: dict) -> None:
             await self._pause_point()
+            if not replayed(exchange):
+                if self.phase != "replay":
+                    await self._phase("replay")
+                replay = await self._replay(
+                    key=self._key(exchange),
+                    variant="baseline",
+                    sample=0,
+                    contracts=contracts,
+                    profile=self.row.profile_content,
+                    context=self._context(exchange),
+                )
+                exchange.setdefault("replays", {})["baseline"] = [replay]
+                await self._save()
+                await self._pause_point()
+            if self.phase != "scoring":
+                await self._phase("scoring")
             replay = exchange["replays"]["baseline"][0]
             system, user = prompts.session_grade(
                 self.transcript, self.row.profile_content, exchange, replay, exchange.get("human")
@@ -443,7 +453,7 @@ class Runner:
             await self._save()
             await self.emit("session_grade", {"idx": exchange["idx"], "grade": exchange["session"]})
 
-        await self._each(todo + stale, one)
+        await self._each(todo, one, limit=1)
 
     async def _family_notice(self) -> None:
         """Say when the coach is judging its own model family's answers. A model prefers its
@@ -1413,8 +1423,11 @@ class Runner:
             raise RunStopped
         await self._resume.wait()
 
-    async def _each(self, items: list, fn: Callable[[Any], Awaitable[None]]) -> None:
-        """Run ``fn`` over ``items``, a few at a time.
+    async def _each(
+        self, items: list, fn: Callable[[Any], Awaitable[None]], *, limit: int | None = None
+    ) -> None:
+        """Run ``fn`` over ``items``, a few at a time (``limit``; `coach_concurrency` when
+        not given), in order when one at a time.
 
         A failed item is left undone and, once the items already started have finished, the
         run stops so a resume can finish it. It is not skipped: a phase that moved on would
@@ -1423,11 +1436,11 @@ class Runner:
         """
         if not items:
             return
-        limit = asyncio.Semaphore(self.registry.llm.current().settings.coach_concurrency)
+        slots = asyncio.Semaphore(limit or self.registry.llm.current().settings.coach_concurrency)
         failures: list[CoachModelError] = []
 
         async def guarded(item: Any) -> None:
-            async with limit:
+            async with slots:
                 try:
                     await fn(item)
                 except CoachModelError as exc:
@@ -1500,7 +1513,6 @@ class Runner:
         context: str,
     ) -> dict:
         where = {"key": key, "variant": variant, "sample": sample}
-        await self.emit("replay_start", where, persist=False)
 
         async def on_delta(stage: str, text: str) -> None:
             await self.emit("replay_delta", {**where, "stage": stage, "text": text}, persist=False)
@@ -1511,6 +1523,9 @@ class Runner:
             quick = coach_quick_engine(run, run.settings.coach_quick_share)
             try:
                 async with self._replay_slots:
+                    # Said once the replay has its slot, not while it waits for one: the live
+                    # view shows only the replays actually running.
+                    await self.emit("replay_start", where, persist=False)
                     replay = await replay_ask(
                         self.registry.llm,
                         self.registry.settings,

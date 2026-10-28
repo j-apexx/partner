@@ -738,16 +738,18 @@ def test_a_replay_out_of_quota_stops_for_a_resume_and_is_never_graded(monkeypatc
     with client:
         headers = login(client)
         run_id = start(client, headers, prompt_set, auto_run=True)["id"]
-        # Never answered: the run stops for a resume rather than grading the rest without
-        # it, and what did get answered is kept.
+        # Never answered: the run stops for a resume rather than going on to the rewrite
+        # without it. Never graded either; the questions that did get answered were graded one
+        # by one as they came back, and are kept.
         run = wait_for(client, headers, run_id, finished)
-        assert (run["status"], run["phase"]) == ("failed", "replay")
+        assert run["status"] == "failed" and run["phase"] in ("replay", "scoring")
         assert "1 of 3 steps" in run["error"] and "Resume" in run["error"]
         ledger = run["state"]["exchanges"][1]
         assert not ledger.get("replays", {}).get("baseline")
+        assert "session" not in ledger
         others = [e for e in run["state"]["exchanges"] if e is not ledger]
-        assert all(e["replays"]["baseline"] for e in others)
-        assert not any("session" in e for e in run["state"]["exchanges"])
+        assert all(e["replays"]["baseline"] and "session" in e for e in others)
+        assert not run["state"].get("rounds")
         client.post(f"/v1/coach/runs/{run_id}/commands", json={"type": "cancel"}, headers=headers)
 
 
@@ -783,6 +785,37 @@ def test_replays_run_one_at_a_time_like_a_live_interview():
         run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
         assert run["status"] == "waiting"
         assert engine.most == 1
+        command(client, headers, run_id, type="cancel")
+
+
+def test_each_question_is_replayed_then_graded_before_the_next_one_starts():
+    model = ScriptedModel()
+    client, control, prompt_set, _ = make(model=model)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        wait_for(client, headers, run_id, at("rounds"))
+        stored = events(client, headers, run_id)
+        order = [
+            ("replay", e["payload"]["key"])
+            if e["kind"] == "replay_done"
+            else ("grade", f"q{e['payload']['idx'] + 1}")
+            for e in stored
+            if e["kind"] == "session_grade"
+            or (
+                e["kind"] == "replay_done"
+                and e["payload"]["variant"] == "baseline"
+                and e["payload"]["sample"] == 0
+            )
+        ]
+        assert order[:6] == [
+            ("replay", "q1"),
+            ("grade", "q1"),
+            ("replay", "q2"),
+            ("grade", "q2"),
+            ("replay", "q3"),
+            ("grade", "q3"),
+        ]
         command(client, headers, run_id, type="cancel")
 
 
