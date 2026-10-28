@@ -85,8 +85,16 @@ export function ChangesTab({
 }) {
   const rounds = run.state.rounds ?? []
   const last = rounds[rounds.length - 1] ?? null
+  // A new round joins the list only once its rewrite is written: until then it is shown as
+  // being written, so starting a round shows it at once. (An edited round joins at once, and
+  // is still verifying meanwhile, so it never shows here.)
+  const writing =
+    !run.state.decision &&
+    working &&
+    run.phase === 'improve' &&
+    rounds.every((r) => r.status === 'verified' || r.status === 'failed' || r.status === 'lint_failed')
   const [chosen, setChosen] = useState<number | null>(null)
-  const round = rounds.find((r) => r.n === chosen) ?? last
+  const round = rounds.find((r) => r.n === chosen) ?? (writing ? null : last)
   // A round can be started, edited or approved only while the run waits after one.
   const betweenRounds = waitingAt === 'rounds'
 
@@ -94,7 +102,7 @@ export function ChangesTab({
   const count = rounds.length
   useEffect(() => {
     setChosen(null)
-  }, [count])
+  }, [count, writing])
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -176,6 +184,20 @@ export function ChangesTab({
             <RoundMark run={run} round={r} />
           </button>
         ))}
+        {writing ? (
+          <button
+            type="button"
+            onClick={() => setChosen(null)}
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors ${
+              round === null
+                ? 'bg-white/[0.08] text-zinc-100 ring-white/[0.12]'
+                : 'text-zinc-400 ring-white/[0.06] hover:text-zinc-200'
+            }`}
+          >
+            Round {count + 1}
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent-400" />
+          </button>
+        ) : null}
         {!decision ? (
           <button
             type="button"
@@ -201,6 +223,8 @@ export function ChangesTab({
             onPick={setChosen}
           />
         </OpenQuestion.Provider>
+      ) : writing ? (
+        <p className="text-sm text-zinc-500">Writing round {count + 1}’s rewrite of your prompts…</p>
       ) : null}
 
       {betweenRounds && !decision ? (
