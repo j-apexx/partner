@@ -38,6 +38,15 @@ export function ProfileList({
   onEdit: (profile: Profile) => void
   onDelete: (id: string) => Promise<void>
 }) {
+  const [query, setQuery] = useState('')
+  const needle = query.trim().toLowerCase()
+  const shown = needle
+    ? (profiles ?? []).filter(
+        (profile) =>
+          profile.title.toLowerCase().includes(needle) || profile.content.toLowerCase().includes(needle),
+      )
+    : (profiles ?? [])
+
   return (
     <Card className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-start justify-between gap-2 px-4 pb-2 pt-4">
@@ -57,6 +66,22 @@ export function ProfileList({
         </div>
       ) : null}
 
+      {profiles && profiles.length > 0 ? (
+        <div className="px-4 pb-2">
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setQuery('')
+            }}
+            placeholder="Search profiles"
+            aria-label="Search profiles"
+            className={`${inputStyles} py-1.5 text-[13px]`}
+          />
+        </div>
+      ) : null}
+
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         {profiles === null ? (
           <div className="p-3">
@@ -73,9 +98,11 @@ export function ProfileList({
               Create profile
             </Button>
           </div>
+        ) : shown.length === 0 ? (
+          <p className="px-3 py-6 text-center text-xs text-zinc-500">No profiles match “{query.trim()}”</p>
         ) : (
           <ul className="space-y-1" role="radiogroup" aria-label="Profiles">
-            {profiles.map((profile) => {
+            {shown.map((profile) => {
               const selected = profile.id === selectedId
               return (
                 <li key={profile.id} className="relative">

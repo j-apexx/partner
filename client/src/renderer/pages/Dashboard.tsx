@@ -445,22 +445,24 @@ export function Dashboard({
             {error ? <Banner kind="error">{error}</Banner> : null}
 
             <div>
-              <Button
-                variant="primary"
-                size="lg"
-                className="w-full"
-                onClick={() => void start()}
-                disabled={starting || !selected}
-                title={selected ? undefined : 'Create or pick a profile first'}
-              >
-                {starting ? 'Starting…' : 'Start session'}
-              </Button>
+              <div className="flex gap-2">
+                <Button
+                  variant="primary"
+                  size="lg"
+                  className="flex-1"
+                  onClick={() => void start()}
+                  disabled={starting || !selected}
+                  title={selected ? undefined : 'Create or pick a profile first'}
+                >
+                  {starting ? 'Starting…' : 'Start session'}
+                </Button>
+                <Button size="lg" className="flex-1" onClick={() => setJoinOpen(true)}>
+                  Join session
+                </Button>
+              </div>
               {selected ? null : (
                 <p className="mt-2 text-center text-xs text-zinc-500">Pick a profile to start a session</p>
               )}
-              <Button size="lg" className="mt-2 w-full" onClick={() => setJoinOpen(true)}>
-                Join session
-              </Button>
             </div>
           </section>
         </div>
