@@ -97,6 +97,9 @@ PROGRESS_EVERY = 600
 #: an outage). The coach is a background job: waiting a minute beats grading an answer that
 #: never came, and an answer that never came says nothing about the prompts.
 REPLAY_RETRY_WAITS: tuple[float, ...] = (15.0, 45.0, 60.0, 60.0, 60.0, 120.0, 120.0)
+#: Times an answer that came back empty with no error is asked again before the empty answer
+#: is kept as what the prompt produced.
+EMPTY_ANSWER_RETRIES = 2
 #: Seconds to wait before each retry of a coach step whose model call failed. Rate limits on
 #: free-tier keys lift within a minute, so a run waits them out rather than stopping for a
 #: resume. For the failures in `KEEP_TRYING` the last wait repeats for as long as it takes;
@@ -1371,6 +1374,9 @@ class Runner:
         history = self._history()
         if history:
             lines.append(history)
+        # What worked as well as what lost: told only its losses, the rewriter reworked edits
+        # that had fixed their questions, and no round built on another (run 732f9870).
+        lines.extend(_what_won(previous.get("judgments", {}), train))
         for key, pairs in previous.get("judgments", {}).items():
             # Only the questions the rewriter was shown: telling it why it lost held-out
             # questions would be showing it the held-out questions.
@@ -1610,7 +1616,7 @@ class Runner:
         async def on_delta(stage: str, text: str) -> None:
             await self.emit("replay_delta", {**where, "stage": stage, "text": text}, persist=False)
 
-        tries = quick_tries = 0
+        tries = quick_tries = empty_tries = 0
         while True:
             run = self.registry.llm.current()
             quick = coach_quick_engine(run, run.settings.coach_quick_share)
@@ -1634,6 +1640,16 @@ class Runner:
             # The answer proper is what failed to come: a pre-answer alone, when it said there
             # was more to say, is not what the session would have said.
             cut_short = not replay.primary.strip() and not replay.quick_only
+            if cut_short and replay.error_code is None and empty_tries < EMPTY_ANSWER_RETRIES:
+                # Nothing came and nothing said why: a blip more often than the prompt, and
+                # one empty answer loses its comparison outright and can fail the round
+                # (run 732f9870). Asked again; one that stays empty is the prompt's result.
+                empty_tries += 1
+                await self.log(
+                    f"The answer to {key} came back empty with no error; replaying it again."
+                )
+                await self._pause_point()
+                continue
             if not (cut_short and replay.error_code in PROVIDER_FAULTS):
                 if replay.quick_error is None:
                     break
@@ -1939,6 +1955,53 @@ def _overall(gates: dict) -> dict:
         "metrics": dict(best["metrics"]),
         "parts": {p: g["passed"] for p, g in tested.items()},
     }
+
+
+#: A question's mean score change, over its comparisons, that counts as the rewrite having
+#: helped it. One judgment's score varies by about 0.8, so a mean of two under a point is not
+#: told apart from noise.
+CLEAR_GAIN = 1.0
+
+
+def _what_won(judgments: dict, train: set[str]) -> list[str]:
+    """For the rewriter, per prompt: how each question it was shown scored under its previous
+    rewrite, and the judges' reasons where the rewrite clearly helped, so the next round keeps
+    those edits rather than reworking them."""
+    lines: list[str] = []
+    for p in PARTS:
+        gains: dict[str, list[float]] = {}
+        reasons: dict[str, list[str]] = {}
+        for key, pairs in judgments.items():
+            if key not in train:
+                continue
+            for pair in pairs or []:
+                judged = pair.get(p) if isinstance(pair, dict) else None
+                if not isinstance(judged, dict):
+                    continue
+                cand, base = judged.get("candidate_score"), judged.get("baseline_score")
+                if cand is None or base is None:
+                    continue
+                gains.setdefault(key, []).append(float(cand) - float(base))
+                if judged.get("winner") == "candidate" and judged.get("reason"):
+                    reasons.setdefault(key, []).append(judged["reason"])
+        if not gains:
+            continue
+        means = {key: mean(values) for key, values in gains.items()}
+        lines.append(
+            f"How each question scored under your previous {PART_LABEL[p]}, against the current "
+            f"one (mean change; under {CLEAR_GAIN:.0f} point is within the judges' noise): "
+            + ", ".join(f"{key} {gain:+.1f}" for key, gain in means.items())
+        )
+        helped = [key for key, gain in means.items() if gain >= CLEAR_GAIN and key in reasons]
+        if helped:
+            lines.append(
+                f"Where your previous {PART_LABEL[p]} clearly helped. Keep the edits behind "
+                "these unless they cost more elsewhere:"
+            )
+            lines.extend(
+                f"- {key} ({means[key]:+.1f}): {_clip(reasons[key][0], 400)}" for key in helped
+            )
+    return lines
 
 
 def _left_alone(reply: Rewrite, selected: list[int]) -> list[dict]:

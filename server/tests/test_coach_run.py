@@ -473,6 +473,36 @@ def test_each_round_is_started_by_the_user_and_the_run_waits_after_it():
         assert current_set(control, prompt_set).answer_contract == BASE["answer_contract"]
 
 
+def test_the_rewriter_is_told_what_its_previous_rewrite_won_not_only_what_it_lost():
+    from coach.runner import _what_won
+
+    def pair(cand, base, winner, reason):
+        return {
+            "answer": {
+                "candidate_score": cand,
+                "baseline_score": base,
+                "winner": winner,
+                "reason": reason,
+            },
+            "quick": None,
+        }
+
+    judgments = {
+        "q1": [pair(8, 5, "candidate", "covers the stumbling point"), pair(7, 6, "candidate", "x")],
+        "q2": [pair(8, 8, "tie", "same"), pair(7, 8, "baseline", "lost")],
+        "q3": [pair(9, 5, "candidate", "held out, never shown")],
+    }
+    lines = _what_won(judgments, {"q1", "q2"})
+    text = "\n".join(lines)
+    assert "q1 +2.0" in text and "q2 -0.5" in text
+    # A clear gain is told with the judges' reason, so the edit behind it is kept.
+    assert "- q1 (+2.0): covers the stumbling point" in text
+    # A held-out question is not shown, nor its reason.
+    assert "q3" not in text and "never shown" not in text
+    # No pre-answer comparisons: nothing said about that prompt.
+    assert "pre-answer" not in text.lower()
+
+
 def test_left_alone_keeps_one_reason_per_picked_question_no_change_addresses():
     from coach.runner import _left_alone
 
@@ -860,6 +890,45 @@ class FlakyQuick(PromptAwareQuick):
 
             return limited()
         return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+class EmptyEngine(PromptAwareEngine):
+    """Says nothing, and no error, for the first ``empties`` answers to the ledger question."""
+
+    def __init__(self, empties: int) -> None:
+        super().__init__()
+        self.empties = empties
+
+    def stream(self, *, system_prompt, transcript, **kwargs):
+        if "scale the ledger" in transcript and "outbox" not in transcript and self.empties > 0:
+            self.empties -= 1
+
+            async def nothing():
+                return
+                yield ""
+
+            return nothing()
+        return super().stream(system_prompt=system_prompt, transcript=transcript, **kwargs)
+
+
+@pytest.mark.parametrize("empties", [2, 99])
+def test_an_answer_that_came_back_empty_is_asked_again_then_kept(empties):
+    engine = EmptyEngine(empties)
+    # The default pre-answer says MORE, so an empty answer is not the pre-answer ending it.
+    client, control, prompt_set, model = make(engine=engine)
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["phase"] in ("improve", "rounds"))
+        assert run["status"] != "failed"
+        ledger = run["state"]["exchanges"][1]["replays"]["baseline"][0]
+        if empties == 2:
+            # Two empty answers, then one: the replay is the answer that came.
+            assert ledger["primary"].strip()
+        else:
+            # Still empty after the retries: kept as what the prompt produced.
+            assert not ledger["primary"].strip() and not ledger["quick_only"]
+        command(client, headers, run_id, type="cancel")
 
 
 @pytest.mark.parametrize("fails", [2, 99])
