@@ -668,6 +668,7 @@ class Runner:
             "answer_contract": answer.strip(),
             "quick_contract": quick.strip(),
             "changelog": [c.model_dump() for c in reply.changelog],
+            "left_alone": _left_alone(reply, selected),
             "profile_suggestions": [p.model_dump() for p in reply.profile_suggestions],
             "selected": selected,
             "replays": {},
@@ -800,6 +801,7 @@ class Runner:
             "source": "user",
             "based_on": chosen["n"],
             "changelog": chosen.get("changelog", []),
+            "left_alone": chosen.get("left_alone", []),
             "profile_suggestions": chosen.get("profile_suggestions", []),
             "replays": {},
             "judgments": {},
@@ -1266,7 +1268,13 @@ class Runner:
         n = len(picked)
         lines = [f"Patterns across the {n} question{'s' if n != 1 else ''} picked for this round:"]
         session_scores = [e["session"]["overall"] for e in picked]
-        human_scores = [e["human"]["overall"] for e in picked if e.get("human")]
+        # The candidate's correction of their own grade stands in for it, as it does per
+        # exchange below.
+        human_scores = [
+            (e.get("override") or {}).get("overall", e["human"]["overall"])
+            for e in picked
+            if e.get("human")
+        ]
         scored = f"- The session's answers scored {mean(session_scores):.1f}/10 on average"
         if human_scores:
             scored += f"; the candidate's own {mean(human_scores):.1f}/10"
@@ -1931,6 +1939,19 @@ def _overall(gates: dict) -> dict:
         "metrics": dict(best["metrics"]),
         "parts": {p: g["passed"] for p, g in tested.items()},
     }
+
+
+def _left_alone(reply: Rewrite, selected: list[int]) -> list[dict]:
+    """The rewriter's reasons for the picked questions no change addresses, by exchange number
+    (one-based, as the changelog's are): one per question, and only for questions that were
+    picked and that no change claims."""
+    picked = {i + 1 for i in selected}
+    addressed = {n for c in reply.changelog for n in c.addresses}
+    out: dict[int, dict] = {}
+    for item in reply.left_alone:
+        if item.exchange in picked and item.exchange not in addressed and item.why.strip():
+            out.setdefault(item.exchange, {"exchange": item.exchange, "why": item.why.strip()})
+    return [out[n] for n in sorted(out)]
 
 
 def _apply_verdict_rule(exchange: dict, replay: dict, grade: dict) -> dict:

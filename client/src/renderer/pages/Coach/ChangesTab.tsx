@@ -279,6 +279,16 @@ function RoundDetail({
   const changed = PARTS.filter((part) => changedPart(round, run.baseline, part))
   const notPassed = changed.filter((part) => !gates[part]?.passed)
   const exchanges = run.state.exchanges ?? []
+  // The picked questions no change addresses, with the rewriter's reason where it gave one.
+  // Runs from before the rewriter was asked for reasons have no `left_alone` and show none.
+  const untouched = (() => {
+    if (!round.selected || !round.left_alone) return []
+    const addressed = new Set(round.changelog.flatMap((c) => c.addresses.map((n) => n - 1)))
+    const reasons = new Map(round.left_alone.map((l) => [l.exchange - 1, l.why]))
+    return round.selected
+      .filter((idx) => !addressed.has(idx))
+      .map((idx) => ({ idx, why: reasons.get(idx) }))
+  })()
 
   const perform = async (command: CoachCommand) => {
     setBusy(true)
@@ -328,22 +338,41 @@ function RoundDetail({
         />
       ))}
 
-      {round.changelog.length ? (
+      {round.changelog.length || untouched.length ? (
         <Card className="px-4 py-3">
           <Label>What changed</Label>
-          <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-zinc-300">
-            {round.changelog.map((c, i) => (
-              <li key={i}>
-                <span className="text-zinc-100">{c.change}</span>
-                <span className="text-zinc-400"> — {c.why}</span>
-                {c.addresses.length ? (
-                  <span className="ml-1 font-mono text-[11px] text-zinc-500">
-                    (<QuestionLinks ids={c.addresses.map((n) => n - 1).filter((i) => i >= 0 && i < exchanges.length)} />)
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
+          {round.changelog.length ? (
+            <ul className="space-y-1.5 text-[12.5px] leading-relaxed text-zinc-300">
+              {round.changelog.map((c, i) => (
+                <li key={i}>
+                  <span className="text-zinc-100">{c.change}</span>
+                  <span className="text-zinc-400"> — {c.why}</span>
+                  {c.addresses.length ? (
+                    <span className="ml-1 font-mono text-[11px] text-zinc-500">
+                      (<QuestionLinks ids={c.addresses.map((n) => n - 1).filter((i) => i >= 0 && i < exchanges.length)} />)
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-[12.5px] text-zinc-400">No changes proposed.</p>
+          )}
+          {untouched.length ? (
+            <>
+              <p className="mb-1 mt-3 text-[12px] font-medium text-zinc-400">Left alone</p>
+              <ul className="space-y-1 text-[12.5px] leading-relaxed text-zinc-400">
+                {untouched.map(({ idx, why }) => (
+                  <li key={idx}>
+                    <span className="font-mono text-[11px] text-zinc-500">
+                      <QuestionLinks ids={[idx]} />
+                    </span>
+                    <span> — {why ?? 'no reason given'}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
         </Card>
       ) : null}
 

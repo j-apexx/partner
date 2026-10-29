@@ -396,7 +396,11 @@ Rules:
   sentences, and a pre-answer and full answer that tell one story.
 - Each contract stays under {max_chars} characters.
 
-In the changelog, say what you changed, why, and which exchange numbers it addresses."""
+In the changelog, say what you changed, why, and which exchange numbers it addresses. Every
+exchange in the findings that no change addresses goes in left_alone, with one line on why:
+already strong, a one-off rather than a pattern, a missing fact that belongs in the profile, or
+whatever the reason is. Do not change a contract just to have something to cite for an exchange;
+leaving one alone is often right."""
     parts = [
         f"<brief_read_only>\n{brief.strip() or '(none)'}\n</brief_read_only>",
         f"<answer_contract>\n{answer_contract}\n</answer_contract>",

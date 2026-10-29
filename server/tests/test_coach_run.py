@@ -222,6 +222,7 @@ class ScriptedModel:
                 changelog=[
                     {"change": "lead with the answer", "why": "generic", "addresses": [1, 2]}
                 ],
+                left_alone=[{"exchange": 3, "why": "already strong"}],
                 profile_suggestions=[{"suggestion": "add ledger numbers", "why": "specifics"}],
             )
         if schema is PairJudgment:
@@ -472,6 +473,25 @@ def test_each_round_is_started_by_the_user_and_the_run_waits_after_it():
         assert current_set(control, prompt_set).answer_contract == BASE["answer_contract"]
 
 
+def test_left_alone_keeps_one_reason_per_picked_question_no_change_addresses():
+    from coach.runner import _left_alone
+
+    reply = Rewrite(
+        answer_contract="a",
+        quick_contract="q",
+        changelog=[{"change": "lead with it", "why": "buried", "addresses": [1]}],
+        left_alone=[
+            {"exchange": 1, "why": "addressed after all"},  # a change claims it
+            {"exchange": 2, "why": "held out"},  # not picked
+            {"exchange": 4, "why": "  "},  # no reason
+            {"exchange": 3, "why": " already strong "},
+            {"exchange": 3, "why": "said twice"},
+        ],
+        profile_suggestions=[],
+    )
+    assert _left_alone(reply, [0, 2, 3]) == [{"exchange": 3, "why": "already strong"}]
+
+
 def test_a_round_learns_only_from_the_questions_picked_and_is_checked_on_the_rest():
     model = ScriptedModel()
     client, control, prompt_set, _ = make(model=model)
@@ -482,6 +502,8 @@ def test_a_round_learns_only_from_the_questions_picked_and_is_checked_on_the_res
         # Every question picked: nothing held out, so no held-out check.
         assert run["state"]["rounds"][0]["gates"]["answer"]["metrics"]["holdout_gain"] is None
         assert all(f"Exchange {n} (" in model.rewrite_prompts[0] for n in (1, 2, 3))
+        # Changes address exchanges 1 and 2; the third is left alone, with the reason.
+        assert run["state"]["rounds"][0]["left_alone"] == [{"exchange": 3, "why": "already strong"}]
 
         command(client, headers, run_id, type="new_round", selected=[0, 2])
         run = wait_for(
@@ -1272,6 +1294,7 @@ class CappedRewrite(ScriptedModel):
                 answer_contract=self.answer_contract,
                 quick_contract=self.quick_contract,
                 changelog=[],
+                left_alone=[],
                 profile_suggestions=[],
             )
         return await super().json(schema, system=system, user=user, label=label, on_text=on_text)

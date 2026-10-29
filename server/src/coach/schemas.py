@@ -142,6 +142,11 @@ class Change(BaseModel):
     addresses: list[int] = Field(description="Exchange numbers this change is meant to fix")
 
 
+class LeftAlone(BaseModel):
+    exchange: int = Field(description="A picked exchange number that no change addresses")
+    why: str = Field(description="One line: why no change was aimed at it")
+
+
 class ProfileSuggestion(BaseModel):
     suggestion: str
     why: str
@@ -151,6 +156,7 @@ class Rewrite(BaseModel):
     answer_contract: str
     quick_contract: str
     changelog: list[Change]
+    left_alone: list[LeftAlone]
     profile_suggestions: list[ProfileSuggestion]
 
 

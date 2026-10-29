@@ -467,6 +467,9 @@ export interface CoachRound {
   answer_contract: string
   quick_contract: string
   changelog: { change: string; why: string; addresses: number[] }[]
+  /** The picked questions no change addresses (one-based, as `addresses`), with why. Absent
+   * from runs before the rewriter was asked. */
+  left_alone?: { exchange: number; why: string }[]
   profile_suggestions: { suggestion: string; why: string }[]
   lint?: string[]
   status: 'verifying' | 'verified' | 'failed' | 'lint_failed'
