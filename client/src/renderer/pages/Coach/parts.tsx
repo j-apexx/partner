@@ -3,7 +3,9 @@
 import type { ReactNode } from 'react'
 
 import { STEPS, stepOf } from '@shared/coach'
-import type { CoachStatus } from '@shared/types'
+import type { CoachOverview, CoachStatus } from '@shared/types'
+
+import { Card } from '../../ui'
 
 /**
  * The questions the next round learns from, picked from either tab: the Prompt changes tab's
@@ -182,5 +184,70 @@ export function BackButton({ label, onClick }: { label: string; onClick: () => v
         <path d="M10 3L5 8l5 5" />
       </svg>
     </button>
+  )
+}
+
+/** One score with its label, in the row above an overview. */
+export function Stat({ label, value, hint }: { label: string; value: ReactNode; hint?: string }) {
+  return (
+    <div className="rounded-lg bg-white/[0.03] px-3 py-2 ring-1 ring-inset ring-white/[0.05]">
+      <p className="text-[10.5px] uppercase tracking-wide text-zinc-500">{label}</p>
+      <div className="mt-1 flex items-baseline gap-2">
+        {value ?? <span className="text-zinc-600">–</span>}
+        {hint ? <span className="text-[11px] text-zinc-500">{hint}</span> : null}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The read of a whole interview: the summary, who and what it was, the topics, and what went
+ * well and badly. The coach's Overview tab shows it under its scores, and a past session's
+ * Overview tab under the interview's overall score.
+ */
+export function OverviewBody({ overview }: { overview: CoachOverview }) {
+  return (
+    <>
+      <Card className="space-y-2 px-4 py-3 text-[13px] leading-relaxed text-zinc-300">
+        <p className="text-zinc-100">{overview.summary}</p>
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12.5px]">
+          <dt className="text-zinc-500">Role</dt>
+          <dd>{overview.role}</dd>
+          <dt className="text-zinc-500">Interview</dt>
+          <dd>{overview.interview_type}</dd>
+          <dt className="text-zinc-500">Interviewer</dt>
+          <dd>{overview.interviewer_style}</dd>
+          <dt className="text-zinc-500">How it went</dt>
+          <dd>{overview.outcome_signals}</dd>
+        </dl>
+        {overview.topics.length ? (
+          <div className="flex flex-wrap gap-1 pt-1">
+            {overview.topics.map((topic) => (
+              <span key={topic} className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-zinc-300">
+                {topic}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </Card>
+      <div className="grid gap-3 md:grid-cols-2">
+        <Card className="px-4 py-3">
+          <Label>Went well</Label>
+          <ul className="list-inside list-disc space-y-1 text-[12.5px] text-zinc-300 marker:text-emerald-400">
+            {overview.went_well.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </Card>
+        <Card className="px-4 py-3">
+          <Label>Went badly</Label>
+          <ul className="list-inside list-disc space-y-1 text-[12.5px] text-zinc-300 marker:text-amber-400">
+            {overview.went_badly.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </Card>
+      </div>
+    </>
   )
 }

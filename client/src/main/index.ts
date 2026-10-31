@@ -29,6 +29,7 @@ import type {
   PromptSetVersion,
   RoomInfo,
   SessionDetail,
+  SessionOverview,
   SessionConfig,
   SessionsPage,
   SignUpResult,
@@ -293,6 +294,16 @@ function register(): void {
     if (after != null) query.set('after_turn_no', String(after))
     return api<TranscriptPage>(`/v1/sessions/${encodeURIComponent(id)}/transcript?${query.toString()}`)
   })
+
+  handle('ms:sessions:overview', (id: string) =>
+    api<SessionOverview>(`/v1/sessions/${encodeURIComponent(id)}/overview`),
+  )
+
+  handle('ms:sessions:startOverview', (id: string, again?: boolean) =>
+    api<SessionOverview>(`/v1/sessions/${encodeURIComponent(id)}/overview${again ? '?again=true' : ''}`, {
+      method: 'POST',
+    }),
+  )
 
   // ---------------------------------------------------------------- profiles
 

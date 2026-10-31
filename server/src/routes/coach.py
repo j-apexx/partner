@@ -28,15 +28,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from auth import CoachDep, ControlDep, error
 from coach.registry import CoachRegistry, CoachUnavailable
 from coach.runner import day_ago
-from coach.transcript import TranscriptError, from_turns, parse
+from coach.transcript import TranscriptError, parse, session_transcript
 from routes.stream import BadToken, account_for
 from store.control import COACH_ACTIVE_STATUSES, CoachRunRow, CoachRunSummary
 from store.models import PROFILE_CONTENT_MAX, PROFILE_TITLE_MAX
 
 logger = logging.getLogger(__name__)
-
-#: Turns read per page when a run starts from a recorded session.
-TURN_PAGE = 2000
 
 router = APIRouter(prefix="/v1/coach", tags=["coach"])
 
@@ -176,7 +173,7 @@ async def create_run(
         if meeting.live:
             raise error(409, "session_live", "that session is still going; coach it once it ends")
         if raw is None:
-            raw = await _session_transcript(control, meeting.id, account.id)
+            raw = await session_transcript(control, meeting.id, account.id)
             if not raw:
                 raise error(422, "empty_session", "that session has no transcript to coach")
     if raw is None:
@@ -217,20 +214,6 @@ async def create_run(
         await control.update_coach_run(row.id, status="failed", error=str(exc), finished=True)
         raise error(503, "coach_unavailable", str(exc)) from exc
     return run_json(row, active=True)
-
-
-async def _session_transcript(control, meeting_id: uuid.UUID, owner_id: uuid.UUID) -> str:
-    """The session's stored finals, every page of them, as a They/You transcript."""
-    turns: list[tuple[int, str]] = []
-    after: int | None = None
-    while True:
-        page = await control.list_turns(
-            meeting_id, limit=TURN_PAGE, after_turn_no=after, owner_id=owner_id
-        )
-        turns.extend((turn.source, turn.text) for turn in page)
-        if len(page) < TURN_PAGE:
-            return from_turns(turns)
-        after = page[-1].turn_no
 
 
 @router.get("/runs")

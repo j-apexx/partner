@@ -25,6 +25,7 @@ from typing import Any
 
 from sqlalchemy import ARRAY, Text, cast, delete, func, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -39,6 +40,7 @@ from store.control import (
     Credentials,
     LastAdmin,
     MeetingDetail,
+    MeetingOverviewRow,
     MeetingRow,
     ProfileRow,
     PromptSetRow,
@@ -57,6 +59,7 @@ from store.models import (
     Connection,
     LlmConfig,
     Meeting,
+    MeetingOverview,
     Profile,
     PromptSet,
     PromptSetVersion,
@@ -901,6 +904,43 @@ class PostgresControlStore:
         async with self._session() as session, session.begin():
             result = await session.execute(statement)
             return bool(result.rowcount)
+
+    async def get_meeting_overview(self, meeting_id: uuid.UUID) -> MeetingOverviewRow | None:
+        async with self._session() as session:
+            row = await session.get(MeetingOverview, meeting_id)
+        if row is None:
+            return None
+        return MeetingOverviewRow(
+            meeting_id=row.meeting_id,
+            status=row.status,
+            overview=row.overview,
+            error=row.error,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+
+    async def put_meeting_overview(
+        self,
+        meeting_id: uuid.UUID,
+        *,
+        status: str,
+        overview: dict | None = None,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        now = now or datetime.now(UTC)
+        values = {"status": status, "overview": overview, "error": error, "updated_at": now}
+        statement = (
+            insert(MeetingOverview)
+            .values(meeting_id=meeting_id, created_at=now, **values)
+            .on_conflict_do_update(index_elements=["meeting_id"], set_=values)
+        )
+        try:
+            async with self._session() as session, session.begin():
+                await session.execute(statement)
+        except IntegrityError:
+            # The meeting was deleted while its overview was being written.
+            logger.info("meeting %s is gone; its overview was not stored", meeting_id)
 
 
 #: `'{}'::jsonb`, for the clear-everything path.

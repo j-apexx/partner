@@ -1473,6 +1473,40 @@ async def test_a_transcript_and_a_delete_are_scoped_to_the_owner_in_sql():
         await engine.dispose()
 
 
+async def test_a_meeting_overview_is_written_over_and_goes_with_the_meeting():
+    config = settings()
+    engine, control = await _control(config)
+    persistence = StorePersistence(config)
+    await persistence.start()
+    try:
+        owner = await _a_user(control)
+        sid = session_id()
+        recorder = await persistence.open_session(
+            session_id=sid, sources=[0, 1], client="desktop", language="en", user_id=owner.id
+        )
+        await recorder.close("bye")
+        meeting_id = meeting_id_for(sid)
+
+        assert await control.get_meeting_overview(meeting_id) is None
+        await control.put_meeting_overview(meeting_id, status="running")
+        first = await control.get_meeting_overview(meeting_id)
+        assert first is not None and (first.status, first.overview) == ("running", None)
+        await control.put_meeting_overview(meeting_id, status="done", overview={"overall": 7})
+        done = await control.get_meeting_overview(meeting_id)
+        assert done is not None
+        assert (done.status, done.overview, done.error) == ("done", {"overall": 7}, None)
+        assert done.created_at == first.created_at
+
+        assert await control.delete_meeting(meeting_id) is True
+        assert await control.get_meeting_overview(meeting_id) is None
+        # Written after the meeting is gone: dropped, not an error.
+        await control.put_meeting_overview(meeting_id, status="failed", error="late")
+        assert await control.get_meeting_overview(meeting_id) is None
+    finally:
+        await persistence.shutdown()
+        await engine.dispose()
+
+
 async def test_hiding_a_meeting_keeps_it_for_an_admin_and_removes_it_for_the_owner():
     config = settings()
     engine, control = await _control(config)

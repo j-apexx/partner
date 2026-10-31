@@ -412,6 +412,19 @@ class MeetingDetail:
 
 
 @dataclass(frozen=True, slots=True)
+class MeetingOverviewRow:
+    """The coach's overview of one meeting. See ``store.models.MeetingOverview``."""
+
+    meeting_id: uuid.UUID
+    #: ``running``, ``done`` or ``failed``.
+    status: str
+    overview: dict | None
+    error: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class TurnRow:
     """One final utterance of a stored transcript, in meeting-wide arrival order."""
 
@@ -782,6 +795,22 @@ class ControlStore(Protocol):
         an admin to read.
         """
 
+    async def get_meeting_overview(self, meeting_id: uuid.UUID) -> MeetingOverviewRow | None:
+        """The meeting's overview, or ``None`` when none was ever asked for. Unscoped: the
+        route has already read the meeting and checked whose it is."""
+
+    async def put_meeting_overview(
+        self,
+        meeting_id: uuid.UUID,
+        *,
+        status: str,
+        overview: dict | None = None,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Write the meeting's overview whole, creating it the first time. A meeting deleted
+        meanwhile is not an error: there is nothing left to write it to."""
+
 
 class NullControlStore:
     """What the server installs when there is no usable control plane.
@@ -870,6 +899,14 @@ class NullControlStore:
         self._fail()
 
     async def hide_meeting(self, meeting_id, *, owner_id, now=None):
+        self._fail()
+
+    async def get_meeting_overview(self, meeting_id):
+        self._fail()
+
+    async def put_meeting_overview(
+        self, meeting_id, *, status, overview=None, error=None, now=None
+    ):
         self._fail()
 
     async def list_profiles(self, owner_id):

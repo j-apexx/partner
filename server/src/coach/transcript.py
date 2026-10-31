@@ -139,6 +139,27 @@ def from_turns(turns: Iterable[tuple[int, str]]) -> str:
     return "\n".join(lines)
 
 
+#: Turns read per page when a recorded session's transcript is read whole.
+SESSION_TURN_PAGE = 2000
+
+
+async def session_transcript(control, meeting_id, owner_id) -> str:
+    """A recorded session's stored finals, every page of them, as a They/You transcript.
+
+    ``owner_id`` scopes the read as ``list_turns`` does: ``None`` reads anybody's (an admin).
+    """
+    turns: list[tuple[int, str]] = []
+    after: int | None = None
+    while True:
+        page = await control.list_turns(
+            meeting_id, limit=SESSION_TURN_PAGE, after_turn_no=after, owner_id=owner_id
+        )
+        turns.extend((turn.source, turn.text) for turn in page)
+        if len(page) < SESSION_TURN_PAGE:
+            return from_turns(turns)
+        after = page[-1].turn_no
+
+
 def candidate_exchanges(transcript: Transcript) -> list[dict]:
     """The obvious grouping, before the model refines it: every interviewer turn that the
     candidate answered is a question, the answer is the candidate's next turn, and the reaction

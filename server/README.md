@@ -44,6 +44,11 @@ The rest need a login and exist only where `MS_DATABASE_URL` is set — see **Ad
   `DELETE /v1/sessions/{id}` — your own meetings; an admin's are everybody's. A user's delete
   only hides the meeting from them (`meetings.hidden_at`) so an admin can still read it; an
   admin's delete removes it
+- `GET|POST /v1/sessions/{id}/overview` — the Interview Coach's overview of an ended session
+  (overall score, summary, what went well and badly), on every plan. `POST` starts writing it in
+  the background unless it is written or being written (`?again=true` writes a new one); `GET`
+  says `none`, `running`, `done`, `failed` or `interrupted`. Stored in `meeting_overviews`; the
+  desktop client asks for it when a session ends
 - `GET|POST /v1/profiles`, `PATCH|DELETE /v1/profiles/{id}` — your saved role prompts, private
   to you (admins included). A stream hello may name one as `profile_id`; the meeting keeps a copy
   of it, which `GET /v1/sessions/{id}` returns as `profile`
@@ -152,6 +157,7 @@ All paths below are under `src/`.
 | `routes/stream.py` | the WebSocket endpoint: receive loop, single writer task             |
 | `bench.py`      | latency sweep used to pick the defaults above                           |
 | `coach/transcript.py` | the coach's transcript: `They:`/`You:` turns, exchanges, prefixes, quotes back to offsets |
+| `coach/overviews.py` | a session's overview, written in the background when it ends            |
 | `coach/llm.py`  | the coach's own model calls: JSON-schema output, streaming, key rotation, rate-limit waits |
 | `coach/prompts.py`, `coach/schemas.py` | what the coach is told, and the shape of every answer it must give |
 | `coach/replay.py` | a question replayed through a headless `Session`, the way a live ask runs |

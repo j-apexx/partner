@@ -194,17 +194,24 @@ export function Dashboard({
   // Bumped when the session that just ended has been finished by the server, so an open
   // `SessionView` reads it again.
   const [revision, setRevision] = useState(0)
+  // The session that just ended, which opens on its Overview tab.
+  const [endedId, setEndedId] = useState<string | null>(null)
 
   // Back from a session: the server is still finishing it for a few seconds -- transcribing the
   // last words, saving the transcript, recording the end -- and the list read above caught it
   // halfway. So read the first page again until that session shows as ended, then once more
   // for anything open. Merged in, so pages loaded with "Load more" are kept.
+  //
+  // The session opens on its Overview tab as soon as it is in the list, and once it has ended
+  // the server is asked to write the overview, which the tab then waits for.
   useEffect(() => {
     let stopped = false
     void (async () => {
       const sessionId = await window.ms.session.justEnded().catch(() => null)
       if (!sessionId) return
       const started = Date.now()
+      let opened = false
+      let ended: SessionRow | null = null
       for (const wait of SETTLE_POLL_MS) {
         await new Promise((resolve) => setTimeout(resolve, wait))
         if (stopped) return
@@ -216,9 +223,19 @@ export function Dashboard({
           return [...page.sessions, ...(previous ?? []).filter((row) => !fresh.has(row.id))]
         })
         const row = page.sessions.find((candidate) => candidate.client_session_id === sessionId)
-        if (row && !row.live) break
+        if (row && !opened) {
+          opened = true
+          setEndedId(row.id)
+          setOpenSession(row.id)
+        }
+        if (row && !row.live) {
+          ended = row
+          break
+        }
         if (Date.now() - started > SETTLE_POLL_LIMIT_MS) break
       }
+      // A refusal (nothing was said, no model on the server) is shown by the tab itself.
+      if (ended && ended.turn_count > 0) await window.ms.sessions.startOverview(ended.id).catch(() => null)
       if (!stopped) setRevision((value) => value + 1)
     })()
     return () => {
@@ -393,6 +410,7 @@ export function Dashboard({
                 key={openSession}
                 id={openSession}
                 revision={revision}
+                initialTab={openSession === endedId ? 'overview' : undefined}
                 onBack={() => setOpenSession(null)}
                 onDelete={(id) => void removeSession(id)}
                 coach={

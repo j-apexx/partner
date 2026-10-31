@@ -35,6 +35,7 @@ import type {
   PromptSetVersion,
   SessionConfig,
   SessionDetail,
+  SessionOverview,
   SessionsPage,
   SignUpResult,
   StartSessionOptions,
@@ -132,6 +133,14 @@ const bridge = {
     get: (id: string) => invoke<SessionDetail>('ms:sessions:get', id),
     transcript: (id: string, after?: number | null) =>
       invoke<TranscriptPage>('ms:sessions:transcript', id, after ?? null),
+    /** The session's overview, as far as it has got. */
+    overview: (id: string) => invoke<SessionOverview>('ms:sessions:overview', id),
+    /**
+     * Have the server write the overview of an ended session, unless it has one or is writing
+     * it; `again` writes a new one over a finished one.
+     */
+    startOverview: (id: string, again = false) =>
+      invoke<SessionOverview>('ms:sessions:startOverview', id, again),
   },
 
   /** Your saved role prompts; a session starts with one of them. */

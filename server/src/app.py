@@ -20,6 +20,7 @@ from answers import (
 from auth import LoginThrottle
 from backup import backup_loop
 from captions import build_engine
+from coach.overviews import OverviewJobs
 from coach.registry import CoachRegistry
 from config import ANSWER_PROVIDERS, LlmSettings, Settings
 from keypool import KeyPool
@@ -130,6 +131,8 @@ def create_app(
             # through the answer engines, both of which go below.
             with contextlib.suppress(Exception):
                 await app.state.coach.shutdown()
+            with contextlib.suppress(Exception):
+                await app.state.overviews.shutdown()
             # Before the stores go: it reads through the control plane.
             reload_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -183,6 +186,8 @@ def create_app(
     #: The shared sessions guests can join (`rooms.py`). In memory, like the sessions they mirror.
     app.state.rooms = RoomRegistry()
     app.state.coach = CoachRegistry(app)
+    #: Session overviews being written (`coach/overviews.py`).
+    app.state.overviews = OverviewJobs(app)
     app.include_router(health_router)
     app.include_router(stream_router)
     app.include_router(join_router)

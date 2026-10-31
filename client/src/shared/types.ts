@@ -406,6 +406,19 @@ export interface CoachOverview {
   overall: number
 }
 
+/**
+ * A past session's overview: the coach's read of the whole interview, written by the server
+ * once the session has ended. `interrupted` is one a server restart cut off; ask again.
+ */
+export type SessionOverviewStatus = 'none' | 'running' | 'done' | 'failed' | 'interrupted'
+
+export interface SessionOverview {
+  status: SessionOverviewStatus
+  overview: CoachOverview | null
+  error: string | null
+  updated_at: string | null
+}
+
 export interface CoachGate {
   passed: boolean
   /** The prompt's replays never got to it (its pre-answers failed), so this is no verdict. */

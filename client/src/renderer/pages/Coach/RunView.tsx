@@ -18,7 +18,7 @@ import { useCoachRun } from '../../coach/useCoachRun'
 import { ChangesTab } from './ChangesTab'
 import { ConfirmQuestions, QuestionsTab } from './QuestionsTab'
 import { TranscriptPanel } from './TranscriptPanel'
-import { BackButton, Label, Score, StatusBadge, Stepper, Tabs, signed, type QuestionPick } from './parts'
+import { BackButton, OverviewBody, Score, Stat, StatusBadge, Stepper, Tabs, signed, type QuestionPick } from './parts'
 
 type Tab = 'overview' | 'questions' | 'changes' | 'activity'
 
@@ -392,63 +392,12 @@ function OverviewTab({ view, running }: { view: CoachView; running: boolean }) {
           hint={summary?.mean_gain !== undefined && summary?.passed ? `rewrite ${signed(summary.mean_gain, 1)}` : undefined}
         />
       </div>
-      <Card className="space-y-2 px-4 py-3 text-[13px] leading-relaxed text-zinc-300">
-        <p className="text-zinc-100">{overview.summary}</p>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12.5px]">
-          <dt className="text-zinc-500">Role</dt>
-          <dd>{overview.role}</dd>
-          <dt className="text-zinc-500">Interview</dt>
-          <dd>{overview.interview_type}</dd>
-          <dt className="text-zinc-500">Interviewer</dt>
-          <dd>{overview.interviewer_style}</dd>
-          <dt className="text-zinc-500">How it went</dt>
-          <dd>{overview.outcome_signals}</dd>
-        </dl>
-        {overview.topics.length ? (
-          <div className="flex flex-wrap gap-1 pt-1">
-            {overview.topics.map((topic) => (
-              <span key={topic} className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-zinc-300">
-                {topic}
-              </span>
-            ))}
-          </div>
-        ) : null}
-      </Card>
-      <div className="grid gap-3 md:grid-cols-2">
-        <Card className="px-4 py-3">
-          <Label>Went well</Label>
-          <ul className="list-inside list-disc space-y-1 text-[12.5px] text-zinc-300 marker:text-emerald-400">
-            {overview.went_well.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </Card>
-        <Card className="px-4 py-3">
-          <Label>Went badly</Label>
-          <ul className="list-inside list-disc space-y-1 text-[12.5px] text-zinc-300 marker:text-amber-400">
-            {overview.went_badly.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </Card>
-      </div>
+      <OverviewBody overview={overview} />
       {run.usage.calls ? (
         <p className="text-[11px] text-zinc-600">
           {run.usage.calls} coach model calls · {Math.round((run.usage.sent_chars ?? 0) / 1000)}k characters sent
         </p>
       ) : null}
-    </div>
-  )
-}
-
-function Stat({ label, value, hint }: { label: string; value: ReactNode; hint?: string }) {
-  return (
-    <div className="rounded-lg bg-white/[0.03] px-3 py-2 ring-1 ring-inset ring-white/[0.05]">
-      <p className="text-[10.5px] uppercase tracking-wide text-zinc-500">{label}</p>
-      <div className="mt-1 flex items-baseline gap-2">
-        {value ?? <span className="text-zinc-600">–</span>}
-        {hint ? <span className="text-[11px] text-zinc-500">{hint}</span> : null}
-      </div>
     </div>
   )
 }

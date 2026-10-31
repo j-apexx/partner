@@ -54,8 +54,10 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, Response
 
 from auth import Account, AccountDep, ControlDep, error
+from coach.overviews import OverviewUnavailable
+from coach.transcript import TranscriptError, parse, session_transcript
 from meeting_protocol import SOURCE_LABELS
-from store.control import AskRow, ConnectionRow, MeetingRow, StageRow, TurnRow
+from store.control import AskRow, ConnectionRow, MeetingOverviewRow, MeetingRow, StageRow, TurnRow
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +199,89 @@ async def delete_session(
     await request.app.state.persistence.purge_meeting(meeting_id)
     logger.info("deleted session %s by %s", meeting_id, account.email)
     return Response(status_code=204)
+
+
+# ------------------------------------------------------------------ the overview
+#
+# The coach's read of the whole interview, written once the session has ended -- see
+# `coach/overviews.py`. Every plan gets it: it is one model call per session.
+
+
+async def _readable_meeting(control, meeting_id: uuid.UUID, account: Account) -> MeetingRow:
+    """The meeting, if this account may read it; the same 404 as `get_session` otherwise."""
+    detail = await control.get_meeting(meeting_id)
+    scope = _scope(account)
+    if detail is None or (
+        scope is not None
+        and (detail.meeting.user_id != scope or detail.meeting.hidden_at is not None)
+    ):
+        raise error(404, "unknown_session", "no session with that id")
+    return detail.meeting
+
+
+def overview_json(row: MeetingOverviewRow | None, *, active: bool) -> dict:
+    if row is None:
+        return {"status": "none", "overview": None, "error": None, "updated_at": None}
+    status = row.status
+    # Left `running` by a process that stopped: nothing is writing it any more.
+    if status == "running" and not active:
+        status = "interrupted"
+    return {
+        "status": status,
+        "overview": row.overview,
+        "error": row.error,
+        "updated_at": row.updated_at,
+    }
+
+
+@router.get("/{meeting_id}/overview")
+async def get_overview(
+    meeting_id: uuid.UUID, request: Request, control: ControlDep, account: AccountDep
+) -> dict:
+    """The session's overview: ``status`` is ``none`` (never asked for), ``running``, ``done``,
+    ``failed`` or ``interrupted``."""
+    await _readable_meeting(control, meeting_id, account)
+    row = await control.get_meeting_overview(meeting_id)
+    return overview_json(row, active=request.app.state.overviews.is_active(meeting_id))
+
+
+@router.post("/{meeting_id}/overview", status_code=202)
+async def start_overview(
+    meeting_id: uuid.UUID,
+    request: Request,
+    control: ControlDep,
+    account: AccountDep,
+    #: Write it again even though there is one.
+    again: bool = False,
+) -> dict:
+    """Write the session's overview in the background, unless it is written or being written.
+
+    The client calls this when a session ends; asking twice is harmless. ``again=true`` writes
+    a new one over a finished one.
+    """
+    jobs = request.app.state.overviews
+    meeting = await _readable_meeting(control, meeting_id, account)
+    existing = await control.get_meeting_overview(meeting_id)
+    if jobs.is_active(meeting_id) or (
+        existing is not None and existing.status == "done" and not again
+    ):
+        return overview_json(existing, active=jobs.is_active(meeting_id))
+    if meeting.live:
+        raise error(409, "session_live", "that session is still going; it can be read once it ends")
+    raw = await session_transcript(control, meeting_id, _scope(account))
+    if not raw:
+        raise error(422, "empty_session", "nothing was said in that session")
+    try:
+        transcript = parse(raw)
+    except TranscriptError as exc:
+        raise error(422, "bad_transcript", str(exc)) from exc
+    await control.put_meeting_overview(meeting_id, status="running")
+    try:
+        jobs.start(meeting_id, transcript, meeting.profile_content or "")
+    except OverviewUnavailable as exc:
+        await control.put_meeting_overview(meeting_id, status="failed", error=str(exc))
+        raise error(503, "overview_unavailable", str(exc)) from exc
+    return overview_json(await control.get_meeting_overview(meeting_id), active=True)
 
 
 # ------------------------------------------------------------------ the cursor

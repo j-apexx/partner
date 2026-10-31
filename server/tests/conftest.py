@@ -24,6 +24,7 @@ from store.control import (
     Credentials,
     LastAdmin,
     MeetingDetail,
+    MeetingOverviewRow,
     MeetingRow,
     ProfileRow,
     PromptSetRow,
@@ -651,6 +652,8 @@ class FakeControlStore:
             detail.meeting.id: detail for detail in (meetings or ())
         }
         self.turns: dict[uuid.UUID, list[TurnRow]] = {}
+        #: Each meeting's overview, CASCADE-deleted with it.
+        self.overviews: dict[uuid.UUID, MeetingOverviewRow] = {}
         #: Profiles, each with the account that owns it.
         self.profiles: dict[uuid.UUID, tuple[uuid.UUID, ProfileRow]] = {}
         #: Prompt sets, each with the account that owns it.
@@ -859,6 +862,7 @@ class FakeControlStore:
         if owner_id is not None and not self._owns(meeting_id, owner_id):
             return False
         self.turns.pop(meeting_id, None)
+        self.overviews.pop(meeting_id, None)
         return self.meetings.pop(meeting_id, None) is not None
 
     async def hide_meeting(self, meeting_id, *, owner_id, now=None):
@@ -869,6 +873,25 @@ class FakeControlStore:
             detail, meeting=replace(detail.meeting, hidden_at=now or datetime.now(UTC))
         )
         return True
+
+    async def get_meeting_overview(self, meeting_id):
+        return self.overviews.get(meeting_id)
+
+    async def put_meeting_overview(
+        self, meeting_id, *, status, overview=None, error=None, now=None
+    ):
+        if meeting_id not in self.meetings:
+            return
+        now = now or datetime.now(UTC)
+        previous = self.overviews.get(meeting_id)
+        self.overviews[meeting_id] = MeetingOverviewRow(
+            meeting_id=meeting_id,
+            status=status,
+            overview=overview,
+            error=error,
+            created_at=previous.created_at if previous else now,
+            updated_at=now,
+        )
 
     def _owns(self, meeting_id, owner_id) -> bool:
         """Owned by this account and not hidden by it -- what every owner-scoped call means."""

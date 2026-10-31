@@ -517,6 +517,38 @@ class Meeting(Base):
     )
 
 
+#: A meeting overview's status: being written, written, or the model could not write it.
+OVERVIEW_STATUSES = ("running", "done", "failed")
+
+
+class MeetingOverview(Base):
+    """A read of one whole meeting, written when it ends: the coach's overview call, on the
+    meeting's transcript and profile (see ``overviews.py``).
+
+    One per meeting, and a table of its own rather than columns on ``meetings``: it is written
+    once, after the meeting, by a model call that can fail, and the meeting row is the one the
+    audio path keeps updating. CASCADE: it is about the meeting and goes with it.
+    """
+
+    __tablename__ = "meeting_overviews"
+
+    meeting_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("meetings.id", ondelete="CASCADE"), primary_key=True
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    #: The coach's ``Overview`` reply, once there is one.
+    overview: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(_TS, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN (" + ", ".join(f"'{s}'" for s in OVERVIEW_STATUSES) + ")", name="status"
+        ),
+    )
+
+
 class Connection(Base):
     """One WebSocket -- what the protocol calls a session.
 
