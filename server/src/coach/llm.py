@@ -17,6 +17,7 @@ is asked for again once, with the validation error, before the call fails.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -28,6 +29,7 @@ from typing import Any, Protocol, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from answers import AnswerError, OpenAICompatibleAnswerEngine
+from coach.pacer import Pacer
 from keypool import KeyPool
 from runtime import LlmRuntime
 
@@ -225,6 +227,9 @@ class CoachLlm:
     #: does not pay for the same 400.
     _format_modes: dict[str, str] = field(default_factory=dict)
     _on_fallback: bool = False
+    #: A coach run's: each request waits its turn (see `coach/pacer.py`). None, as for a
+    #: session's overview, sends as soon as asked.
+    pacer: Pacer | None = None
 
     @property
     def description(self) -> str:
@@ -270,7 +275,11 @@ class CoachLlm:
             self.usage.by_model[model] = self.usage.by_model.get(model, 0) + 1
             self.usage.sent_chars += len(system) + len(user)
             try:
-                async with asyncio.timeout(self.timeout_s):
+                # The timeout inside the turn: waiting for one is not the provider being slow.
+                async with (
+                    self.pacer.turn() if self.pacer is not None else contextlib.nullcontext(),
+                    asyncio.timeout(self.timeout_s),
+                ):
                     async for piece in engine.complete(
                         system=system, user=user, response_format=response_format, outcome={}
                     ):

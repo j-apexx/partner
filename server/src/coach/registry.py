@@ -6,6 +6,7 @@ One per app, on ``app.state.coach``. It owns:
   them all (they become ``interrupted``, and resume from their stored state later);
 - the server-wide slots: runs share the event loop with live interviews, so only
   ``coach_max_concurrent`` of them do model work at once, and the rest wait their turn;
+- the pacer, through which those runs send their model requests one at a time;
 - the live subscribers, each a bounded queue, fed every event a run emits.
 
 The store and the answer configuration are read through the app at the moment of use rather
@@ -22,7 +23,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from coach.llm import CoachModel, build_coach_model
+from coach.llm import CoachLlm, CoachModel, build_coach_model
+from coach.pacer import Pacer
 from coach.runner import Runner
 from runtime import LlmRuntime
 from store.control import CoachRunRow
@@ -47,6 +49,8 @@ class CoachRegistry:
         self._slot_size = 0
         #: Swapped by tests for a scripted model.
         self.model_factory: Callable[[LlmRuntime], CoachModel | None] = build_coach_model
+        #: Every run's model requests, one at a time (see `coach/pacer.py`).
+        self.pacer = Pacer(lambda: self.llm.current().settings.coach_call_gap_s)
 
     # ------------------------------------------------------------------ what it reads
 
@@ -84,6 +88,8 @@ class CoachRegistry:
                 "the Interview Coach has no model: an administrator needs to add a key for "
                 "its provider"
             )
+        if isinstance(model, CoachLlm):
+            model.pacer = self.pacer
         runner = Runner(self, row, model)
         self._runners[row.id] = runner
         runner.task = asyncio.create_task(runner.main(), name=f"coach-{row.id}")

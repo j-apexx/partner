@@ -201,13 +201,8 @@ class Runner:
         self._save_lock = asyncio.Lock()
         self._resume = asyncio.Event()
         self._resume.set()
-        #: Replays in flight at once, across every phase of the run (see
-        #: `coach_replay_concurrency`). Grading and judging keep `coach_concurrency`.
         #: Why replays went on without pre-answers, said once each (see `_quick_notice`).
         self._quick_notices: set[str] = set()
-        self._replay_slots = asyncio.Semaphore(
-            registry.llm.current().settings.coach_replay_concurrency
-        )
         self._cancel_requested = False
         #: The checkpoint being waited at: its name, the command types that answer it, and the
         #: future the answer goes into.
@@ -456,7 +451,7 @@ class Runner:
             await self._save()
             await self.emit("session_grade", {"idx": exchange["idx"], "grade": exchange["session"]})
 
-        await self._each(todo, one, limit=1)
+        await self._each(todo, one)
 
     async def _family_notice(self) -> None:
         """Say when the coach is judging its own model family's answers. A model prefers its
@@ -1522,35 +1517,21 @@ class Runner:
             raise RunStopped
         await self._resume.wait()
 
-    async def _each(
-        self, items: list, fn: Callable[[Any], Awaitable[None]], *, limit: int | None = None
-    ) -> None:
-        """Run ``fn`` over ``items``, a few at a time (``limit``; `coach_concurrency` when
-        not given), in order when one at a time.
+    async def _each(self, items: list, fn: Callable[[Any], Awaitable[None]]) -> None:
+        """Run ``fn`` over ``items``, one at a time and in order: the coach sends one model
+        request at a time (see `coach/pacer.py`).
 
-        A failed item is left undone and, once the items already started have finished, the
-        run stops so a resume can finish it. It is not skipped: a phase that moved on would
-        grade, rewrite or gate on whatever happened to get through -- which, on a day the
-        provider's quota runs out, is a fraction of the interview.
+        A failed item is left undone and, once the rest have been tried, the run stops so a
+        resume can finish it. It is not skipped: a phase that moved on would grade, rewrite or
+        gate on whatever happened to get through -- which, on a day the provider's quota runs
+        out, is a fraction of the interview.
         """
-        if not items:
-            return
-        slots = asyncio.Semaphore(limit or self.registry.llm.current().settings.coach_concurrency)
         failures: list[CoachModelError] = []
-
-        async def guarded(item: Any) -> None:
-            async with slots:
-                try:
-                    await fn(item)
-                except CoachModelError as exc:
-                    failures.append(exc)
-
-        try:
-            async with asyncio.TaskGroup() as group:
-                for item in items:
-                    group.create_task(guarded(item))
-        except BaseExceptionGroup as group:
-            raise group.exceptions[0] from None
+        for item in items:
+            try:
+                await fn(item)
+            except CoachModelError as exc:
+                failures.append(exc)
         if failures:
             done = len(items) - len(failures)
             raise RunError(
@@ -1620,9 +1601,12 @@ class Runner:
         while True:
             run = self.registry.llm.current()
             quick = coach_quick_engine(run, run.settings.coach_quick_share)
+            pacer = self.registry.pacer
             try:
-                async with self._replay_slots:
-                    # Said once the replay has its slot, not while it waits for one: the live
+                # One turn for both stages, which go one after the other with the pacer's gap
+                # between them rather than together as in a live interview.
+                async with pacer.turn():
+                    # Said once the replay has its turn, not while it waits for one: the live
                     # view shows only the replays actually running.
                     await self.emit("replay_start", where, persist=False)
                     replay = await replay_ask(
@@ -1633,6 +1617,7 @@ class Runner:
                         transcript=context,
                         on_delta=on_delta,
                         quick_engine=quick,
+                        between_stages=pacer.pause,
                     )
             finally:
                 if quick is not None:

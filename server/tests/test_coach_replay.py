@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 from conftest import FakeAnswerEngine
 from test_session_config import holder
 
@@ -82,3 +85,84 @@ async def test_a_failed_answer_is_reported_not_raised():
     )
     assert result.error
     assert result.spoken == ""
+
+
+class TimedEngine(FakeAnswerEngine):
+    """Notes when each of its answers started and ended."""
+
+    def __init__(self, pieces) -> None:
+        super().__init__(pieces, first_delay=0.02)
+        self.spans: list[tuple[float, float]] = []
+
+    def stream(self, **kwargs):
+        inner = super().stream(**kwargs)
+
+        async def timed():
+            began = time.monotonic()
+            try:
+                async for piece in inner:
+                    yield piece
+            finally:
+                self.spans.append((began, time.monotonic()))
+
+        return timed()
+
+
+async def test_between_stages_asks_the_answer_only_after_the_pre_answer():
+    primary = TimedEngine(["I'd shard by merchant."])
+    quick = TimedEngine([f"{VERDICT_MORE}\nGood question."])
+    llm = holder(
+        [primary],
+        quick=quick,
+        answer_provider="groq",
+        answer_quick_provider="groq",
+        groq_api_keys=["k"],
+    )
+    pauses: list[float] = []
+
+    async def between() -> None:
+        pauses.append(time.monotonic())
+        await asyncio.sleep(0.05)
+
+    result = await replay_ask(
+        llm,
+        settings(),
+        contracts=CONTRACTS,
+        profile=PROFILE,
+        transcript=TRANSCRIPT,
+        between_stages=between,
+    )
+
+    assert result.spoken == "Good question.\n\nI'd shard by merchant."
+    [(_, quick_ended)] = quick.spans
+    [(primary_began, _)] = primary.spans
+    assert len(pauses) == 1 and quick_ended <= pauses[0]
+    assert primary_began - quick_ended >= 0.045
+
+
+async def test_between_stages_never_asks_the_answer_when_the_bridge_is_enough():
+    primary = TimedEngine(["a long essay"])
+    quick = TimedEngine([f"{VERDICT_COMPLETE}\nI'm based in Berlin."])
+    llm = holder(
+        [primary],
+        quick=quick,
+        answer_provider="groq",
+        answer_quick_provider="groq",
+        groq_api_keys=["k"],
+    )
+    pauses: list[float] = []
+
+    async def between() -> None:
+        pauses.append(time.monotonic())
+
+    result = await replay_ask(
+        llm,
+        settings(),
+        contracts=CONTRACTS,
+        profile=PROFILE,
+        transcript=TRANSCRIPT,
+        between_stages=between,
+    )
+
+    assert result.quick_only and result.spoken == "I'm based in Berlin."
+    assert pauses == [] and primary.calls == []

@@ -48,7 +48,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -545,10 +545,16 @@ class Session:
         #: Whether a slow answer may be raced by the fallback answer engine. Live sessions
         #: want it; the Interview Coach's replays do not (see `coach/replay.py`).
         answer_fallback: bool = True,
+        #: Given, an ask's two stages go one after the other -- the answer proper only once
+        #: the pre-answer has finished and said more is needed, with this awaited in between
+        #: -- instead of together. The Interview Coach's replays send one request at a time
+        #: (see `coach/pacer.py`); a live session never passes it.
+        between_stages: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.session_id = session_id
         self._contracts = contracts
         self._answer_fallback = answer_fallback
+        self._between_stages = between_stages
         #: Everything *except* the answer settings: the segmenter, the filters, echo, the
         #: language. Fixed for the life of the connection, because changing any of it under a
         #: live session would mean rebuilding the audio pipeline mid-utterance.
@@ -1646,20 +1652,27 @@ class Session:
                 name=f"quick-{ask_id[:8]}",
             )
             self._quick = quick.task
-        primary.task = asyncio.create_task(
-            self._run_primary(
-                ask_id,
-                system_prompt,
-                transcript,
-                primary,
-                show,
-                run,
-                question=question,
-                screen=screen,
-            ),
-            name=f"primary-{ask_id[:8]}",
-        )
-        self._primary = primary.task
+
+        def start_primary() -> None:
+            primary.task = asyncio.create_task(
+                self._run_primary(
+                    ask_id,
+                    system_prompt,
+                    transcript,
+                    primary,
+                    show,
+                    run,
+                    question=question,
+                    screen=screen,
+                ),
+                name=f"primary-{ask_id[:8]}",
+            )
+            self._primary = primary.task
+
+        # One after the other (see `between_stages`): started below, once the pre-answer is done.
+        in_turn = self._between_stages is not None and quick.task is not None
+        if not in_turn:
+            start_primary()
 
         start: dict = {
             "type": "answer_start",
@@ -1686,6 +1699,10 @@ class Session:
             # Blocks until the verdict is final, bounded by the pre-answer's own deadline.
             await self._settle_quick(quick, primary)
             quick_only = self._bridge_was_enough(quick, run)
+            if in_turn and not quick_only:
+                assert self._between_stages is not None
+                await self._between_stages()
+                start_primary()
             if quick_only:
                 await self._abandon_primary(primary)
                 logger.info(
@@ -1971,6 +1988,11 @@ class Session:
         """
         task = quick.task
         if task is None or task.done():
+            return
+        if primary.task is None:
+            # Stages one after the other: the answer proper waits for this one, not it for
+            # the answer proper.
+            await self._join(task, "pre-answer")
             return
         if primary.task is not None and not primary.task.done():
             await asyncio.wait({task, primary.task}, return_when=asyncio.FIRST_COMPLETED)

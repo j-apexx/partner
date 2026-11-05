@@ -118,7 +118,8 @@ class Replay:
     end_reason: str = ""
     quick_model: str | None = None
     primary_model: str | None = None
-    #: Milliseconds from the ask to the first visible text, and to the end.
+    #: Milliseconds from the ask to the first visible text, and to the end. With stages one
+    #: after the other (`between_stages`), the end includes the wait between them.
     first_text_ms: int | None = None
     total_ms: int = 0
     error: str | None = None
@@ -167,9 +168,12 @@ async def replay_ask(
     transcript: str,
     on_delta: OnDelta | None = None,
     quick_engine: AnswerEngine | None = None,
+    between_stages: Callable[[], Awaitable[None]] | None = None,
 ) -> Replay:
     """Ask once, at the end of ``transcript``, under ``contracts``, and wait for the answer.
-    ``quick_engine`` replaces the live pre-answer engine (see `coach_quick_engine`)."""
+    ``quick_engine`` replaces the live pre-answer engine (see `coach_quick_engine`).
+    ``between_stages``, when given, makes the session ask the answer proper only after the
+    pre-answer has finished, awaiting it in between, instead of both at once."""
     if quick_engine is not None:
         llm = _WithQuick(llm, quick_engine)  # type: ignore[assignment]
     recorder = _CaptureRecorder()
@@ -186,6 +190,7 @@ async def replay_ask(
         # waited for. The fallback (Groq's gpt-oss-120b by default) would answer instead, from a
         # different model -- or, on Groq's free tier, refuse any ask over 8,000 tokens a minute.
         answer_fallback=False,
+        between_stages=between_stages,
     )
     run = llm.current()
     # A live ask is sent the last `ask_context_chars` of the conversation, whole turns at a

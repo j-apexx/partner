@@ -263,7 +263,9 @@ def make(
     prompt_set = asyncio.run(control.create_prompt_set(account.id, **BASE))
     app = create_app(
         Settings(_env_file=None, caption_engine="off"),
-        llm_config=LlmSettings(**{"answer_delta_flush_ms": 0, "coach_daily_runs": 0, **llm}),
+        llm_config=LlmSettings(
+            **{"answer_delta_flush_ms": 0, "coach_daily_runs": 0, "coach_call_gap_s": 0, **llm}
+        ),
         transcriber=FakeTranscriber(),
         persistence=FakePersistence(control=control),
         answer_engine=engine or PromptAwareEngine(),
@@ -837,6 +839,72 @@ def test_replays_run_one_at_a_time_like_a_live_interview():
         run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
         assert run["status"] == "waiting"
         assert engine.most == 1
+        command(client, headers, run_id, type="cancel")
+
+
+class InFlight:
+    """Requests in flight right now, across the coach's model and both answer stages."""
+
+    def __init__(self) -> None:
+        self.now = self.most = 0
+
+    async def during(self, inner):
+        self.now += 1
+        self.most = max(self.most, self.now)
+        try:
+            await asyncio.sleep(0.01)
+            async for piece in inner:
+                yield piece
+        finally:
+            self.now -= 1
+
+
+class InFlightEngine(PromptAwareEngine):
+    def __init__(self, flight: InFlight) -> None:
+        super().__init__()
+        self.flight = flight
+
+    def stream(self, **kwargs):
+        return self.flight.during(super().stream(**kwargs))
+
+
+class InFlightQuick(PromptAwareQuick):
+    def __init__(self, flight: InFlight) -> None:
+        super().__init__()
+        self.flight = flight
+
+    def stream(self, **kwargs):
+        return self.flight.during(super().stream(**kwargs))
+
+
+class InFlightModel(ScriptedModel):
+    def __init__(self, flight: InFlight) -> None:
+        super().__init__()
+        self.flight = flight
+
+    async def json(self, schema, **kwargs):
+        self.flight.now += 1
+        self.flight.most = max(self.flight.most, self.flight.now)
+        try:
+            await asyncio.sleep(0.01)
+            return await super().json(schema, **kwargs)
+        finally:
+            self.flight.now -= 1
+
+
+def test_a_run_never_has_two_model_requests_in_flight():
+    flight = InFlight()
+    client, control, prompt_set, model = make(
+        model=InFlightModel(flight),
+        engine=InFlightEngine(flight),
+        quick_engine=InFlightQuick(flight),
+    )
+    with client:
+        headers = login(client)
+        run_id = start(client, headers, prompt_set, auto_run=True)["id"]
+        run = wait_for(client, headers, run_id, lambda r: r["status"] in ("waiting", "failed"))
+        assert run["status"] == "waiting"
+        assert flight.most == 1
         command(client, headers, run_id, type="cancel")
 
 

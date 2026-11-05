@@ -17,6 +17,7 @@ from coach.llm import (
     extract_json,
     inline_schema,
 )
+from coach.pacer import Pacer
 from config import LlmSettings
 from keypool import KeyPool
 from runtime import LlmRuntime
@@ -508,3 +509,27 @@ async def test_a_503_that_outlasts_the_waits_is_still_one_the_run_keeps_trying(n
         await model.json(Verdict, system="s", user="u", label="t")
     assert "503" in str(caught.value) and caught.value.retryable
     assert caught.value.code in KEEP_TRYING
+
+
+class CountingPacer(Pacer):
+    def __init__(self) -> None:
+        super().__init__(lambda: 0.0)
+        self.turns = 0
+
+    def turn(self):
+        self.turns += 1
+        return super().turn()
+
+
+async def test_each_request_takes_a_turn_of_the_pacer_retries_included():
+    replies = iter(['{"winner": "A"}', '{"winner": "B", "score": 3}'])
+
+    def handler(request):
+        return httpx.Response(200, content=sse(next(replies)))
+
+    model = model_with(handler)
+    model.pacer = pacer = CountingPacer()
+    assert await model.json(Verdict, system="s", user="u", label="t") == Verdict(
+        winner="B", score=3
+    )
+    assert pacer.turns == 2

@@ -497,7 +497,7 @@ the dashboard's Settings page under "Interview Coach":
 | `coach_timeout_s` | `240` | one coach request, whole |
 | `coach_daily_runs` | `5` | per account per 24 hours; 0 is no limit |
 | `coach_max_concurrent` | `2` | runs working at once, server-wide; they share the event loop with live sessions |
-| `coach_concurrency` | `3` | questions one run replays or grades at once |
+| `coach_call_gap_s` | `3` | seconds between coach model requests; the coach sends one at a time, server-wide, a replay's pre-answer and answer included |
 
 Gemini serves only some regions. From anywhere else, every request is refused whatever the key
 or model, and the error (`answer_region`) names the provider setting to change rather than the
