@@ -1,7 +1,9 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-// The API this dashboard talks to in development. In production there is no proxy and no base
+// The API this dashboard talks to when Vite serves it: `npm run dev`, and `vite preview` of the
+// build, which is what `make run-server` runs (preview reuses `server.proxy` and
+// `server.allowedHosts` below). When the API serves the build there is no proxy and no base
 // URL at all: the server serves `dist/` itself, so every request below is same-origin. See
 // server/src/routes/dashboard.py for why that is the deployment shape.
 const SERVER = process.env.MS_SERVER ?? 'http://127.0.0.1:8000'
@@ -12,8 +14,8 @@ const SERVER = process.env.MS_SERVER ?? 'http://127.0.0.1:8000'
 //
 //   MS_DASHBOARD_ALLOWED_HOSTS=dash.example.com npm run dev -- --host 0.0.0.0
 //
-// Only the dev server is affected. A built bundle is static files served by the API, which has
-// no such check.
+// `vite preview` (`make run-server`) applies the same check and reads the same variable. A
+// bundle served by the API (`make serve`) is static files, and the API has no such check.
 const ALLOWED_HOSTS = (process.env.MS_DASHBOARD_ALLOWED_HOSTS ?? '')
   .split(',')
   .map((host) => host.trim())

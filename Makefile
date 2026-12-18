@@ -14,7 +14,8 @@ PORT ?= 8000
 # Empty: the bind address comes from MS_HOST in $(ENV_FILE).
 HOST ?=
 DASHBOARD_PORT ?= 5173
-# Exposes the Vite dev server on every interface. For a production-like setup use `make serve`.
+# Exposes the dashboard (`vite preview` of the build) on every interface. `make serve` serves the
+# same build from the API's own port instead.
 DASHBOARD_HOST ?= 0.0.0.0
 
 UV := uv
@@ -61,7 +62,7 @@ setup: install-server dashboard/node_modules ## Install deps, Redis and the capt
 
 # ------------------------------------------------------------------ running
 
-run-server: setup ## Set up (see `setup`), then run the API and the dashboard (Ctrl-C stops both)
+run-server: setup build ## Set up (see `setup`), build the dashboard, then run the API and the built dashboard (Ctrl-C stops both)
 	@echo "  API        http://127.0.0.1:$(PORT)        /v1, /healthz, ws /v1/stream"
 	@# Print an address you can open, not the 0.0.0.0 bind address.
 	@if [ "$(DASHBOARD_HOST)" = "0.0.0.0" ]; then \
@@ -77,7 +78,7 @@ run-server: setup ## Set up (see `setup`), then run the API and the dashboard (C
 	@echo "  config     $(if $(ENV_ARG),$(ENV_FILE),defaults -- no $(ENV_FILE), so no database)"
 	@echo
 	@# Both halves stay in make's process group so Ctrl-C reaches them (no `set -m`).
-	@# kill_tree stops child processes too (uv -> python, npm -> sh -> vite).
+	@# kill_tree stops child processes too (uv -> python, npm -> sh -> vite preview).
 	@# wait -n: if either half exits, stop the other.
 	@kill_tree() { local pid=$$1 child; \
 	  for child in $$(pgrep -P $$pid 2>/dev/null); do kill_tree $$child; done; \
@@ -86,7 +87,7 @@ run-server: setup ## Set up (see `setup`), then run the API and the dashboard (C
 	trap stop INT TERM EXIT; \
 	$(UV) run $(ENV_ARG) python server/src/main.py $(SERVER_ARGS) & api=$$!; \
 	MS_SERVER=http://127.0.0.1:$(PORT) \
-	  $(NPM) run dev -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT) & web=$$!; \
+	  $(NPM) run preview -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT) & web=$$!; \
 	wait -n && status=0 || status=$$?; \
 	if [ $$status -eq 130 ] || [ $$status -eq 143 ]; then status=0; else \
 	  echo "" >&2; echo "make: one half exited (status $$status) -- stopping the other" >&2; fi; \
@@ -95,9 +96,10 @@ run-server: setup ## Set up (see `setup`), then run the API and the dashboard (C
 run-backend: ## Run just the API
 	$(UV) run $(ENV_ARG) python server/src/main.py $(SERVER_ARGS)
 
-run-frontend: dashboard/node_modules ## Run just the dashboard dev server
+run-frontend: build ## Build the dashboard and run just that build
+	@# For hot reload while editing it, run the dev server yourself: npm --prefix dashboard run dev
 	MS_SERVER=http://127.0.0.1:$(PORT) \
-	  $(NPM) run dev -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT)
+	  $(NPM) run preview -- --host $(DASHBOARD_HOST) --port $(DASHBOARD_PORT)
 
 run-client: client/node_modules ## Run the desktop client (Electron) against the API
 	@# The client's server URL is fixed in client/src/shared/server.ts.

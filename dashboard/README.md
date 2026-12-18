@@ -6,9 +6,9 @@ accounts get through. React + TypeScript, built with Vite, styled with Tailwind.
 From the repository root, with make:
 
 ```bash
-make run-server      # the API and this dashboard together; Ctrl-C stops both
+make run-server      # build this dashboard, then run it and the API together; Ctrl-C stops both
 make serve           # build it, then serve it from the API's own origin
-make run-frontend    # just this half, against a server already running on :8000
+make run-frontend    # build and run just this half, against a server already running on :8000
 ```
 
 Or by hand, from this directory:
