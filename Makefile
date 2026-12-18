@@ -20,7 +20,7 @@ DASHBOARD_HOST ?= 0.0.0.0
 
 UV := uv
 NPM := npm --prefix dashboard
-# The client needs Node >= 20.19 (electron-vite).
+# Both need Node >= 20.19: the dashboard for Vite 7, the client for electron-vite.
 CLIENT_NPM := npm --prefix client
 SERVER_ARGS := --port $(PORT) $(if $(HOST),--host $(HOST),)
 
@@ -194,7 +194,7 @@ clean: ## Remove the built dashboard and client, and the Python caches
 
 # Order-only (after |), so the check runs every time without forcing a reinstall.
 check-node:
-	$(call require_node,18,0,The dashboard)
+	$(call require_node,20,19,The dashboard)
 
 check-node-client:
 	$(call require_node,20,19,The desktop client)

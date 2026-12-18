@@ -27,7 +27,7 @@ differences that matter:
 
 ## Running it
 
-Needs **Node >= 20.19** (electron-vite's floor; the dashboard is happy on 18).
+Needs **Node >= 20.19** (electron-vite's floor, and Vite 7's, so the dashboard needs it too).
 
 ```bash
 npm install          # ~100 MB: Electron's own binary

@@ -109,8 +109,9 @@ There is no JS test suite: the behaviour worth testing is the API's, and that is
 `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`, and Tailwind at build time.
 Nothing else: a four-page console does not need a component library.
 
-The versions are pinned to what runs on **Node 18**, which is what this repository was developed
-against. Two `npm audit` advisories come with that, and neither is reachable here:
+Vite 7 needs **Node 20.19+** (or 22.12+), and `make` checks for it before installing. React Router
+and Tailwind are still on the majors chosen when this ran on Node 18. Two `npm audit` advisories
+come with that, and neither is reachable here:
 
 - *react-router open redirect via a backslash in `<Link>`/`useNavigate`* — fixed in react-router
   7, which needs Node 20. Every navigation target in this app is a literal or an id from the
@@ -119,6 +120,6 @@ against. Two `npm audit` advisories come with that, and neither is reachable her
   fixed in Tailwind 4, which needs Node 20. It runs at build time over the glob in
   `tailwind.config.js`, which is two patterns written here.
 
-On Node 20+, `npm install react-router-dom@7 tailwindcss@4 @tailwindcss/vite@4` clears both;
+`npm install react-router-dom@7 tailwindcss@4 @tailwindcss/vite@4` clears both;
 Tailwind 4 also replaces `postcss.config.js` and `tailwind.config.js` with one `@import` line in
 `src/index.css`.
